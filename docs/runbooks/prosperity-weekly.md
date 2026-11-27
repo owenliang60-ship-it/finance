@@ -46,7 +46,7 @@ cron 使用计划中的周六 16:30 / 20:30 CST 两个条目。所有 replay 入
 `reports/prosperity/freeze-calendar-20261113/verify_freezes.py`（只用标准库，不导入引擎；
 做法见 `docs/plans/2026-11-13-prosperity-freeze-calendar.md` Task 3）：
 `python3 -I reports/prosperity/freeze-calendar-20261113/verify_freezes.py --db <prosperity.db> --market-db <market.db> --version <code_version> --out verify.json`，
-通过打印 `PASS: 21 quarters`，任何一季日期、决定、覆盖率或季末榜不符即打印 `FAIL` 并退出 1。
+通过打印 `PASS: 21 quarters`，任何一季日期、决定、覆盖率或季末榜不符即打印 `FAIL` 并退出 1（注：该历史归档脚本硬编码校验旧 4 方案版本，仅适用于 `4c9da30bd5001102` 及更早的四方案冻结链；5 方案 `F2` 版本每季为 5 周榜 + 5 季末榜）。
 
 ## 季末冻结日历（2026-11-13 Boss 拍板，新 `code_version` 起生效）
 
@@ -55,8 +55,8 @@ cron 使用计划中的周六 16:30 / 20:30 CST 两个条目。所有 replay 入
 - 覆盖率照算，写进候选记录的 `coverage`，不推迟冻结；候选记录的 `decision` 为 `calendar`。
 - **漏冻补冻**：冻结周门控不过（rc 3）时这周不出榜，沿用旧榜并标 stale。
   下一个出榜的周六先重建冻结链，把错过的季度按计划日回放冻结（例：12-26 rc 3，
-  2027-01-02 live 先补出 12-26 的 4 张 replay 周榜 + 4 张季末榜，`frozen_at` = `2026-12-27T00:00:00Z`），
-  再出本周 4 张 live 周榜（用 12-26 的参数包）。不需要人工操作，也不要为补冻删除候选记录。
+  2027-01-02 live 先补出 12-26 的 5 张 replay 周榜 + 5 张季末榜，`frozen_at` = `2026-12-27T00:00:00Z`），
+  再出本周 5 张 live 周榜（用 12-26 的参数包）。不需要人工操作，也不要为补冻删除候选记录。
   补冻的季末榜 mode = replay，体检报告随补冻那一周投递。
 - 补冻回放本身输入健康不过时 `rebuild_freeze_chain` 返回 6，之后每周都会先卡在这一季，按下表 6 号处理。
 
@@ -71,12 +71,12 @@ cron 使用计划中的周六 16:30 / 20:30 CST 两个条目。所有 replay 入
 | 6 | 重建、空间、证据、恢复或运行故障 | 查 `.state/runs/` 的 error，保留候选记录。stdout 结果含 `backup_error` 时，榜已落库，投递已照常执行（结果里有 `delivery` 段），只是运行后备份失败：看 stderr 的 `post_run_backup_failed`（空间不足时附可归档版本提示），修复后下次运行会补备份。运行后备份失败不覆盖 5 / 7；运行前备份失败仍为 6 且不进入计算 |
 | 75 | job/resource 锁忙 | 等待下一次入口，不并发绕过锁 |
 
-候选记录完整且未达标时直接复用。达标但八榜未提交时，按记录中的原
-mode/cutoff/source_evidence 准备八榜，逐榜比 M8 内容哈希。
+候选记录完整且未达标时直接复用。达标但十榜（5 周榜 + 5 季末榜）未提交时，按记录中的原
+mode/cutoff/source_evidence 准备十榜，逐榜比 M8 内容哈希。
 `recovery_input_changed` 表示输入已改变，停止该季及后续写入。
 恢复原始来源后再重试；不能删除候选记录来绕过此检查。
 
-live 冻结周例外：达标但八榜未提交的 live 候选记录，当天重试仍按原 cutoff 恢复。
+live 冻结周例外：达标但十榜未提交的 live 候选记录，当天重试仍按原 cutoff 恢复。
 过了当天（例如下周 live 运行重建冻结链），且该日库内无榜时，
 下一次运行自动把它改名为 `<原名>.live-abandoned`，再按 replay 重判该日。
 改名文件是无害留痕；按版本归档只搬 `.json`，旧版本移走后它仍留在源状态目录。
@@ -128,19 +128,19 @@ cron 和周更入口都不会移除任何数据。空间不足时周更退出 6�
 ## 发布边界（M10 起）
 
 - cron 入口 `run_prosperity.sh` 固定传 `--pool-path data/pool/prosperity_pool.json`。
-  live 周更算完四张周榜后，发布挂点读 F1 周榜与 `market.db` 价格，生成池文件，
+  live 周更算完五张周榜后，发布挂点读 F2 周榜与 `market.db` 价格，生成池文件，
   全部挂点成功后才 `mark_published`。
 - `--as-of` 与 `--rebuild-chain` 不调用挂点，不写池文件。
 - 直接运行 `scripts/prosperity_weekly.py` 不传 `--pool-path` 时不发布（本地验收即如此）。
-- 选池规则：F1 周榜第一档（排名 ≤ ceil(可排名数 / 5)）∩ STRICT/FULL ∩ 近 90 个 SPY 交易日里至少 31 天（超过 30 天）进当期主池成员当日原始成交额前 100，
+- 选池规则：F2 周榜第一档（排名 ≤ ceil(可排名数 / 5)）∩ STRICT/FULL ∩ 近 90 个 SPY 交易日里至少 31 天（超过 30 天）进当期主池成员当日原始成交额前 100，
   合格的全进池（北极星 §4.1，2026-11-27 起）。读取用 `src/data/prosperity_pool.load_prosperity_pool`，
   不可用原因四种：`prosperity_pool_missing` / `_criteria_mismatch` / `_stale` / `_invalid`。
   能读原榜的读取端另调 `board_mismatch(pool, stored)` 核对池文件自报的榜级计数与切点，
   再逐成员对照原榜核对排名和评级（`board_mismatch` 不查成员，北极星 §4.1）。
-  2026-11-27 起 `criteria.liquidity` 改为 `top_dollar_volume_days`（90 日 ≥31 天）；此前按历史 30 日均值前 100 规则生成的池文件读取时报 `_criteria_mismatch`（预期；周六 08:00 晨报前部署时若需平滑过渡，可经 Boss 确认后按下方重建方法对已落库的最新 live 周榜刷新一次池文件）。
+  2026-11-27 起 `criteria.liquidity` 改为 `top_dollar_volume_days`（90 日 ≥31 天），且生产主方案升至 `F2`；此前按旧规则或旧 `F1` 方案生成的池文件读取时报 `_criteria_mismatch`（预期；周六 08:00 晨报前部署时若需平滑过渡，可经 Boss 确认后按下方重建方法对已落库的最新 live 周榜刷新一次池文件）。
 - 周榜一旦标记已发布，同周再跑只返回 `already_published`，**不会检查或重写池文件**。
   发布后池文件被删或损坏，读取端会报 `prosperity_pool_missing` / `_invalid`（fail-closed，不会读到错数据）；
-  重建方法：在云端用 `liquidity_top_days` + `build_pool` + `publish_prosperity_pool` 对本周 F1 周榜手动重建，需 Boss 确认。
+  重建方法：在云端用 `liquidity_top_days` + `build_pool` + `publish_prosperity_pool` 对本周 F2 周榜手动重建，需 Boss 确认。
 - 前 100 天数（`top100_days`）在发布时读当时的 `market.db`，不随周榜冻结。同一天内重试结果相同（正常周六与同次运行的 M16 动量榜读同一份行情，恒满足 `U70 ⊆ 选池准入`）；
   隔几天手动重建或事后核对时，若期间 `as_of` 之前的价格被回补或修正，成员或天数可能与当周已写出的文件略有不同。
 - M13 起，live 周发布成功后在同一次运行里投递网页到 Telegram 私聊，见文末「Telegram 投递（M13）」。
@@ -169,7 +169,7 @@ mkdir -p /tmp/health
 "$PY" scripts/sync_prosperity.py --db /tmp/health/prosperity.db        # 云端结果库快照（约 170 MB 压缩包）
 sqlite3 "/Users/owen/CC workspace/Finance/data/market.db" ".backup /tmp/health/market.db"   # WAL 安全副本，固定输入
 "$PY" scripts/prosperity_health.py --db /tmp/health/prosperity.db \
-  --market-db /tmp/health/market.db --out /tmp/health/out            # 默认 F1,F1-rank,F1-exfin,F0
+  --market-db /tmp/health/market.db --out /tmp/health/out            # 默认 F2,F1,F1-rank,F1-exfin,F0
 ```
 
 | 退出码 | 含义 |
@@ -182,15 +182,15 @@ sqlite3 "/Users/owen/CC workspace/Finance/data/market.db" ".backup /tmp/health/m
 怎么读：
 - 头部三条说明固定：不作上线门槛；价格收益不含分红；期数约 20、区间宽。先看头部的已满期数和收益覆盖率。
 - 第 1 章五档超额与 Q1−Q5 的区间用 Newey-West，lag 按实际重叠期数算（真实数据 1/2/3 季 = 1/2/3）。
-  `p_bh` 是跨方案 BH-FDR，检验族固定 24 项（4 方案 × 3 持有期 × 价差与 IC），没有 p 值的项按 1 计入并显示 UNKNOWN。
-  `--schemes` 只决定输出哪几份 HTML，检验族始终包含全部 4 个方案，所以单出 F1 的 `p_bh` 与全量运行相同。
+  `p_bh` 是跨方案 BH-FDR，检验族固定 30 项（5 方案 × 3 持有期 × 价差与 IC），没有 p 值的项按 1 计入并显示 UNKNOWN。
+  `--schemes` 只决定输出哪几份 HTML，检验族始终包含全部 5 个方案，所以单出 F2 的 `p_bh` 与全量运行相同。
 - 第 3 章对照组只用共同有效期（动量从 2022-03 起才有），p 值是描述性的。
 - 附录 D 列出每条拆股记录的处理状态；`unresolved` 跨过的收益在附录 A 里记 `split_unresolved`。
 - 独立核对与复权敏感性：`reports/prosperity/m12-health/verify_health.py`（不 import 项目代码）。它只对应 2026-11 验收口径，不含后续新增的 `ignored` 状态（比例 < 1.05 的拆股记录）与市值旁证（`historical_market_cap` 识别未记录拆股）。
 
 ## 网页榜单（M11，本地）
 
-一个纯静态 HTML：4 个方案的最新 live 周榜加全部季末冻结榜，所有行都在，约 10 MB。无脚本，用页首目录切换方案和期数。
+一个纯静态 HTML：4 个网页方案（`F2 / F1 / F1-rank / F1-exfin`，移出 `F0` 以守住 12 MB 预算）的最新 live 周榜加全部季末冻结榜，所有行都在，约 10 MB。无脚本，用页首目录切换方案和期数。
 库只读，只写 `--out`。不进 `code_version`，不装 cron，不发 Telegram（云端生成与投递属 M13）。
 
 ```bash
@@ -206,21 +206,21 @@ scp aliyun:/root/workspace/Finance/data/pool/prosperity_pool.json /tmp/web/  # �
 
 | 退出码 | 含义 |
 |---|---|
-| 0 | 已写 HTML。`--pool` 读不到或不是合法 JSON 不算错误，F1 最新周榜榜头写原因 |
+| 0 | 已写 HTML。`--pool` 读不到或不是合法 JSON 不算错误，F2 最新周榜榜头写原因 |
 | 3 | 库文件不存在，或该 `code_version` 下没有任何榜 |
 | 4 | `--out` 是目录或父目录不存在；`--out` 是库、库的 `-wal`/`-shm`/`.state` 或 `--pool` 本身（硬链接、大小写或 Unicode 写法不同也算，`--db` 是符号链接时按真实路径判断）；库带非空 WAL（传自包含快照） |
 | 6 | 运行期间库被改写（读前读后 SHA256 不同），不写文件 |
 
 怎么读：
-- 页首目录之前是"精选池"一节（2026-11-09）：按景气排名列出全部成员，行取自 F1 最新周榜的入池标记。
-  池文件没绑定时这一节只写原因；库里没有 F1 live 周榜时没有这一节。
-- 只有 F1 最新周榜标入池（✓ 与前100天数 `xx/90`）。池文件必须和这张榜完全对得上：as_of、criteria、code_version、来源哈希、
+- 页首目录之前是"精选池"一节（2026-11-09）：按景气排名列出全部成员，行取自 F2 最新周榜的入池标记。
+  池文件没绑定时这一节只写原因；库里没有 F2 live 周榜时没有这一节。
+- 只有 F2 最新周榜标入池（✓ 与前100天数 `xx/90`）。池文件必须和这张榜完全对得上：as_of、criteria、code_version、来源哈希、
   股票池、可排名数、第一档切点、合格数，以及每个成员的排名与评级。任一项不符就整张榜不标，榜头写"未标入池：原因"。
 - 本地快照常常超过 8 天，所以网页不查池文件新鲜度；入池标记只说明池文件属于这张榜，榜头会写明这一点。
-- 库里没有 F1 live 周榜时（例如重建冻结链后、第一个 live 周六前），页首写"未标入池：库中无 F1 live 周榜"。
+- 库里没有 F2 live 周榜时（例如重建冻结链后、第一个 live 周六前），页首写"未标入池：库中无 F2 live 周榜"。
 - 整张榜都是近似 PIT（回放出来的季末榜）时，榜头写"本榜全部为近似 PIT"，行内不再逐行标。
 - 独立核对：`/usr/bin/python3 -I reports/prosperity/pool-top100-days-20261127/verify_pool_days.py --db … --market-db … --html … --pool … --code-version <页首的 code_version> [--momentum …]`
-  （只用标准库，不 import 项目代码；同时核对整页全部榜行、90 日窗口、`top100_days`、页首精选池表及可选动量 `U70` 子集包含；若在周更数日后运行且历史价格被回补，天数可能与当周文件略有差异。历史归档脚本 `reports/prosperity/m11-web-20261102/verify_web.py` 仅适用于 `2026-11-21` 及以前旧 30 日规则页面）。
+  （只用标准库，不 import 项目代码；注：该历史归档脚本仅适用于旧 4 方案 / `F1` 池版本；更早的历史归档脚本 `reports/prosperity/m11-web-20261102/verify_web.py` 仅适用于 `2026-11-21` 及以前旧 30 日规则页面）。
   输出 `checked N rows, M pool days, L pool list rows, U u70 symbols; differences: K`，L 是页首精选池的行数。
 
 ## Telegram 投递（M13）
@@ -230,10 +230,10 @@ live 周更发布成功后（`publication` 为 `published` 或 `already_publishe
 replay 模式（`--as-of`、`--rebuild-chain`）也接受这个参数，但不投递。
 
 发到私聊（`TELEGRAM_CHAT_ID`）的内容：
-1. 网页附件 `prosperity-web-YYYYMMDD.html`，说明一行：日期、F1 STRICT/FULL 只数、入池只数；超过 12 MB 时加告警，超过 45 MB 不发。
+1. 网页附件 `prosperity-web-YYYYMMDD.html`，说明一行：日期、F2 STRICT/FULL 只数、入池只数；超过 12 MB 时加告警，超过 45 MB 不发。
 2. 精选池进出文本：与最近一份有成员记录的台账比较；末行 `当前（N，按景气排名）` 列出全部成员（2026-11-09）。
    池文件不可用或不是本周时只写原因，不比较，也不列成员。
-3. F1 体检报告 `prosperity-health-F1-<冻结日>.html`：库里 F1 最新季末冻结榜晚于上次发送（或基线）的冻结日时才发，
+3. F2 体检报告 `prosperity-health-F2-<冻结日>.html`：库里 F2 最新季末冻结榜晚于上次发送（或基线）的冻结日时才发，
    包括回放出来的较早冻结和连续失败后的补发。`code_version` 变了就把最新冻结当新的发一次。
 4. 动量榜文本（M16，2026-11-26 改为 U70 + UDV，`scoring='udv1'`）：14 周（70 交易日）U70 + UDV 上涨榜前 `board_top_cut` 名（`min(ceil(|U70|/5), ceil(|E|/2))`），精选池成员标 ★。
    标题行写有效、不可用、上涨合格及 70 日过半 Top100（含不可用成员）的只数。池不可信时不标 ★。
@@ -275,7 +275,7 @@ data/prosperity-delivery/
 | `momentum_prices_stale` | SPY 最后交易日早于榜单日 3 天以上（正常是周五，差 1 天；周四、周五连休差 3 天）。比精选池的 7 天严：周三起价格断更就不出榜 | 先查 06:30 价格任务；价格补齐后 20:30 或手动重跑会补发 |
 | `momentum_window_short` | SPY 日历不足 71 个交易日 | 行情库异常，查 `daily_price` |
 | `momentum_coverage_below_floor` | 有效股票不足主池 90% | 多为价格缺口；补齐价格后重跑。不要改门槛 |
-| `weekly_board_missing` | 快照里没有本周 F1 live 周榜 | 不应出现（投递前已取到周榜）；查 `code_version` |
+| `weekly_board_missing` | 快照里没有本周 F2 live 周榜 | 不应出现（投递前已取到周榜）；查 `code_version` |
 | `momentum_payload_invalid` | JSON 不是本周的或结构不对 | 删 `out/<周六>/momentum-*.json` 后重跑。删后到重跑写出前，晨报 0d 显示"动量榜尚未生成" |
 | `message_too_long` | 消息超过 4096 字符 | 当前约 850–900 主池下（上榜 ≤39 只、未评分受 90% 覆盖率约束 ≤90 只）约 3,300 字符，不会出现；若未来主池大幅扩容触发超长，回北极星讨论 |
 
@@ -307,7 +307,7 @@ CLI 退出码：0 已写出；4 `--out` 无效（是目录、父目录不存在�
   不是动量精选池。组内排序不变，🔴 仍标 Premium 成员。池不可用时不分组，段首写"景气池不可用（原因），本段不分组"；
   只有动量榜不可用时照常分组。
 - 读三个文件，都只读：`data/pool/prosperity_pool.json`（8 天新鲜度）、`data/prosperity.db`（按池文件里的 `as_of` 与
-  `source.code_version` 取 F1 live 周榜，做 `pool_binding` 两步核对）、`data/prosperity-delivery/out/<as_of>/momentum-<YYYYMMDD>.json`
+  `source.code_version` 取 F2 live 周榜，做 `pool_binding` 两步核对）、`data/prosperity-delivery/out/<as_of>/momentum-<YYYYMMDD>.json`
   （周六 M16 写出；`as_of` 取池文件的，不回退读上一周；须与池文件同一主池：`universe` 的只数与 `symbols_sha256` 相同）。
 - 本段显示"不可用（原因）"时，原因与排查：
 
