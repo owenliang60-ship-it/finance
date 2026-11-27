@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from backtest.theme_crowding.bt_report import render_backtest_html  # noqa: E402
 from backtest.theme_crowding.bt_run import run_backtest, serialize_json_bytes  # noqa: E402
 from backtest.theme_crowding.engine import compute_crowding_full  # noqa: E402
+from scripts.verify_theme_crowding_backtest import verify_payloads  # noqa: E402
 
 
 def _input_family_paths(db_path: Path) -> Set[Path]:
@@ -161,8 +163,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     code_ver = args.code_version or _detect_code_version()
 
     staged: List[Tuple[Path, Path]] = []
+    backups: List[Tuple[Path, Path]] = []
+    replaced: List[Tuple[Path, Optional[Path]]] = []
     try:
-        _, full = compute_crowding_full(args.market_db)
+        _, full = compute_crowding_full(args.market_db, strict_pit_disclosures=True)
+        wal_post_compute = _has_nonzero_wal(args.market_db)
+        if wal_post_compute is not None:
+            raise RuntimeError(f"Detected non-zero -wal sidecar after compute_crowding_full: {wal_post_compute}")
         post_stat = real_db.stat()
         if (int(post_stat.st_size), int(post_stat.st_mtime_ns)) != (
             pre_fp["size_bytes"],
@@ -173,20 +180,64 @@ def main(argv: Optional[List[str]] = None) -> int:
         result, data_export = run_backtest(full, code_version=code_ver, db_fingerprint=pre_fp)
         data_bytes = serialize_json_bytes(data_export)
         result_bytes = serialize_json_bytes(result)
-        html_bytes = render_backtest_html(result).encode("utf-8")
+        prelim_html = render_backtest_html(result)
+
+        ver = verify_payloads(result_bytes, data_bytes, prelim_html, market_db=args.market_db)
+        wal_post_ver = _has_nonzero_wal(args.market_db)
+        if wal_post_ver is not None:
+            raise RuntimeError(f"Detected non-zero -wal sidecar after verifier DB anchor: {wal_post_ver}")
+        ver_stat = real_db.stat()
+        if (int(ver_stat.st_size), int(ver_stat.st_mtime_ns)) != (
+            pre_fp["size_bytes"],
+            pre_fp["mtime_ns"],
+        ):
+            raise RuntimeError("Input database fingerprint changed during verification")
+        if not ver.get("passed") or ver.get("db_anchor", {}).get("status") != "VERIFIED":
+            raise RuntimeError(
+                f"Fail-closed verification gate blocked output: status={ver.get('status')}, "
+                f"db_anchor={ver.get('db_anchor', {}).get('status')}, failures={ver.get('failures')}"
+            )
+
+        html_bytes = render_backtest_html(result, verification_receipt=ver).encode("utf-8")
 
         staged.append(_stage_temp_bytes(html_bytes, args.out_html))
         staged.append(_stage_temp_bytes(result_bytes, args.out_result))
         staged.append(_stage_temp_bytes(data_bytes, args.out_data))
 
+        bak_map: dict[Path, Path] = {}
+        for _, final_p in staged:
+            if final_p.exists():
+                bak_fd, bak_name = tempfile.mkstemp(
+                    prefix=f".{final_p.name}.",
+                    suffix=".bak",
+                    dir=final_p.parent,
+                )
+                os.close(bak_fd)
+                bak_p = Path(bak_name)
+                shutil.copy2(final_p, bak_p)
+                bak_map[final_p] = bak_p
+                backups.append((final_p, bak_p))
+
         for tmp_p, final_p in staged:
             os.replace(tmp_p, final_p)
+            replaced.append((final_p, bak_map.get(final_p)))
         staged.clear()
     except Exception as exc:
+        for final_p, bak_p in reversed(replaced):
+            try:
+                if bak_p is not None and bak_p.exists():
+                    os.replace(bak_p, final_p)
+                else:
+                    final_p.unlink(missing_ok=True)
+            except OSError:
+                pass
         for tmp_p, _ in staged:
             tmp_p.unlink(missing_ok=True)
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 6
+    finally:
+        for _, bak_p in backups:
+            bak_p.unlink(missing_ok=True)
 
     print(
         f"OK as_of={result['meta']['as_of']} code_version={code_ver} "

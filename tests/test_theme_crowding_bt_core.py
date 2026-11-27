@@ -415,3 +415,64 @@ def test_trim_wait_low_path_dependence_and_composite_and_xs_rotation() -> None:
     assert comp["start_idx"] == 140
     assert np.isfinite(comp["equity"][140:]).all()
     assert comp["metrics"]["cagr"] > 0.10
+
+
+def test_panel_placebo_sync_and_baseline_mdd_episode_and_suspended_quote_deferral() -> None:
+    from backtest.theme_crowding.bt_stats import panel_placebo_sync_test
+
+    n = 150
+    cal = [f"2024-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(n)]
+    rng = np.random.default_rng(99)
+    baskets = {}
+    y_map = {}
+    for b_idx, c in enumerate(["B1", "B2", "B3"]):
+        first_i = 0 if b_idx < 2 else 30
+        valid = np.zeros(n, dtype=bool)
+        valid[first_i:] = True
+        states = [""] * n
+        for i in range(first_i, n):
+            states[i] = "WARM" if (i % 14 in (0, 1, 2)) else ("COLD" if (i % 11 == 3) else "NEUTRAL")
+        baskets[c] = {"valid": valid, "states": states, "first_i": first_i}
+        d_ind = np.array([1.0 if s == "WARM" else 0.0 for s in states], dtype=float)
+        y_map[c] = np.where(valid, -0.08 * d_ind + rng.normal(0.0, 0.005, size=n), np.nan)
+
+    sync_res = panel_placebo_sync_test(baskets, "hot_vs_rest", y_map, horizon=20)
+    assert sync_res["n_common_days"] == 120
+    assert sync_res["k_placebo_sync"] > 0
+    assert sync_res["beta_common"] < -0.05
+    assert sync_res["p_placebo_sync_2s"] is not None and sync_res["p_placebo_sync_2s"] < 0.05
+
+    # Episode baseline-relative MDD t-test: when cluster MDD oscillates symmetrically around baseline (-0.05), p_val > 0.50
+    st_ep = ["NEUTRAL"] * 120
+    ep_idxs = (0, 8, 20, 32, 44, 56, 68, 80, 92)
+    y_arr_ep = np.full(120, -0.05)
+    for k_i, idx in enumerate(ep_idxs):
+        st_ep[idx] = "WARM"
+        if k_i % 2 == 0 and k_i < 8:
+            y_arr_ep[idx] = -0.049
+        elif k_i % 2 == 1:
+            y_arr_ep[idx] = -0.051
+    b_ep = {"B1": {"states": st_ep, "first_i": 0, "valid": np.ones(120, dtype=bool)}}
+    ep_rel = episode_study(b_ep, {"B1": y_arr_ep}, calendar=cal[:120], horizon=1, kind="enter_lamp", null_mean=-0.05)
+    assert ep_rel["n_clusters"] == 9
+    assert abs(ep_rel["diff_mean_cluster"]) < 1e-6
+    assert ep_rel["p_val"] > 0.50
+
+    # Multi-asset suspended quote deferral (P2-4): asset 0 missing close on bar 2 -> defers trade until bar 3!
+    ret_m = np.array(
+        [
+            [np.nan, 0.01, np.nan, 0.04, 0.01],
+            [np.nan, 0.01, 0.02, 0.01, 0.01],
+        ],
+        dtype=float,
+    )
+    on_m = np.where(np.isfinite(ret_m), 0.0, np.nan)
+    targets = [[0.0, 1.0], [1.0, 0.0], None, None, None]
+    sim_def = simulate_portfolio(
+        ret_m, on_m, targets, start_idx=1, entry="t1close", cost_bps=0.0, cash_rate_annual=0.0,
+        init_mode="cash", always_rebalance=True,
+    )
+    # Bar 1 -> 2 has t=1 target=[1.0, 0.0] requesting asset 0, whose bar 2 ret is NaN -> MUST defer from bar 2 to bar 3!
+    assert sim_def["n_trades"] == 1
+    assert sim_def["trade_log"][0]["exec_idx"] == 3
+

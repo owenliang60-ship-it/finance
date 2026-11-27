@@ -17,6 +17,7 @@ from backtest.theme_crowding.bt_stats import (
     extract_entry_indices,
     forward_metrics,
     panel_effect,
+    panel_placebo_sync_test,
     panel_placebo_test,
 )
 from backtest.theme_crowding.bt_strategies import (
@@ -100,6 +101,7 @@ def build_export_data(full: Mapping[str, Any]) -> dict:
             "kind": bf["kind"],
             "has_pre2026_pit_holdings": bool(bf["has_pre2026_pit_holdings"]),
             "weekly_pit_start": bf["weekly_pit_start"],
+            "first_disclosure_date": bf["first_disclosure_date"],
             "first_i": int(bf["first_i"]),
             "last_i": int(bf["last_i"]),
             "valid": [bool(v) for v in bf["valid"]],
@@ -124,6 +126,7 @@ def build_export_data(full: Mapping[str, Any]) -> dict:
         }
     return {
         "version": full["version"],
+        "strict_pit_disclosures": bool(full["strict_pit_disclosures"]),
         "as_of": full["as_of"],
         "calendar_start": full["calendar_start"],
         "calendar": list(full["calendar"]),
@@ -145,12 +148,13 @@ def judge_confirmatory_test(test: Mapping[str, Any], expected_dir: str) -> str:
     n_comp = int(test.get("n_comp", 0))
     n_same = int(test.get("n_same_sign", 0))
 
-    if beta is None or p_bh is None or p_pl is None:
+    if beta is None or p_bh is None:
         return "证据不足"
 
     dir_ok = (beta < 0.0) if expected_dir == "neg" else (abs(beta) > 1e-15)
     if (
-        p_bh < 0.10
+        p_pl is not None
+        and p_bh < 0.10
         and p_pl < 0.10
         and dir_ok
         and n_comp >= 3
@@ -219,6 +223,12 @@ def _run_confirmatory_battery(
             y_map,
             horizon=horizon,
         )
+        sync_pl = panel_placebo_sync_test(
+            baskets,
+            group_kind,
+            y_map,
+            horizon=horizon,
+        )
         raw_items.append(
             {
                 "id": tid,
@@ -233,6 +243,11 @@ def _run_confirmatory_battery(
                 "p_placebo_2s": _opt_float(p_2s),
                 "p_placebo_neg": _opt_float(p_neg),
                 "k_placebo": int(k_pl),
+                "beta_common": _opt_float(sync_pl["beta_common"]),
+                "p_placebo_sync_2s": _opt_float(sync_pl["p_placebo_sync_2s"]),
+                "p_placebo_sync_neg": _opt_float(sync_pl["p_placebo_sync_neg"]),
+                "k_placebo_sync": int(sync_pl["k_placebo_sync"]),
+                "n_common_days": int(sync_pl["n_common_days"]),
                 "ci90_lo": _opt_float(eff["ci90_lo"]),
                 "ci90_hi": _opt_float(eff["ci90_hi"]),
                 "mde80": _opt_float(eff["mde80"]),
@@ -302,6 +317,7 @@ def _compute_panorama(full: Mapping[str, Any]) -> dict:
         state_counts[code] = {
             "id": code,
             "name": bf["name"],
+            "first_disclosure_date": bf["first_disclosure_date"],
             "n_valid_days": int(len(valid_idx)),
             "valid_start": cal[int(valid_idx[0])],
             "valid_end": cal[int(valid_idx[-1])],
@@ -669,9 +685,17 @@ def _compute_ablation(
 ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
     variants = ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL")
     ab_scores = {c: build_ablation_scores(bf) for c, bf in pit5_baskets.items()}
+    common_masks: Dict[str, np.ndarray] = {}
     common_starts: Dict[str, dict] = {}
+    n_cal = len(calendar)
     for code in pit5_baskets:
-        cs_idx = max(int(np.flatnonzero(np.isfinite(ab_scores[code][v]))[0]) for v in variants)
+        mask = np.ones(n_cal, dtype=bool)
+        for v in variants:
+            mask &= np.isfinite(ab_scores[code][v])
+        if not np.any(mask):
+            raise ValueError(f"Empty common ablation intersection mask for basket {code}")
+        common_masks[code] = mask
+        cs_idx = int(np.flatnonzero(mask)[0])
         common_starts[code] = {"idx": int(cs_idx), "date": calendar[cs_idx]}
 
     out: Dict[str, dict] = {}
@@ -690,24 +714,19 @@ def _compute_ablation(
         half_sleeves: Dict[str, dict] = {}
 
         for code, bf in pit5_baskets.items():
-            sig = ab_scores[code][var]
+            c_mask = common_masks[code]
+            sig = np.where(c_mask, ab_scores[code][var], np.nan)
             start_v = int(common_starts[code]["idx"])
-            n_sig = len(sig)
-            idx_range = np.arange(n_sig)
-            valid_idx = np.flatnonzero(np.isfinite(sig) & (idx_range >= start_v))
-            if len(valid_idx) == 0:
-                continue
+            valid_idx = np.flatnonzero(c_mask)
             states, _, entries = run_hysteresis_states(sig, bf["dd_gate"], bf["d_vol"], start_v)
 
-            sig_common = sig.copy()
-            sig_common[:start_v] = np.nan
             for key, y_arr in (
                 ("x20", fwd_excess[20][code]),
                 ("x60", fwd_excess[60][code]),
                 ("mdd20", fwd_mdd[20][code]),
                 ("mdd60", fwd_mdd[60][code]),
             ):
-                sp = _spearman_safe(sig_common, y_arr)
+                sp = _spearman_safe(sig, y_arr)
                 if sp is not None:
                     sp_lists[key].append(sp)
 
@@ -934,15 +953,15 @@ def _compute_perturbations(
                     start_idx=start_v, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04,
                 )
 
-        c14 = _run_confirmatory_battery(mod_baskets, fwd_excess, fwd_mdd, c14_specs)
-        c_sub = {item["id"]: item for item in c14}
+        all_8 = _run_confirmatory_battery(mod_baskets, fwd_excess, fwd_mdd, CONFIRMATORY_SPECS)
+        c_all_map = {item["id"]: item for item in all_8}
+        c_sub = {item["id"]: item for item in all_8 if item["id"] in {"C1", "C2", "C3", "C4"}}
         comp_sub = {r: equal_sleeve_composite(sleeves_by_rule[r], 0.04) for r in ("BH", "EXIT_LAMP", "HALF_LAMP")}
         pl_sub = strategy_placebo_test(
             mod_baskets, comp_sub, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, guard=25,
             rules=("EXIT_LAMP", "HALF_LAMP"),
         )
-        full_c_tmp = {**c_sub, **{item["id"]: item for item in base_c_tests if item["id"] in {"C5", "C6", "C7", "C8"}}}
-        roles_sub = _judge_role_verdicts(full_c_tmp, comp_sub, pl_sub)
+        roles_sub = _judge_role_verdicts(c_all_map, comp_sub, pl_sub)
         hot_out[key] = {
             "label": label,
             "c_tests": c_sub,
@@ -978,8 +997,8 @@ def _compute_perturbations(
                 vol_hi=vhi, vol_lo=vlo,
             )
             mod_baskets[code] = {**bf, "states": st}
-        c58 = _run_confirmatory_battery(mod_baskets, fwd_excess, fwd_mdd, c58_specs)
-        c_sub = {item["id"]: item for item in c58}
+        all_8_low = _run_confirmatory_battery(mod_baskets, fwd_excess, fwd_mdd, CONFIRMATORY_SPECS)
+        c_sub = {item["id"]: item for item in all_8_low if item["id"] in {"C5", "C6", "C7", "C8"}}
         low_list = [c_sub[f"C{k}"]["verdict"] for k in range(5, 9)]
         if any(v == "支持" for v in low_list):
             lv = "支持"
@@ -990,6 +1009,19 @@ def _compute_perturbations(
         low_out[key] = {"label": label, "c_tests": c_sub, "low_split": lv}
 
     return {"hot_thresholds": hot_out, "low_vol_split": low_out}
+
+
+def _fpct(val: Optional[float], digits: int = 2, signed: bool = False) -> str:
+    if val is None:
+        return "—"
+    fmt = f"{{:{'+' if signed else ''}.{digits}%}}"
+    return fmt.format(float(val))
+
+
+def _fnum(val: Optional[float], digits: int = 2) -> str:
+    if val is None:
+        return "—"
+    return f"{float(val):.{digits}f}"
 
 
 def _build_decision_card(
@@ -1021,20 +1053,23 @@ def _build_decision_card(
         f"清仓择时「{v_ht}」、低位三态拆分「{v_ls}」。"
     )
 
-    c3, c4 = c_map["C3"], c_map["C4"]
+    c1, c2, c3, c4, c5 = c_map["C1"], c_map["C2"], c_map["C3"], c_map["C4"], c_map["C5"]
     lt20 = left_tail["mdd15_20"]
     lt60 = left_tail["mdd15_60"]
     w6_ex = worst_6m["EXIT_LAMP"]
     w6_hf = worst_6m["HALF_LAMP"]
     confidence_evidence = (
-        f"样本期 {bh4['n_days']} 交易日；C3(20日最大回撤)={c3['beta']:+.2%} (p_BH={c3['p_bh']:.3f}, 安慰剂p={c3['p_placebo_2s']:.3f})，"
-        f"C4(60日最大回撤)={c4['beta']:+.2%} (p_BH={c4['p_bh']:.3f}, 安慰剂p={c4['p_placebo_2s']:.3f})；"
-        f"左尾崩盘(MDD<=-15%)抬升 20日{lt20['beta']:+.1%}(p={lt20['p_val']:.3f}) / 60日{lt60['beta']:+.1%}(p={lt60['p_val']:.3f})；"
-        f"主池等权袖套(4%现金) 买入持有 CAGR={bh4['cagr']:.2%}/回撤={bh4['max_dd']:.2%}/Calmar={bh4['calmar']:.2f}，"
-        f"亮灯减半 CAGR={hf4['cagr']:.2%}/回撤={hf4['max_dd']:.2%}/Calmar={hf4['calmar']:.2f}，"
-        f"(0%零息口径下减半 Calmar={hf0['calmar']:.2f} vs 基准={bh0['calmar']:.2f})；"
-        f"最差半年跑输：清仓 {w6_ex['min_rel_diff']:+.2%} ({w6_ex['start_date']}~{w6_ex['end_date']})，"
-        f"减半 {w6_hf['min_rel_diff']:+.2%} ({w6_hf['start_date']}~{w6_hf['end_date']})。"
+        f"样本期 {bh4['n_days']} 交易日；C3(20日最大回撤)={_fpct(c3['beta'], 2, True)} "
+        f"(p_BH={_fmt_p(c3['p_bh'])}, 单篮安慰剂p={_fmt_p(c3['p_placebo_2s'])}, 同步安慰剂p={_fmt_p(c3.get('p_placebo_sync_2s'))})，"
+        f"C4(60日最大回撤)={_fpct(c4['beta'], 2, True)} "
+        f"(p_BH={_fmt_p(c4['p_bh'])}, 单篮安慰剂p={_fmt_p(c4['p_placebo_2s'])}, 同步安慰剂p={_fmt_p(c4.get('p_placebo_sync_2s'))})；"
+        f"左尾崩盘(MDD<=-15%)抬升 20日{_fpct(lt20['beta'], 1, True)}(p={_fmt_p(lt20['p_val'])}) / "
+        f"60日{_fpct(lt60['beta'], 1, True)}(p={_fmt_p(lt60['p_val'])})；"
+        f"主池等权袖套(4%现金) 买入持有 CAGR={_fpct(bh4['cagr'])}/回撤={_fpct(bh4['max_dd'])}/Calmar={_fnum(bh4['calmar'])}，"
+        f"亮灯减半 CAGR={_fpct(hf4['cagr'])}/回撤={_fpct(hf4['max_dd'])}/Calmar={_fnum(hf4['calmar'])}，"
+        f"(0%零息口径下减半 Calmar={_fnum(hf0['calmar'])} vs 基准={_fnum(bh0['calmar'])})；"
+        f"最差半年跑输：清仓 {_fpct(w6_ex['min_rel_diff'], 2, True)} ({w6_ex['start_date'] or '—'}~{w6_ex['end_date'] or '—'})，"
+        f"减半 {_fpct(w6_hf['min_rel_diff'], 2, True)} ({w6_hf['start_date'] or '—'}~{w6_hf['end_date'] or '—'})。"
     )
 
     actions: List[str] = []
@@ -1050,15 +1085,28 @@ def _build_decision_card(
         actions.append("单因子亮灯清仓证据不足，不建议单独触发全仓清盘。")
     if v_ph == "支持":
         actions.append(
-            f"支持用「亮灯减半」(CAGR={hf4['cagr']:.2%}, 最大回撤={hf4['max_dd']:.2%}) 或"
-            f"「亮灯减半·低位接回」(CAGR={tr4['cagr']:.2%}, 最大回撤={tr4['max_dd']:.2%}) 作仓位节流叠加，而非清零。"
+            f"支持用「亮灯减半」(CAGR={_fpct(hf4['cagr'])}, 最大回撤={_fpct(hf4['max_dd'])}) 或"
+            f"「亮灯减半·低位接回」(CAGR={_fpct(tr4['cagr'])}, 最大回撤={_fpct(tr4['max_dd'])}) 作仓位节流叠加，而非清零。"
         )
     else:
         actions.append("偏热减半对 Calmar 或回撤改善未过预注册门控，仓位调节仍需结合景气与技术面共振判断。")
     if v_ls == "证据不足":
         actions.append("低位「放量回调 vs 缩量冷清」当前样本太少(MDE偏宽)，暂不做自动抄底或排雷分叉动作，继续积累实盘观测。")
     elif v_ls == "支持":
-        actions.append("低位三态拆分在主池达到显著差异，可在低分区优先回避放量回调状态、偏向缩量冷清区。")
+        sup_ls = [c_map[f"C{k}"] for k in range(5, 9) if c_map[f"C{k}"]["verdict"] == "支持"]
+        ls_dirs: List[str] = []
+        for item in sup_ls:
+            b_val = item.get("beta")
+            if b_val is None:
+                continue
+            kind_txt = "超额" if item["id"] in {"C5", "C6"} else "回撤"
+            cmp_txt = "好于" if b_val > 0 else "弱于/深于"
+            ls_dirs.append(f"{item['id']}({kind_txt}{cmp_txt}缩量冷清 {_fpct(b_val, 2, True)})")
+        actions.append(
+            f"低位三态拆分达到显著差异（{'；'.join(ls_dirs)}），可按对应显著方向调节低位执行。"
+            if ls_dirs
+            else "低位三态拆分在主池达到显著差异，可按对应显著子项方向调整低位执行。"
+        )
     else:
         actions.append("低位放量回调与缩量冷清前瞻表现无实质差异，暂不对其做差异化执行。")
 
@@ -1071,7 +1119,7 @@ def _build_decision_card(
     invalidation = (
         f"1) 本次全部检验在样本窗口（截至 {as_of}，共 {pit5_comp_4['BH']['metrics']['n_days']} 交易日）内完成，若市场切入长熊市或高利率滞胀，先验关系可能偏移；"
         f"2) 高温门限 ±0.5 微扰下「温度计/清仓/减半」裁决分别为 {hot_roles['minus_05']} / {hot_roles['baseline']} / {hot_roles['plus_05']}，若未来新样本导致跨阈值翻转须重评；"
-        f"3) V2.2 vs V1 减半策略年化 {ab_v22['cagr']:.2%} vs {ab_v1['cagr']:.2%}、最大回撤 {ab_v22['max_dd']:.2%} vs {ab_v1['max_dd']:.2%}，若未来回撤门控在深V市失灵需复检。"
+        f"3) V2.2 vs V1 减半策略年化 {_fpct(ab_v22['cagr'])} vs {_fpct(ab_v1['cagr'])}、最大回撤 {_fpct(ab_v22['max_dd'])} vs {_fpct(ab_v1['max_dd'])}，若未来回撤门控在深V市失灵需复检。"
     )
 
     prior_vs_posterior = [
@@ -1079,20 +1127,21 @@ def _build_decision_card(
             "prior_id": "prior_a",
             "prior_text": SEALED_PRIORS[0]["text"],
             "posterior": (
-                f"裁决「{v_th}」：亮灯后 20日/60日超额收益 beta={c_map['C1']['beta']:+.2%}/{c_map['C2']['beta']:+.2%}"
-                f"(p_BH={c_map['C1']['p_bh']:.3f}/{c_map['C2']['p_bh']:.3f})，"
-                f"最大回撤 beta={c3['beta']:+.2%}/{c4['beta']:+.2%}(p_BH={c3['p_bh']:.3f}/{c4['p_bh']:.3f}, "
-                f"安慰剂p={c3['p_placebo_2s']:.3f}/{c4['p_placebo_2s']:.3f})，"
-                f"左尾(MDD<=-15%)抬升 {lt20['beta']:+.1%}(20日)/{lt60['beta']:+.1%}(60日)。"
+                f"裁决「{v_th}」：亮灯后 20日/60日超额收益 beta={_fpct(c1['beta'], 2, True)}/{_fpct(c2['beta'], 2, True)}"
+                f"(p_BH={_fmt_p(c1['p_bh'])}/{_fmt_p(c2['p_bh'])})，"
+                f"最大回撤 beta={_fpct(c3['beta'], 2, True)}/{_fpct(c4['beta'], 2, True)}(p_BH={_fmt_p(c3['p_bh'])}/{_fmt_p(c4['p_bh'])}, "
+                f"单篮安慰剂p={_fmt_p(c3['p_placebo_2s'])}/{_fmt_p(c4['p_placebo_2s'])}, "
+                f"同步安慰剂p={_fmt_p(c3.get('p_placebo_sync_2s'))}/{_fmt_p(c4.get('p_placebo_sync_2s'))})，"
+                f"左尾(MDD<=-15%)抬升 {_fpct(lt20['beta'], 1, True)}(20日)/{_fpct(lt60['beta'], 1, True)}(60日)。"
             ),
         },
         {
             "prior_id": "prior_b",
             "prior_text": SEALED_PRIORS[1]["text"],
             "posterior": (
-                f"清仓择时「{v_ht}」（亮灯全退 CAGR={ex4['cagr']:.2%} vs 基准={bh4['cagr']:.2%}, "
-                f"Sharpe={ex4['sharpe']:.2f} vs {bh4['sharpe']:.2f}）；"
-                f"偏热减半「{v_ph}」（亮灯减半 CAGR={hf4['cagr']:.2%}, 回撤={hf4['max_dd']:.2%}, Calmar={hf4['calmar']:.2f}）。"
+                f"清仓择时「{v_ht}」（亮灯全退 CAGR={_fpct(ex4['cagr'])} vs 基准={_fpct(bh4['cagr'])}, "
+                f"Sharpe={_fnum(ex4['sharpe'])} vs {_fnum(bh4['sharpe'])}）；"
+                f"偏热减半「{v_ph}」（亮灯减半 CAGR={_fpct(hf4['cagr'])}, 回撤={_fpct(hf4['max_dd'])}, Calmar={_fnum(hf4['calmar'])}）。"
             ),
         },
         {
@@ -1100,9 +1149,9 @@ def _build_decision_card(
             "prior_text": SEALED_PRIORS[2]["text"],
             "posterior": (
                 f"低位三态拆分「{v_ls}」：C5..C8 均未过双重门控或落入可忽略带，"
-                f"其中 C5(20日超额)={c_map['C5']['beta']:+.2%}(MDE={c_map['C5']['mde80']:.2%}, n_comp={c_map['C5']['n_comp']})，"
+                f"其中 C5(20日超额)={_fpct(c5['beta'], 2, True)}(MDE={_fpct(c5['mde80'])}, n_comp={c5['n_comp']})，"
                 f"符合低样本功效约束预期。"
-                if v_ls == "证据不足" and c_map["C5"]["beta"] is not None
+                if v_ls == "证据不足" and c5["beta"] is not None
                 else f"低位三态拆分裁决「{v_ls}」：{verdicts['low_split']['key_evidence']}。"
             ),
         },
@@ -1123,11 +1172,24 @@ def run_backtest(
     db_fingerprint: Optional[dict] = None,
 ) -> Tuple[dict, dict]:
     """Execute full 3-track backtest over `compute_crowding_full` output."""
+    if full.get("strict_pit_disclosures") is not True:
+        raise ValueError("Backtest requires strict_pit_disclosures=True on compute_crowding_full")
     cal = full["calendar"]
     n_days = int(full["n_days"])
     spy_ret = np.asarray(full["spy_ret"], dtype=float)
     spy_on = np.asarray(full["spy_on"], dtype=float)
     all_baskets = full["baskets"]
+    for c in POOLS["PIT_CORE_5"]:
+        bf_c = all_baskets[c]
+        if bf_c.get("has_pre2026_pit_holdings") is not True:
+            raise ValueError(f"PIT_CORE_5 basket {c} must have has_pre2026_pit_holdings=True")
+        fdd = bf_c.get("first_disclosure_date")
+        first_valid_d = cal[int(bf_c["first_i"])]
+        if not fdd or fdd > first_valid_d:
+            raise ValueError(
+                f"PIT_CORE_5 basket {c} failed strict disclosure eligibility: "
+                f"first_disclosure_date={fdd}, valid_start={first_valid_d}"
+            )
     pit5_baskets = {c: all_baskets[c] for c in POOLS["PIT_CORE_5"]}
 
     data_export = build_export_data(full)
@@ -1178,6 +1240,7 @@ def run_backtest(
         }
         eff_t = panel_effect(d_hot_pit5, y_tail, horizon=h)
         p2, pneg, kp = panel_placebo_test(eff_t["beta"], pit5_baskets, _group_hot_vs_rest, y_tail, horizon=h)
+        sync_lt = panel_placebo_sync_test(pit5_baskets, "hot_vs_rest", y_tail, horizon=h)
         left_tail[f"mdd15_{h}"] = {
             "horizon": h,
             "beta": _opt_float(eff_t["beta"]),
@@ -1186,6 +1249,9 @@ def run_backtest(
             "p_placebo_2s": _opt_float(p2),
             "p_placebo_neg": _opt_float(pneg),
             "k_placebo": int(kp),
+            "beta_common": _opt_float(sync_lt["beta_common"]),
+            "p_placebo_sync_2s": _opt_float(sync_lt["p_placebo_sync_2s"]),
+            "k_placebo_sync": int(sync_lt["k_placebo_sync"]),
             "rate_hot": _opt_float(eff_t["mean_d1"]),
             "rate_rest": _opt_float(eff_t["mean_d0"]),
         }
@@ -1208,13 +1274,24 @@ def run_backtest(
             sub_b, fwd_ret_by_entry["t1open"], fwd_excess_by_entry["t1open"], fwd_mdd_by_entry["t1open"], HORIZONS_STATE,
         )
 
-    # Episode studies (4 entry kinds x H in (20, 60))
+    # Episode studies (4 entry kinds x H in (20, 60)), using valid PIT_CORE_5 mean MDD as baseline null
     episodes: Dict[str, Dict[str, dict]] = {}
+    baseline_mdd_by_h: Dict[int, float] = {}
+    for h in (20, 60):
+        vals_mdd_h = [
+            float(fwd_mdd_by_entry["t1open"][h][c][i])
+            for c, bf in pit5_baskets.items()
+            for i in range(n_days)
+            if bf["valid"][i] and math.isfinite(float(fwd_mdd_by_entry["t1open"][h][c][i]))
+        ]
+        baseline_mdd_by_h[h] = float(np.mean(vals_mdd_h)) if vals_mdd_h else 0.0
+
     for kind in ("enter_lamp", "enter_crowded", "enter_cold", "enter_pullback_highvol"):
         episodes[kind] = {}
         for h in (20, 60):
+            base_mdd = baseline_mdd_by_h[h]
             ep_ex = episode_study(pit5_baskets, fwd_excess_by_entry["t1open"][h], cal, horizon=h, kind=kind)
-            ep_md = episode_study(pit5_baskets, fwd_mdd_by_entry["t1open"][h], cal, horizon=h, kind=kind)
+            ep_md = episode_study(pit5_baskets, fwd_mdd_by_entry["t1open"][h], cal, horizon=h, kind=kind, null_mean=base_mdd)
             episodes[kind][str(h)] = {
                 "n_raw": ep_ex["n_raw"],
                 "n_dedup": ep_ex["n_dedup"],
@@ -1229,6 +1306,8 @@ def run_backtest(
                 "mdd_mean_event": _opt_float(ep_md["mean_event"]),
                 "mdd_median_event": _opt_float(ep_md["median_event"]),
                 "mdd_mean_cluster": _opt_float(ep_md["mean_cluster"]),
+                "mdd_baseline_mean": _opt_float(base_mdd),
+                "mdd_diff_mean_cluster": _opt_float(ep_md["diff_mean_cluster"]),
                 "mdd_t_stat": _opt_float(ep_md["t_stat"]),
                 "mdd_p_val": _opt_float(ep_md["p_val"]),
                 "note": ep_ex["note"],
@@ -1241,9 +1320,10 @@ def run_backtest(
     # Forward hygiene drop counts on PIT_CORE_5
     fwd_hygiene: Dict[str, dict] = {}
     for h in (20, 60):
-        tot = {"n_valid_signal": 0, "n_scored": 0, "n_dropped_tail": 0, "n_dropped_nan": 0}
+        tot = {"n_valid_signal": 0, "n_scored": 0, "n_dropped_tail": 0, "n_dropped_tail_hot": 0, "n_dropped_nan": 0}
         for c, bf in pit5_baskets.items():
-            d_cnt = count_forward_drops(bf["valid"], fwd_excess_by_entry["t1open"][h][c], h, "t1open")
+            hot_m = np.array([s in {"WARM", "CROWDED"} for s in bf["states"]], dtype=bool)
+            d_cnt = count_forward_drops(bf["valid"], fwd_excess_by_entry["t1open"][h][c], h, "t1open", hot_mask=hot_m)
             for k in tot:
                 tot[k] += d_cnt[k]
         fwd_hygiene[f"H{h}_t1open"] = tot
@@ -1405,6 +1485,7 @@ def run_backtest(
         "meta": {
             "version": "v2.2_backtest_1.0",
             "engine_version": full["version"],
+            "strict_pit_disclosures": bool(full["strict_pit_disclosures"]),
             "as_of": full["as_of"],
             "calendar_start": full["calendar_start"],
             "n_days": n_days,

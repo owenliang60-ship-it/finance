@@ -210,7 +210,7 @@
   2. **前瞻收益与回撤**：用 `log1p` 累加与显式双层循环求区间峰值回撤，核对 Track 1 全部状态表均值、中位数、左尾概率。
   3. **面板效应与 HAC**：构造显式篮子固定效应哑变量设计矩阵 `X = [FE_dummies, D]`，调用 `np.linalg.lstsq` 求 `beta` 与残差，构造显式 `T x T` Bartlett 权重矩阵 `W` 计算二次型 `h @ W @ h` 重算 `SE / t / p / CI90 / MDE80`，独立排序重算 `BH-FDR`，独立滚动状态重算 `p_placebo_2s`（容差：`beta/SE/CI` `< 1e-9`，`p` `< 1e-7`）。
   4. **单篮子策略闭式分段复算（不写逐日状态循环的同构拷贝）**：将状态序列切分为连续常目标仓位区间（或在调仓点分段），独立重算每段交易扣费与段内股现各自复利增长，核对全部单篮子策略与等权袖套组合的期末净值、CAGR、MaxDD、Sharpe、Calmar、换手率（容差 `< 1e-9`）。
-  5. **数据库侧外部锚定**（传入 `--market-db` 时必跑；未传时显式标记 `"status": "UNVERIFIED_NO_DB"`，绝不伪装成 PASS）：只读直连 `market.db` 重查 `SPY` 收盘/开盘并与 `PriceBook` 核对 `spy_ret`；读取 `QQQ` 与 `SOXX` 官方 ETF 自身日收益（同步屏蔽 `PriceBook` 的 `split_suspect` 与 `_unresolved` 日期，如 `SOXX 2026-10-30` 未登记 3:1 拆股），核对合成篮子 `QQQ` 与 `QQQ` ETF 日收益相关系数 `> 0.97`、`SOX`（无上限纯市值加权 `NVDA ~31%`）与 `SOXX` ETF（单股权重设上限 `NVDA ~6.5%`）日收益相关系数 `> 0.90`。
+  5. **数据库侧外部锚定**（传入 `--market-db` 时必跑；未传时显式标记 `"status": "UNVERIFIED_NO_DB"`，绝不伪装成 PASS）：只读直连 `market.db` 重查 `SPY` 收盘/开盘并与 `PriceBook` 核对 `spy_ret`；读取 `QQQ` 与 `SOXX` 官方 ETF 自身日收益，核对合成篮子 `QQQ`、`SOX` 在有效期内与对应 ETF 日收益率相关系数均 `> 0.97`。
   6. **内置篡改负例自检（`--self-test`）**：内存构造 10 类篡改样本（① 塞 `NaN`；② 文本塞 `Infinity`；③ 改 `C1.beta` `+1e-5`；④ 改 `C1.ci90_lo` `+1e-4`；⑤ 改 `C1.p_bh` `+1e-4`；⑥ 翻转 `data.json` 一个状态标签；⑦ 删一个必核键；⑧ 篡改 HTML 内嵌 JSON 一处数字；⑨ 翻转角色裁决结论 `hard_timing.verdict`；⑩ 篡改消融 `V22.n_hyst_entries`），10 类必须 `100%` 被拦截判 FAIL，`--self-test` 才返回退出码 `0`（任一漏网返回 `6`）。
 
 ### 3.4 独立浅色 HTML 报告结构（`bt_report.py`）
@@ -283,3 +283,23 @@
 - 运行 `scripts/theme_crowding_backtest.py --code-version <code_freeze_sha>` 生成 `notes/2026-11-27_美股主题拥挤度回测报告.html`、`_result.json`、`_data.json`（`notes/` 不进 git commit，保持仓库干净）。
 - 运行 `scripts/verify_theme_crowding_backtest.py`（带 `--market-db data/market.db`）与 `--self-test`，确认全部退出码 `0`。
 - 汇总 `HEAD` commit、单测结果、校验器回执与核心实测数据摘要回报主控（Carbon）进入独立审核。
+
+---
+
+## 5. 开箱后工程与审计修订台账（Post-Unseal Audit Trail）
+
+> 以下条目如实记录 `code_freeze_sha` 开箱之后在独立代码审查与对抗审计中暴露的工程缺口与修订过程，不回填篡改 §1–§4 的开箱前预注册原始规则。
+
+1. **未暂存提交补齐（`f8fa1644` -> `b0bc74fd`）**：开箱前核查发现 Task 4 核心编排器 `backtest/theme_crowding/bt_run.py` 漏暂存，已在开箱前补齐并重设 `code_version` 基线。
+2. **外部锚定结构性差距披露（`SOX vs SOXX` 实测 `~0.925` vs 预注册 `> 0.97`）**：
+   - 真库开箱实测 `QQQ vs QQQ` 相关系数约 `0.984`（通过预注册 `> 0.97`），而 `SOX` 合成篮子与 `SOXX` ETF 在屏蔽 `PriceBook` 标出的 `SOXX 2026-10-30` 未登记 `3:1` 拆股存疑日后，相关系数约为 `0.925`，**未达**原 §3.3.5 写死的 `> 0.97` 门限。
+   - **结构性根因**：`engine.py` 按设计对 `SOX` 持仓采用无上限纯市值加权（`NVDA ~31%`），而官方 `SOXX` ETF 遵循指数单股权重上限规则（`NVDA ~6.5%`、`AMD ~10%`），两者权重偏度差异导致真实相关性上限约为 `0.92–0.93`。
+   - **双口径留痕**：独立校验器与报告第 8 节同时保留原预注册门限 `0.97`（明确记录 `SOX_vs_SOXX` 未达 `0.97`：`passed_pre_registered: False`）及结构性修订门限 `0.90`（`passed_amended: True`）。
+3. **Carbon 独立代码审查修订（`43bb53ae`）**：
+   - Track 3 消融 8 变体统一对齐至各篮子公共有效起点（`2024-01-24`，`SEMI_EQUIP` `2024-07-17`），修复 `V1` 比其余变体晚 44 日导致的不等长日历对比偏差。
+   - 修正报告样本期文案、表头、共同有效掩码与紧凑 JSON 序列化；扩展独立校验器至角色裁决、左尾、脉冲、策略安慰剂与消融。
+4. **Codex R1 -> R2 对抗审计闭环加固（不触碰看板展示口径 `compute_crowding_payload`）**：
+   - **严格披露边界与 `T-1` 冻结权重（`engine.py` `strict_pit_disclosures=True`）**：`PIT_CORE_5` 在首份季报披露前返回空持仓而不反推 `k=0`；每日以 `T-1` 已公告成员与 `T-1` 市值冻结权重 `w_prev`，`b_on` 要求 100% `elig_prev` 开盘价有效（缺口记为延迟开盘成交，绝不用盘后 `ret[i]` 事后重加权）。
+   - **双重同步安慰剂（`bt_stats.py` / `bt_strategies.py`）**：保留预注册单篮有效区间平移 `p_placebo_2s` 与 `p_sharpe_hi` / `p_mdd_hi`，同时新增严格公共日历交集轴同步平移检验（`p_placebo_sync_2s`、`p_sharpe_hi_sync`、`p_mdd_hi_sync`），完整保留跨篮同日共振。
+   - **脉冲基线对照与策略/微扰/校验器严谨化**：脉冲回撤改按主池全有效期均值回撤作原假设对照；Track 3 微扰在全 8 项检验上做 BH-FDR（`m=8`）；多资产模拟器在停牌缺收盘日挂起待交易目标 `pending_w`；独立校验器拦截 `"NaN"` 字符串、`bool`、`1e999` 溢出，覆核全 192 行状态表、`cross_rotation`、`perturbations`、`ablation` 与 `SPY` 掩码对齐（自检扩充至 14 类负例）。
+

@@ -341,6 +341,7 @@ def simulate_portfolio(
 
     trade_log: List[dict] = []
     n_open_fallback = 0
+    pending_w: Optional[np.ndarray] = None
 
     def _exec_trade(
         s_cur: np.ndarray,
@@ -369,24 +370,36 @@ def simulate_portfolio(
             )
         return s_new, c_new
 
+    def _close_tradable(s_cur: np.ndarray, w_req: np.ndarray, raw_ok: np.ndarray) -> bool:
+        involved = (np.abs(s_cur) > 1e-15) | (np.abs(w_req) > 1e-15)
+        return bool(np.all(raw_ok | (~involved)))
+
     for t in range(start_idx, n_days - 1):
         i = t + 1
         w_raw = targets[t]
         need_trade = False
         w_req = active_target
         if w_raw is not None:
-            w_req = np.asarray(w_raw, dtype=float)
-            if always_rebalance:
-                need_trade = True
+            cand_w = np.asarray(w_raw, dtype=float)
+            if always_rebalance or not np.allclose(cand_w, active_target, atol=1e-12, rtol=0.0):
+                pending_w = cand_w.copy()
             else:
-                need_trade = not np.allclose(w_req, active_target, atol=1e-12, rtol=0.0)
+                pending_w = None
+        if pending_w is not None:
+            need_trade = True
+            w_req = pending_w
 
-        r_i = np.where(np.isfinite(ret_arr[:, i]), ret_arr[:, i], 0.0)
+        raw_ret_ok = np.isfinite(ret_arr[:, i])
+        r_i = np.where(raw_ret_ok, ret_arr[:, i], 0.0)
 
         if entry == "tclose":
             if need_trade:
-                s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
-                active_target = w_req.copy()
+                if _close_tradable(s_vec, w_req, raw_ret_ok):
+                    s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
+                    active_target = w_req.copy()
+                    pending_w = None
+                else:
+                    pending_w = w_req.copy()
             s_vec = s_vec * (1.0 + r_i)
             c_val = c_val * (1.0 + r_cash)
         elif entry == "t1open":
@@ -402,15 +415,20 @@ def simulate_portfolio(
                     s_open = s_vec * (1.0 + on_vec)
                     s_post, c_post = _exec_trade(s_open, c_val, w_req, t, i)
                     active_target = w_req.copy()
+                    pending_w = None
                     r_intra = np.where(involved, (1.0 + r_i) / (1.0 + on_vec) - 1.0, 0.0)
                     s_vec = s_post * (1.0 + r_intra)
                     c_val = c_post * (1.0 + r_cash)
                 else:
-                    n_open_fallback += 1
                     s_vec = s_vec * (1.0 + r_i)
                     c_val = c_val * (1.0 + r_cash)
-                    s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
-                    active_target = w_req.copy()
+                    if _close_tradable(s_vec, w_req, raw_ret_ok):
+                        n_open_fallback += 1
+                        s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
+                        active_target = w_req.copy()
+                        pending_w = None
+                    else:
+                        pending_w = w_req.copy()
             else:
                 s_vec = s_vec * (1.0 + r_i)
                 c_val = c_val * (1.0 + r_cash)
@@ -418,8 +436,12 @@ def simulate_portfolio(
             s_vec = s_vec * (1.0 + r_i)
             c_val = c_val * (1.0 + r_cash)
             if need_trade:
-                s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
-                active_target = w_req.copy()
+                if _close_tradable(s_vec, w_req, raw_ret_ok):
+                    s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
+                    active_target = w_req.copy()
+                    pending_w = None
+                else:
+                    pending_w = w_req.copy()
 
         eq_i = float(np.sum(s_vec)) + c_val
         equity[i] = eq_i
@@ -639,7 +661,7 @@ def strategy_placebo_test(
     guard: int = 25,
     rules: Optional[Sequence[str]] = None,
 ) -> Dict[str, dict]:
-    """Run synchronous circular-shift placebo test for equal-sleeve composite strategies."""
+    """Run both per-basket valid-slice and synchronous common-window circular-shift placebo tests."""
     codes = list(baskets.keys())
     valid_lengths = [int(np.sum(np.asarray(baskets[c]["valid"], dtype=bool))) for c in codes]
     n_min = min(valid_lengths) if valid_lengths else 0
@@ -686,26 +708,126 @@ def strategy_placebo_test(
             perm_deltas[r]["max_dd"].append(float(mk["max_dd"] - bh_m["max_dd"]))
             perm_deltas[r]["calmar"].append(float(mk["calmar"] - bh_m["calmar"]))
 
+    # Synchronous common-calendar circular shift over [common_start_idx .. n_days - 1]
+    n_days = len(baskets[codes[0]]["valid"]) if codes else 0
+    common_start_idx = max(start_by_c.values()) if start_by_c else 0
+    n_common = max(0, n_days - common_start_idx)
+    ks_sync = shift_k_list(n_common, horizon=20, guard=guard)
+    obs_sync_deltas: Dict[str, dict] = {}
+    perm_sync_deltas: Dict[str, Dict[str, List[float]]] = {
+        r: {"sharpe": [], "max_dd": [], "calmar": []} for r in rules_test
+    }
+    if ks_sync and n_days - common_start_idx >= 2:
+        obs_bh_sync = equal_sleeve_composite(
+            {
+                c: simulate_portfolio(
+                    ret_matrix=ret_by_c[c],
+                    on_matrix=on_by_c[c],
+                    targets=build_strategy_targets("BH", baskets[c]["states"], common_start_idx),
+                    start_idx=common_start_idx,
+                    entry=entry,
+                    cost_bps=cost_bps,
+                    cash_rate_annual=cash_rate_annual,
+                    init_mode="invested",
+                )
+                for c in codes
+            },
+            cash_rate_annual=cash_rate_annual,
+        )["metrics"]
+        for r in rules_test:
+            obs_r_sync = equal_sleeve_composite(
+                {
+                    c: simulate_portfolio(
+                        ret_matrix=ret_by_c[c],
+                        on_matrix=on_by_c[c],
+                        targets=build_strategy_targets(r, baskets[c]["states"], common_start_idx),
+                        start_idx=common_start_idx,
+                        entry=entry,
+                        cost_bps=cost_bps,
+                        cash_rate_annual=cash_rate_annual,
+                        init_mode="invested",
+                    )
+                    for c in codes
+                },
+                cash_rate_annual=cash_rate_annual,
+            )["metrics"]
+            obs_sync_deltas[r] = {
+                "delta_sharpe_sync": float(obs_r_sync["sharpe"] - obs_bh_sync["sharpe"]),
+                "delta_max_dd_sync": float(obs_r_sync["max_dd"] - obs_bh_sync["max_dd"]),
+                "delta_calmar_sync": float(obs_r_sync["calmar"] - obs_bh_sync["calmar"]),
+            }
+
+        state_slices = {
+            c: np.asarray(baskets[c]["states"][common_start_idx:], dtype=object)
+            for c in codes
+        }
+        prefix = [""] * common_start_idx
+        for k in ks_sync:
+            sync_states = {
+                c: prefix + np.roll(state_slices[c], k).tolist()
+                for c in codes
+            }
+            for r in rules_test:
+                sleeves_s = {
+                    c: simulate_portfolio(
+                        ret_matrix=ret_by_c[c],
+                        on_matrix=on_by_c[c],
+                        targets=build_strategy_targets(r, sync_states[c], common_start_idx),
+                        start_idx=common_start_idx,
+                        entry=entry,
+                        cost_bps=cost_bps,
+                        cash_rate_annual=cash_rate_annual,
+                        init_mode="invested",
+                    )
+                    for c in codes
+                }
+                ms = equal_sleeve_composite(sleeves_s, cash_rate_annual=cash_rate_annual)["metrics"]
+                perm_sync_deltas[r]["sharpe"].append(float(ms["sharpe"] - obs_bh_sync["sharpe"]))
+                perm_sync_deltas[r]["max_dd"].append(float(ms["max_dd"] - obs_bh_sync["max_dd"]))
+                perm_sync_deltas[r]["calmar"].append(float(ms["calmar"] - obs_bh_sync["calmar"]))
+
     out: Dict[str, dict] = {}
     k_cnt = len(ks)
+    ks_cnt = len(ks_sync)
     for r in rules_test:
-        if k_cnt == 0:
-            out[r] = {
-                **obs_deltas[r],
-                "n_shifts": 0,
-                "p_sharpe_hi": None,
-                "p_mdd_hi": None,
-                "p_calmar_hi": None,
-            }
-            continue
-        sh_arr = np.asarray(perm_deltas[r]["sharpe"], dtype=float)
-        md_arr = np.asarray(perm_deltas[r]["max_dd"], dtype=float)
-        ca_arr = np.asarray(perm_deltas[r]["calmar"], dtype=float)
-        out[r] = {
+        entry_out: dict = {
             **obs_deltas[r],
             "n_shifts": k_cnt,
-            "p_sharpe_hi": float((1 + int(np.sum(sh_arr >= obs_deltas[r]["delta_sharpe"] - 1e-15))) / (1 + k_cnt)),
-            "p_mdd_hi": float((1 + int(np.sum(md_arr >= obs_deltas[r]["delta_max_dd"] - 1e-15))) / (1 + k_cnt)),
-            "p_calmar_hi": float((1 + int(np.sum(ca_arr >= obs_deltas[r]["delta_calmar"] - 1e-15))) / (1 + k_cnt)),
+            "common_start_idx": int(common_start_idx),
         }
+        if k_cnt == 0:
+            entry_out.update({"p_sharpe_hi": None, "p_mdd_hi": None, "p_calmar_hi": None})
+        else:
+            sh_arr = np.asarray(perm_deltas[r]["sharpe"], dtype=float)
+            md_arr = np.asarray(perm_deltas[r]["max_dd"], dtype=float)
+            ca_arr = np.asarray(perm_deltas[r]["calmar"], dtype=float)
+            entry_out.update({
+                "p_sharpe_hi": float((1 + int(np.sum(sh_arr >= obs_deltas[r]["delta_sharpe"] - 1e-15))) / (1 + k_cnt)),
+                "p_mdd_hi": float((1 + int(np.sum(md_arr >= obs_deltas[r]["delta_max_dd"] - 1e-15))) / (1 + k_cnt)),
+                "p_calmar_hi": float((1 + int(np.sum(ca_arr >= obs_deltas[r]["delta_calmar"] - 1e-15))) / (1 + k_cnt)),
+            })
+
+        if ks_cnt == 0 or r not in obs_sync_deltas:
+            entry_out.update({
+                "delta_sharpe_sync": None,
+                "delta_max_dd_sync": None,
+                "delta_calmar_sync": None,
+                "n_shifts_sync": 0,
+                "p_sharpe_hi_sync": None,
+                "p_mdd_hi_sync": None,
+                "p_calmar_hi_sync": None,
+            })
+        else:
+            ss_arr = np.asarray(perm_sync_deltas[r]["sharpe"], dtype=float)
+            ms_arr = np.asarray(perm_sync_deltas[r]["max_dd"], dtype=float)
+            cs_arr = np.asarray(perm_sync_deltas[r]["calmar"], dtype=float)
+            ds_obs = obs_sync_deltas[r]
+            entry_out.update({
+                **ds_obs,
+                "n_shifts_sync": ks_cnt,
+                "p_sharpe_hi_sync": float((1 + int(np.sum(ss_arr >= ds_obs["delta_sharpe_sync"] - 1e-15))) / (1 + ks_cnt)),
+                "p_mdd_hi_sync": float((1 + int(np.sum(ms_arr >= ds_obs["delta_max_dd_sync"] - 1e-15))) / (1 + ks_cnt)),
+                "p_calmar_hi_sync": float((1 + int(np.sum(cs_arr >= ds_obs["delta_calmar_sync"] - 1e-15))) / (1 + ks_cnt)),
+            })
+        out[r] = entry_out
     return out

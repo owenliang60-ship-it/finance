@@ -114,6 +114,7 @@ def make_synthetic_full(n_days: int = 380, seed: int = 2026) -> dict:
             "kind": "official_etf" if code in {"SOX", "QQQ", "IGV", "XLF"} else "curated_core",
             "has_pre2026_pit_holdings": code not in {"IGV", "XLF"},
             "weekly_pit_start": "2026-07-13" if code in {"SOX", "QQQ", "IGV", "XLF"} else None,
+            "first_disclosure_date": cal[0],
             "first_i": first_i,
             "last_i": n_days - 1,
             "valid": valid,
@@ -151,6 +152,7 @@ def make_synthetic_full(n_days: int = 380, seed: int = 2026) -> dict:
 
     return {
         "version": "v2.2_codex_audited",
+        "strict_pit_disclosures": True,
         "as_of": cal[-1],
         "calendar_start": cal[0],
         "calendar": cal,
@@ -162,6 +164,8 @@ def make_synthetic_full(n_days: int = 380, seed: int = 2026) -> dict:
             "sanitized_mcap_anomalies": 3,
             "n_suspect_price_dates": 1,
             "n_bad_open_rows": 1,
+            "n_partial_open_deferred_days": 0,
+            "n_partial_close_carry_days": 0,
         },
         "baskets": baskets,
     }
@@ -219,6 +223,30 @@ def test_judge_confirmatory_test_three_states() -> None:
         "n_same_sign": 3,
     }
     assert judge_confirmatory_test(t_inc, expected_dir="two_sided") == "证据不足"
+
+    # P2-8: narrow CI / wrong-direction refutation MUST work even when p_placebo_2s is None!
+    t_ref_no_pl = {**t_ref_narrow, "p_placebo_2s": None}
+    assert judge_confirmatory_test(t_ref_no_pl, expected_dir="neg") == "反驳"
+    t_opp_no_pl = {**t_ref_opp, "p_placebo_2s": None}
+    assert judge_confirmatory_test(t_opp_no_pl, expected_dir="neg") == "反驳"
+    # Missing beta or p_bh -> 证据不足
+    assert judge_confirmatory_test({**t_sup, "beta": None}, expected_dir="neg") == "证据不足"
+    assert judge_confirmatory_test({**t_sup, "p_bh": None}, expected_dir="neg") == "证据不足"
+
+
+def test_run_backtest_requires_strict_pit_and_valid_disclosures() -> None:
+    import copy
+
+    full = make_synthetic_full(n_days=280, seed=101)
+    bad1 = copy.deepcopy(full)
+    bad1["strict_pit_disclosures"] = False
+    with pytest.raises(ValueError, match="strict_pit_disclosures"):
+        run_backtest(bad1)
+
+    bad2 = copy.deepcopy(full)
+    bad2["baskets"]["SOX"]["first_disclosure_date"] = "2099-01-01"
+    with pytest.raises(ValueError, match="disclosure"):
+        run_backtest(bad2)
 
 
 def test_run_backtest_synthetic_invariants_and_determinism() -> None:
@@ -331,16 +359,21 @@ def test_render_backtest_html_constraints_xss_and_node_check(tmp_path: Path) -> 
     for raw_code in ("CROWDED", "PULLBACK_HIGHVOL", "LOW_MILD"):
         assert raw_code not in visible
 
-    # Embedded JSON extracts cleanly back to exact `result` and safely escapes </script>
-    assert "<\\/script>" in html
+    # Embedded JSON extracts cleanly back to exact `result` and escapes all `<`
+    assert "\\u003c/script>" in html or "<\\/script>" in html
     m_json = re.search(
         r'<script id="bt-result-json" type="application/json">\s*(.*?)\s*</script>',
         html,
         flags=re.DOTALL,
     )
     assert m_json is not None
+    assert "<" not in m_json.group(1)
     extracted = json.loads(m_json.group(1))
     assert extracted == res
+    assert "同步循环" in html or "同步安慰剂" in html
+    assert "既有回撤期高分日" in html
+    assert "零摩擦" in html
+    assert "first_disclosure" in str(res["panorama"]["state_counts"]["SOX"]) or "首期披露" in html
 
     # Executable <script> block passes `node --check`
     js_blocks = re.findall(r'<script id="bt-report-js">(.*?)</script>', html, flags=re.DOTALL)
@@ -390,7 +423,11 @@ def test_bt_cli_guards_exit_codes_and_atomic_outputs(tmp_path: Path, monkeypatch
     syn_full = make_synthetic_full(n_days=380, seed=2026)
     monkeypatch.setattr(
         "scripts.theme_crowding_backtest.compute_crowding_full",
-        lambda _p: ({}, syn_full),
+        lambda _p, **_kw: ({}, syn_full),
+    )
+    monkeypatch.setattr(
+        "scripts.verify_theme_crowding_backtest._verify_db_anchor",
+        lambda _db, _data, _f: {"status": "VERIFIED", "spy_ret_max_diff": 0.0, "spy_on_max_diff": 0.0, "etf_correlations": {"QQQ_vs_QQQ": 0.99, "SOX_vs_SOXX": 0.93}, "etf_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}, "pre_registered_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.97}, "amended_structural_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}, "passed_pre_registered": False, "passed_amended": True},
     )
 
     rc = bt_cli_main([
@@ -402,10 +439,39 @@ def test_bt_cli_guards_exit_codes_and_atomic_outputs(tmp_path: Path, monkeypatch
     ])
     assert rc == 0
     assert h1.is_file() and r1.is_file() and d1.is_file()
+    assert "VERIFIED" in h1.read_text(encoding="utf-8")
     assert (h1.stat().st_mode & 0o777) == 0o644
     assert (r1.stat().st_mode & 0o777) == 0o644
     assert (d1.stat().st_mode & 0o777) == 0o644
     assert list(out_dir.glob(".*")) == []
+
+    # Rollback test: if os.replace fails on 2nd output, 1st pre-existing output is restored cleanly
+    prev_h1_bytes = h1.read_bytes()
+    prev_r1_bytes = r1.read_bytes()
+    prev_d1_bytes = d1.read_bytes()
+    import os as _os
+    real_replace = _os.replace
+    replace_calls = {"n": 0}
+
+    def _flaky_replace(src: Path | str, dst: Path | str) -> None:
+        replace_calls["n"] += 1
+        if replace_calls["n"] == 2 and ".bak" not in str(src):
+            raise OSError("Simulated mid-commit replace failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("scripts.theme_crowding_backtest.os.replace", _flaky_replace)
+    rc_rb = bt_cli_main([
+        "--market-db", str(db_link),
+        "--out-html", str(h1),
+        "--out-result", str(r1),
+        "--out-data", str(d1),
+        "--code-version", "dead0000",
+    ])
+    assert rc_rb == 6
+    assert h1.read_bytes() == prev_h1_bytes
+    assert r1.read_bytes() == prev_r1_bytes
+    assert d1.read_bytes() == prev_d1_bytes
+    monkeypatch.setattr("scripts.theme_crowding_backtest.os.replace", real_replace)
 
     # Exit 6 on serialization / NaN error cleans up all temp files
     def _bad_run(*_args, **_kwargs) -> tuple[dict, dict]:

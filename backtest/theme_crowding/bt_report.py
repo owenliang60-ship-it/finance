@@ -360,8 +360,10 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         sc = panorama["state_counts"][code]
         six = sc["six_states"]
         n_v = max(1, sc["n_valid_days"])
+        fdd = sc.get("first_disclosure_date", "—")
         sc_rows_html += (
             f'<tr><td><strong>{_e(code)}</strong> <span class="muted">{_e(sc["name"])}</span></td>'
+            f'<td class="mono">{_e(fdd)}</td>'
             f'<td class="mono">{_e(sc["valid_start"])} ~ {_e(sc["valid_end"])}</td>'
             f'<td class="mono num">{sc["n_valid_days"]}</td>'
             f'<td class="mono num">{sc["n_hyst_entries"]}</td>'
@@ -405,6 +407,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td class="mono num">[{_fmt_pct(item["ci90_lo"], 2, True)}, {_fmt_pct(item["ci90_hi"], 2, True)}]</td>'
             f'<td class="mono num">{_fmt_p(item["p_val"])} / {_fmt_p(item["p_bh"])}</td>'
             f'<td class="mono num">{_fmt_p(item["p_placebo_2s"])} ({item["k_placebo"]})</td>'
+            f'<td class="mono num">{_fmt_pct(item.get("beta_common"), 2, True)} / {_fmt_p(item.get("p_placebo_sync_2s"))}</td>'
             f'<td class="mono num">{item["n_same_sign"]}/{item["n_comp"]}</td>'
             f'<td class="mono num">{_fmt_pct(item["mde80"], 2)} / {_fmt_pct(item["delta_neg"], 2)}</td>'
             f'<td>{_verdict_badge(item["verdict"])}</td></tr>'
@@ -481,7 +484,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
                 f'<td class="mono num">{ep["n_clusters"]}</td>'
                 f'<td class="mono num">{_fmt_pct(ep["excess_mean_cluster"], 2, True)}</td>'
                 f'<td class="mono num">{_fmt_p(ep["excess_p_val"])}</td>'
-                f'<td class="mono num">{_fmt_pct(ep["mdd_mean_cluster"], 2)}</td>'
+                f'<td class="mono num">{_fmt_pct(ep["mdd_mean_cluster"], 2)} (基线差 {_fmt_pct(ep.get("mdd_diff_mean_cluster"), 2, True)})</td>'
                 f'<td class="mono num">{_fmt_p(ep["mdd_p_val"])}</td></tr>'
             )
 
@@ -604,10 +607,26 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     fwd60 = hyg["forward"]["H60_t1open"]
     db_fp = meta.get("db_fingerprint") or {}
     if verification_receipt:
+        dba = verification_receipt.get("db_anchor") or {}
+        dba_status = dba.get("status", "UNKNOWN")
+        corrs = dba.get("etf_correlations") or {}
+        pre_ok = dba.get("passed_pre_registered")
+        amd_ok = dba.get("passed_amended")
+        anchor_detail = ""
+        if dba_status == "VERIFIED" or corrs:
+            qqq_c = corrs.get("QQQ_vs_QQQ")
+            sox_c = corrs.get("SOX_vs_SOXX")
+            spy_rd = dba.get("spy_ret_max_diff")
+            spy_od = dba.get("spy_on_max_diff")
+            anchor_detail = (
+                f' · SPY日收益/隔夜最大误差 <span class="mono">{_fmt_num(spy_rd, 2) if spy_rd is not None and spy_rd >= 1e-4 else "<1e-12"} / {_fmt_num(spy_od, 2) if spy_od is not None and spy_od >= 1e-4 else "<1e-12"}</span>'
+                f' · QQQ相关=<span class="mono">{_fmt_num(qqq_c, 4)}</span> (预注册>0.97: {"PASS" if pre_ok or (qqq_c is not None and qqq_c > 0.97) else "FAIL"})'
+                f' · SOX vs SOXX=<span class="mono">{_fmt_num(sox_c, 4)}</span> (预注册>0.97: {"PASS" if pre_ok else "未达，结构上限差"}；修订>0.90: {"PASS" if amd_ok else "FAIL"})'
+            )
         vr_html = (
             f'<p>{_verdict_badge("支持" if verification_receipt.get("passed") else "反驳")} '
             f'独立复算校验状态：<code>{_e(verification_receipt.get("status", "UNKNOWN"))}</code>；'
-            f'库侧外部锚定：<code>{_e(verification_receipt.get("db_anchor_status", "UNKNOWN"))}</code>。</p>'
+            f'库侧外部锚定：<code>{_e(dba_status)}</code>{anchor_detail}。</p>'
         )
     else:
         vr_html = (
@@ -615,11 +634,10 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             '<code>scripts/verify_theme_crowding_backtest.py</code> 执行异构数学复算与数据库侧核对。</p>'
         )
 
-    # Safely serialize result JSON for <script type="application/json"> (escape </ -> <\/ and <script -> \u003cscript)
+    # Safely serialize result JSON for <script type="application/json"> (escape ALL < as \u003c)
     embedded_json = (
         json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        .replace("</", "<\\/")
-        .replace("<script", "\\u003cscript")
+        .replace("<", "\\u003c")
     )
 
     target_options = "".join(
@@ -796,7 +814,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     <h3>各篮子有效窗口与六态分布统计</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>篮子</th><th>有效窗口</th><th class="num">有效天数</th><th class="num">亮灯次数</th><th class="num">拥挤红灯</th><th class="num">偏热黄灯</th><th class="num">常态中性</th><th class="num">温和低分</th><th class="num">缩量冷清</th><th class="num">放量回调</th></tr></thead>
+        <thead><tr><th>篮子</th><th>首期披露</th><th>有效窗口</th><th class="num">有效天数</th><th class="num">亮灯次数</th><th class="num">拥挤红灯</th><th class="num">偏热黄灯</th><th class="num">常态中性</th><th class="num">温和低分</th><th class="num">缩量冷清</th><th class="num">放量回调</th></tr></thead>
         <tbody>{sc_rows_html}</tbody>
       </table>
     </div>
@@ -818,7 +836,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
 
     <div class="table-wrap">
       <table>
-        <thead><tr><th>编号</th><th>检验问题</th><th class="num">均值对比 (D=1 vs 0)</th><th class="num">面板效应差</th><th class="num">90% 置信区间</th><th class="num">原始p / BH-FDR</th><th class="num">安慰剂p (次数)</th><th class="num">同向篮子</th><th class="num">MDE80 / 可忽略带</th><th>裁决</th></tr></thead>
+        <thead><tr><th>编号</th><th>检验问题</th><th class="num">均值对比 (D=1 vs 0)</th><th class="num">面板效应差</th><th class="num">90% 置信区间</th><th class="num">原始p / BH-FDR</th><th class="num">单篮安慰剂p (次数)</th><th class="num">公共窗差 / 同步安慰剂p</th><th class="num">同向篮子</th><th class="num">MDE80 / 可忽略带</th><th>裁决</th></tr></thead>
         <tbody>{c_rows_html}</tbody>
       </table>
     </div>
@@ -863,10 +881,11 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     <h3>四类状态切入脉冲事件研究（同篮硬窗口去重 + 跨篮5日簇聚）</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>切入事件类型</th><th>周期</th><th class="num">原始→去重样本</th><th class="num">5日独立簇</th><th class="num">簇均超额收益</th><th class="num">超额p值</th><th class="num">簇均最大回撤</th><th class="num">回撤p值</th></tr></thead>
+        <thead><tr><th>切入事件类型</th><th>周期</th><th class="num">原始→去重样本</th><th class="num">5日独立簇</th><th class="num">簇均超额收益</th><th class="num">超额p值</th><th class="num">簇均最大回撤 (相对全期基线)</th><th class="num">相对基线p值</th></tr></thead>
         <tbody>{ep_rows_html}</tbody>
       </table>
     </div>
+    <p class="muted" style="margin:6px 0 0;font-size:12.5px;">注：回撤 p 值为相对于主池全有效期基线均值回撤的单样本 t 检验；跨篮 5 日锚定聚簇仍可能跨越相邻 20/60 日路径重叠窗，主推断以 <code>C1–C8</code> Driscoll-Kraay 面板检验为准。</p>
 
     <h3>亮灯前 20 日至后 60 日平均累积超额净值路径（以切入日 T 收盘为 0% 基准，含 25%–75% 分位带）</h3>
     {_render_event_path_svg(track1["lamp_event_path"])}
@@ -922,9 +941,10 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     <div class="legend-row" id="strat-legend"></div>
 
     <h3>六策略绩效明细（随上方切换实时更新）</h3>
+    <p class="muted" style="margin:0 0 8px;font-size:12.5px;">注：等权组合为每日活跃袖套等权基准（袖套间漂移再平衡零摩擦，换手率与交易成本仅计单袖套内部信号调仓）。</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>策略</th><th class="num">总收益</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">在场率</th><th class="num">年化换手</th><th class="num">总成本拖累</th><th class="num">交易笔数</th><th class="num">安慰剂p (主池主口径)</th></tr></thead>
+        <thead><tr><th>策略</th><th class="num">总收益</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">在场率</th><th class="num">年化换手</th><th class="num">总成本拖累</th><th class="num">交易笔数</th><th class="num">单篮安慰剂p / 公共窗同步安慰剂p (主池主口径)</th></tr></thead>
         <tbody id="strat-tbody"></tbody>
       </table>
     </div>
@@ -952,7 +972,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     <h3>8 项机制变体消融对照（{_e(ab_sub)} · 主池 · T+1开盘 · 10bp · 4.0%现金）</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>机制变体</th><th class="num">20日秩相关 (超额/回撤)</th><th class="num">60日秩相关 (超额/回撤)</th><th class="num">年均过8.0 / 亮灯(均长)</th><th class="num">熊市假警报 (回撤&gt;5% / &gt;=20%)</th><th class="num">亮灯全退 (年化/回撤)</th><th class="num">亮灯减半 (年化/回撤/Calmar)</th></tr></thead>
+        <thead><tr><th>机制变体</th><th class="num">20日秩相关 (超额/回撤)</th><th class="num">60日秩相关 (超额/回撤)</th><th class="num">年均过8.0 / 亮灯(均长)</th><th class="num">既有回撤期高分日 / 新亮灯数 (回撤&gt;5% / &gt;=20%)</th><th class="num">亮灯全退 (年化/回撤)</th><th class="num">亮灯减半 (年化/回撤/Calmar)</th></tr></thead>
         <tbody>{ab_rows_html}</tbody>
       </table>
     </div>
@@ -986,11 +1006,11 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
       <ol style="margin:0;padding-left:20px;">
         <li><strong>事后成篮边界</strong>：<code>MEMORY / SEMI_EQUIP / HYPERSCALERS</code> 为现代龙头固定定义，存在事后成篮留存偏差；因此A层真PIT指数（<code>SOX + QQQ</code>）已单列对照。</li>
         <li><strong>代理回放隔离</strong>：<code>IGV</code> 与 <code>XLF</code> 在 <code>2026-07-13</code> 前使用首期快照回放，已被严格隔离出主池裁决，仅在全池对照组展示方向。</li>
-        <li><strong>财报重述时点起点</strong>：<code>fundamental_vintage</code> 自 <code>2026-08-22</code> 起逐版本回放，更早历史采用当期财报快照，存在早期重述边界。</li>
+        <li><strong>财报重述时点起点</strong>：<code>fundamental_vintage</code> 自 <code>2026-08-22</code> 起逐版本回放，更早历史及各季度首次入库采集前观测（例如 <code>GOOGL</code> 2026Q3 首次入库观测日为 <code>2026-11-21</code>、采用披露日 <code>2026-10-29</code>）假定首次采集前未经重述，存在早期重述边界。</li>
         <li><strong>全样本内无样本外切分</strong>：主池单篮最长 {pit5_max_valid} 个有效信号交易日，全库清洗日历 {meta["n_days"]:,} 日含前序预热窗，本次为全样本历史体检，尚未做独立滚动样本外验证。</li>
         <li><strong>窗口观察重叠说明</strong>：60 日前瞻窗口已在原看板建设阶段被观察过，计划已提前标注并同步纳入 20 日窗口作主力对证。</li>
         <li><strong>价格指数口径</strong>：复权收盘与开盘价处理了拆股，但不含股息再投资收益。</li>
-        <li><strong>近端未满窗截断</strong>：样本末尾尚未走满 20 / 60 个交易日的近端亮灯观测（20日截断 {fwd20["n_dropped_tail"]} 条、60日截断 {fwd60["n_dropped_tail"]} 条）在统计中已显式剔除。</li>
+        <li><strong>近端未满窗截断</strong>：样本末尾尚未走满 20 / 60 个交易日的全部有效信号篮子日（20日截断 {fwd20["n_dropped_tail"]} 条〔其中亮灯日 {fwd20.get("n_dropped_tail_hot", 0)} 条〕、60日截断 {fwd60["n_dropped_tail"]} 条〔其中亮灯日 {fwd60.get("n_dropped_tail_hot", 0)} 条〕）在统计中已显式剔除。</li>
       </ol>
     </div>
   </section>
@@ -999,10 +1019,10 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   <section class="card" id="sec-hygiene">
     <h2>8. 数据卫生与独立复核回执</h2>
     <ul>
-      <li>市值瞬时脏点清洗：<span class="mono">{hyg["sanitized_mcap_anomalies"]}</span> 条；存疑拆股屏蔽日：<span class="mono">{hyg["n_suspect_price_dates"]}</span> 个；异常开盘价剔除：<span class="mono">{hyg["n_bad_open_rows"]}</span> 条。</li>
-      <li>主池前瞻观测统计（T+1开盘）：20日有效 <span class="mono">{fwd20["n_scored"]}/{fwd20["n_valid_signal"]}</span>（尾部截断 {fwd20["n_dropped_tail"]}、缺失丢弃 {fwd20["n_dropped_nan"]}）；60日有效 <span class="mono">{fwd60["n_scored"]}/{fwd60["n_valid_signal"]}</span>（尾部截断 {fwd60["n_dropped_tail"]}、缺失丢弃 {fwd60["n_dropped_nan"]}）。</li>
+      <li>市值瞬时脏点清洗：<span class="mono">{hyg["sanitized_mcap_anomalies"]}</span> 条；存疑拆股屏蔽日：<span class="mono">{hyg["n_suspect_price_dates"]}</span> 个；异常开盘价剔除：<span class="mono">{hyg["n_bad_open_rows"]}</span> 条；严格 T-1 冻结权重缺开盘延后日：<span class="mono">{hyg.get("n_partial_open_deferred_days", 0)}</span> 日；单成分缺收盘沿用平盘/隔夜收益延转日：<span class="mono">{hyg.get("n_partial_close_carry_days", 0)}</span> 日。</li>
+      <li>主池前瞻观测统计（T+1开盘）：20日有效 <span class="mono">{fwd20["n_scored"]}/{fwd20["n_valid_signal"]}</span>（尾部截断 {fwd20["n_dropped_tail"]}〔亮灯 {fwd20.get("n_dropped_tail_hot", 0)}〕、缺失丢弃 {fwd20["n_dropped_nan"]}）；60日有效 <span class="mono">{fwd60["n_scored"]}/{fwd60["n_valid_signal"]}</span>（尾部截断 {fwd60["n_dropped_tail"]}〔亮灯 {fwd60.get("n_dropped_tail_hot", 0)}〕、缺失丢弃 {fwd60["n_dropped_nan"]}）。</li>
       <li>主池策略开盘成交缺口降级至当日收盘次数：<span class="mono">{hyg["n_open_fallback_pit5_t1open"]}</span> 次。</li>
-      <li>输入数据库指纹：字节数 <span class="mono">{_e(db_fp.get("size_bytes", "N/A"))}</span> · 修改时间戳 <span class="mono">{_e(db_fp.get("mtime_ns", "N/A"))}</span> · 数据 SHA256：<code class="mono">{_e(meta["data_sha256"])}</code></li>
+      <li>输入数据库指纹：字节数 <span class="mono">{_e(db_fp.get("size_bytes", "N/A"))}</span> · 修改时间戳 <span class="mono">{_e(db_fp.get("mtime_ns", "N/A"))}</span> · 代码版本：<code class="mono">{_e(meta.get("code_version", "unknown"))}</code> · 数据 SHA256：<code class="mono">{_e(meta["data_sha256"])}</code></li>
     </ul>
     {vr_html}
   </section>
@@ -1038,6 +1058,9 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   var selCost = document.getElementById("sel-cost");
   var selCash = document.getElementById("sel-cash");
 
+  function esc(s) {{
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }}
   function fmtPct(v, d, signed) {{
     if (v === null || v === undefined) return "—";
     var s = (v * 100).toFixed(d) + "%";
@@ -1050,7 +1073,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   }}
   function fmtP(v) {{
     if (v === null || v === undefined) return "—";
-    return v < 0.001 ? "<0.001" : Number(v).toFixed(3);
+    return v < 0.001 ? "&lt;0.001" : Number(v).toFixed(3);
   }}
 
   function drawLines(svgId, dates, curves, field, isPct) {{
@@ -1095,7 +1118,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     for (var ti = 0; ti < ticks.length; ti++) {{
       var idx = ticks[ti];
       var anc = ti === 0 ? "start" : (ti === 2 ? "end" : "middle");
-      out.push('<text x="' + px(idx).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + anc + '" font-size="10.5" fill="#5F6672">' + dates[idx] + '</text>');
+      out.push('<text x="' + px(idx).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + anc + '" font-size="10.5" fill="#5F6672">' + esc(dates[idx]) + '</text>');
     }}
     svg.innerHTML = out.join("");
   }}
@@ -1131,7 +1154,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
       var pTxt = "—";
       if (showPlacebo && r !== "BH" && T2.strategy_placebo[r]) {{
         var pl = T2.strategy_placebo[r];
-        pTxt = "Sharpe " + fmtP(pl.p_sharpe_hi) + " / 回撤 " + fmtP(pl.p_mdd_hi);
+        pTxt = "S:" + fmtP(pl.p_sharpe_hi) + " D:" + fmtP(pl.p_mdd_hi) + " | 同步 S:" + fmtP(pl.p_sharpe_hi_sync) + " D:" + fmtP(pl.p_mdd_hi_sync);
       }}
       rows.push(
         "<tr><td><strong>" + RULE_LABELS[r] + "</strong></td>" +
@@ -1143,7 +1166,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         '<td class="mono num">' + fmtPct(m.time_in_market, 1, false) + "</td>" +
         '<td class="mono num">' + fmtNum(m.annual_turnover, 2) + "x</td>" +
         '<td class="mono num">' + fmtPct(m.total_cost, 2, false) + "</td>" +
-        '<td class="mono num">' + m.n_trades + "</td>" +
+        '<td class="mono num">' + Number(m.n_trades) + "</td>" +
         '<td class="mono num">' + pTxt + "</td></tr>"
       );
     }}

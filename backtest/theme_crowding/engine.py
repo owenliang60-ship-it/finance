@@ -636,7 +636,11 @@ def _connect_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
+def compute_crowding_full(
+    db_path: Path,
+    *,
+    strict_pit_disclosures: bool = False,
+) -> Tuple[dict, dict]:
     """Compute V2.2 crowding payload and full-precision float64 arrays for backtesting (strictly read-only)."""
     if not db_path.is_file():
         raise FileNotFoundError(f"market.db not found: {db_path}")
@@ -863,6 +867,8 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
         "equal_basket_regime_summary": [],
     }
     full_baskets: Dict[str, dict] = {}
+    n_partial_open_deferred_days = 0
+    n_partial_close_carry_days = 0
 
     buckets_def = [
         ("< 5.0 (低分区)", lambda x: x < 5.0),
@@ -884,6 +890,8 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
             d = calendar[day_idx]
             k = bisect.bisect_right(snap_dates, d) - 1
             if k < 0:
+                if strict_pit_disclosures and b["has_pre2026_pit_holdings"]:
+                    return [], []
                 k = 0
             _, mem_raw, dvx_raw = snaps[k]
             mem = [
@@ -913,24 +921,62 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
             if i >= 1:
                 members_prev, _ = active_members_on(i - 1)
                 if members_prev:
-                    rets = np.array([ret_matrix[s][i] for s in members_prev], dtype=float)
-                    mcaps_prev = np.array([mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
-                    has_mc = (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
-                    tot_mc_prev = float(np.sum(mcaps_prev[has_mc])) if np.any(has_mc) else 0.0
-                    valid_both = (~np.isnan(rets)) & has_mc
-                    cov_mc_prev = float(np.sum(mcaps_prev[valid_both])) if np.any(valid_both) else 0.0
-                    if tot_mc_prev > 0 and cov_mc_prev >= 0.70 * tot_mc_prev:
-                        w = mcaps_prev[valid_both] / cov_mc_prev
-                        b_ret[i] = float(np.sum(w * rets[valid_both]))
-                        if not np.isnan(b_ret[i]):
-                            on_rets = np.array([on_ret_matrix[s][i] for s in members_prev], dtype=float)
-                            valid_on = (~np.isnan(on_rets)) & (~np.isnan(rets)) & has_mc
-                            cov_mc_on = float(np.sum(mcaps_prev[valid_on])) if np.any(valid_on) else 0.0
-                            if cov_mc_on >= 0.70 * tot_mc_prev:
-                                w_on = mcaps_prev[valid_on] / cov_mc_on
-                                cand_on = float(np.sum(w_on * on_rets[valid_on]))
+                    if strict_pit_disclosures:
+                        ac_prev = np.array([adj_close_matrix[s][i - 1] for s in members_prev], dtype=float)
+                        mcaps_prev = np.array([mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
+                        elig_prev = (~np.isnan(ac_prev)) & (ac_prev > 0) & (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
+                        tot_mc_prev = float(np.sum(mcaps_prev[elig_prev])) if np.any(elig_prev) else 0.0
+                        expected_mc_prev = sum(last_known_mc_by_sym.get(s, 0.0) for s in members_prev)
+                        denom_mc_prev = max(tot_mc_prev, expected_mc_prev)
+                        if (
+                            tot_mc_prev > 0
+                            and tot_mc_prev >= 0.70 * denom_mc_prev
+                            and int(np.sum(elig_prev)) >= max(1, math.ceil(0.70 * len(members_prev)))
+                        ):
+                            elig_members_prev = [m for m, fl in zip(members_prev, elig_prev) if fl]
+                            mcaps_elig = mcaps_prev[elig_prev]
+                            w_prev = mcaps_elig / tot_mc_prev
+
+                            on_elig = np.array([on_ret_matrix[s][i] for s in elig_members_prev], dtype=float)
+                            if np.all(np.isfinite(on_elig)):
+                                cand_on = float(np.sum(w_prev * on_elig))
                                 if math.isfinite(cand_on) and cand_on > -0.99:
                                     b_on[i] = cand_on
+                            else:
+                                n_partial_open_deferred_days += 1
+
+                            rets_elig = np.array([ret_matrix[s][i] for s in elig_members_prev], dtype=float)
+                            fin_r = np.isfinite(rets_elig)
+                            if float(np.sum(mcaps_elig[fin_r])) >= 0.70 * denom_mc_prev:
+                                if np.all(fin_r):
+                                    rets_filled = rets_elig
+                                else:
+                                    n_partial_close_carry_days += 1
+                                    rets_filled = np.where(
+                                        fin_r,
+                                        rets_elig,
+                                        np.where(np.isfinite(on_elig), on_elig, 0.0),
+                                    )
+                                b_ret[i] = float(np.sum(w_prev * rets_filled))
+                    else:
+                        rets = np.array([ret_matrix[s][i] for s in members_prev], dtype=float)
+                        mcaps_prev = np.array([mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
+                        has_mc = (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
+                        tot_mc_prev = float(np.sum(mcaps_prev[has_mc])) if np.any(has_mc) else 0.0
+                        valid_both = (~np.isnan(rets)) & has_mc
+                        cov_mc_prev = float(np.sum(mcaps_prev[valid_both])) if np.any(valid_both) else 0.0
+                        if tot_mc_prev > 0 and cov_mc_prev >= 0.70 * tot_mc_prev:
+                            w = mcaps_prev[valid_both] / cov_mc_prev
+                            b_ret[i] = float(np.sum(w * rets[valid_both]))
+                            if not np.isnan(b_ret[i]):
+                                on_rets = np.array([on_ret_matrix[s][i] for s in members_prev], dtype=float)
+                                valid_on = (~np.isnan(on_rets)) & (~np.isnan(rets)) & has_mc
+                                cov_mc_on = float(np.sum(mcaps_prev[valid_on])) if np.any(valid_on) else 0.0
+                                if cov_mc_on >= 0.70 * tot_mc_prev:
+                                    w_on = mcaps_prev[valid_on] / cov_mc_on
+                                    cand_on = float(np.sum(w_on * on_rets[valid_on]))
+                                    if math.isfinite(cand_on) and cand_on > -0.99:
+                                        b_on[i] = cand_on
 
             dv_all_i = sorted(set(members_i) | set(dv_extra_i))
             b_dv_1d[i] = sum(
@@ -1259,6 +1305,7 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
             "kind": b["kind"],
             "has_pre2026_pit_holdings": b["has_pre2026_pit_holdings"],
             "weekly_pit_start": b["weekly_pit_start"],
+            "first_disclosure_date": snap_dates[0],
             "first_i": int(first_i),
             "last_i": int(last_i),
             "valid": joint_valid.copy(),
@@ -1332,6 +1379,7 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
     results["equal_basket_regime_summary"] = summary_table
     full_data = {
         "version": results["version"],
+        "strict_pit_disclosures": bool(strict_pit_disclosures),
         "as_of": calendar[-1],
         "calendar_start": calendar[0],
         "calendar": list(calendar),
@@ -1343,6 +1391,8 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
             "sanitized_mcap_anomalies": n_mcap_dropped,
             "n_suspect_price_dates": sum(len(v) for v in suspect_dates.values()),
             "n_bad_open_rows": n_bad_open_rows,
+            "n_partial_open_deferred_days": n_partial_open_deferred_days,
+            "n_partial_close_carry_days": n_partial_close_carry_days,
         },
         "baskets": full_baskets,
     }
@@ -1351,4 +1401,4 @@ def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
 
 def compute_crowding_payload(db_path: Path) -> dict:
     """Compute full V2.2 crowding payload for all 7 US equity theme baskets (strictly read-only)."""
-    return compute_crowding_full(db_path)[0]
+    return compute_crowding_full(db_path, strict_pit_disclosures=False)[0]

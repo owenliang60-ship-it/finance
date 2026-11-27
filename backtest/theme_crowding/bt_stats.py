@@ -94,6 +94,7 @@ def count_forward_drops(
     fwd_arr: np.ndarray,
     horizon: int,
     entry: str,
+    hot_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, int]:
     """Count signal-valid days dropped due to tail horizon vs internal missing data."""
     n = len(valid_mask)
@@ -103,12 +104,16 @@ def count_forward_drops(
         in_horizon[: n - need_end] = True
     valid = np.asarray(valid_mask, dtype=bool)
     finite = np.isfinite(fwd_arr)
-    return {
+    out = {
         "n_valid_signal": int(np.sum(valid)),
         "n_scored": int(np.sum(valid & finite)),
         "n_dropped_tail": int(np.sum(valid & (~in_horizon))),
         "n_dropped_nan": int(np.sum(valid & in_horizon & (~finite))),
     }
+    if hot_mask is not None:
+        hot = np.asarray(hot_mask, dtype=bool)
+        out["n_dropped_tail_hot"] = int(np.sum(valid & hot & (~in_horizon)))
+    return out
 
 
 def _prepare_panel_regressors(
@@ -390,6 +395,121 @@ def panel_placebo_test(
     return p_2s, p_neg, k_valid
 
 
+def panel_placebo_sync_test(
+    baskets: Mapping[str, Mapping[str, Any]],
+    group_kind: str,
+    y_by_basket: Mapping[str, np.ndarray],
+    horizon: int,
+    guard: Optional[int] = None,
+) -> dict:
+    """Run synchronous common-calendar circular-shift placebo test preserving co-crowding."""
+    if not baskets:
+        return {
+            "beta_common": None,
+            "p_placebo_sync_2s": None,
+            "p_placebo_sync_neg": None,
+            "k_placebo_sync": 0,
+            "n_common_days": 0,
+        }
+
+    codes = list(baskets.keys())
+    n_days = len(baskets[codes[0]]["valid"])
+    common_mask = np.ones(n_days, dtype=bool)
+    for c in codes:
+        common_mask &= np.asarray(baskets[c]["valid"], dtype=bool)
+    common_idx = np.flatnonzero(common_mask)
+    n_common = int(len(common_idx))
+
+    if n_common == 0:
+        return {
+            "beta_common": None,
+            "p_placebo_sync_2s": None,
+            "p_placebo_sync_neg": None,
+            "k_placebo_sync": 0,
+            "n_common_days": 0,
+        }
+
+    # Build (n_common, n_baskets) indicator and response matrices
+    n_b = len(codes)
+    d_base = np.full((n_common, n_b), np.nan, dtype=float)
+    y_mat = np.full((n_common, n_b), np.nan, dtype=float)
+    for j, c in enumerate(codes):
+        sts = baskets[c]["states"]
+        y_arr = np.asarray(y_by_basket[c], dtype=float)
+        y_mat[:, j] = y_arr[common_idx]
+        for row_i, cal_i in enumerate(common_idx):
+            s = sts[cal_i]
+            if group_kind == "hot_vs_rest":
+                if s:
+                    d_base[row_i, j] = 1.0 if s in {"WARM", "CROWDED"} else 0.0
+            else:
+                if s == "PULLBACK_HIGHVOL":
+                    d_base[row_i, j] = 1.0
+                elif s == "COLD":
+                    d_base[row_i, j] = 0.0
+
+    def _beta_mat(d_m: np.ndarray) -> Optional[float]:
+        q_xx = 0.0
+        q_xy = 0.0
+        for col in range(n_b):
+            dc = d_m[:, col]
+            yc = y_mat[:, col]
+            m = np.isfinite(dc) & np.isfinite(yc)
+            nv = int(np.sum(m))
+            if nv < 2:
+                continue
+            dv = dc[m]
+            sd = float(np.sum(dv))
+            if not (0.0 < sd < float(nv)):
+                continue
+            yv = yc[m]
+            dt = dv - (sd / float(nv))
+            yt = yv - float(np.mean(yv))
+            q_xx += float(np.dot(dt, dt))
+            q_xy += float(np.dot(dt, yt))
+        if q_xx <= 1e-12:
+            return None
+        return float(q_xy / q_xx)
+
+    beta_common = _beta_mat(d_base)
+    ks = shift_k_list(n_common, horizon, guard=guard)
+    if beta_common is None or not ks:
+        return {
+            "beta_common": beta_common,
+            "p_placebo_sync_2s": None,
+            "p_placebo_sync_neg": None,
+            "k_placebo_sync": 0,
+            "n_common_days": n_common,
+        }
+
+    betas_perm: List[float] = []
+    for k in ks:
+        bk = _beta_mat(np.roll(d_base, k, axis=0))
+        if bk is not None and math.isfinite(bk):
+            betas_perm.append(bk)
+
+    if not betas_perm:
+        return {
+            "beta_common": beta_common,
+            "p_placebo_sync_2s": None,
+            "p_placebo_sync_neg": None,
+            "k_placebo_sync": 0,
+            "n_common_days": n_common,
+        }
+
+    arr = np.asarray(betas_perm, dtype=float)
+    k_valid = int(len(arr))
+    p_2s = float((1 + int(np.sum(np.abs(arr) >= abs(beta_common) - 1e-15))) / (1 + k_valid))
+    p_neg = float((1 + int(np.sum(arr <= beta_common + 1e-15))) / (1 + k_valid))
+    return {
+        "beta_common": beta_common,
+        "p_placebo_sync_2s": p_2s,
+        "p_placebo_sync_neg": p_neg,
+        "k_placebo_sync": k_valid,
+        "n_common_days": n_common,
+    }
+
+
 def extract_entry_indices(states: Sequence[str], start_idx: int, kind: str) -> List[int]:
     """Identify entry indices for a target state set, assuming NEUTRAL before `start_idx`."""
     if kind not in ENTRY_TARGETS:
@@ -413,6 +533,7 @@ def episode_study(
     calendar: Sequence[str],
     horizon: int,
     kind: str,
+    null_mean: float = 0.0,
 ) -> dict:
     """Run hard-window deoverlapped & 5-day anchored clustered episode study."""
     cal_map = {d: i for i, d in enumerate(calendar)}
@@ -456,17 +577,19 @@ def episode_study(
     cluster_means = [float(np.mean([e[2] for e in cl])) for cl in clusters]
     event_values = [e[2] for e in scored_events]
     n_clusters = len(cluster_means)
+    mu0 = float(null_mean)
 
     if n_clusters >= 8:
         arr_c = np.asarray(cluster_means, dtype=float)
-        mean_c = float(np.mean(arr_c))
-        if float(np.std(arr_c, ddof=1)) <= 1e-15:
-            if abs(mean_c) <= 1e-15:
+        diff_c = arr_c - mu0
+        mean_diff = float(np.mean(diff_c))
+        if float(np.std(diff_c, ddof=1)) <= 1e-15:
+            if abs(mean_diff) <= 1e-15:
                 t_stat, p_val = 0.0, 1.0
             else:
-                t_stat, p_val = float(math.copysign(1e12, mean_c)), 0.0
+                t_stat, p_val = float(math.copysign(1e12, mean_diff)), 0.0
         else:
-            res_t = ttest_1samp(arr_c, 0.0)
+            res_t = ttest_1samp(diff_c, 0.0)
             t_stat = float(res_t.statistic)
             p_val = float(res_t.pvalue)
         note = "ok"
@@ -475,9 +598,12 @@ def episode_study(
         p_val = None
         note = "insufficient_clusters"
 
+    mean_cluster = float(np.mean(cluster_means)) if cluster_means else None
+    diff_mean_cluster = (mean_cluster - mu0) if mean_cluster is not None else None
     return {
         "kind": kind,
         "horizon": int(horizon),
+        "null_mean": mu0,
         "n_raw": int(n_raw),
         "n_dedup": int(n_dedup),
         "n_dropped_overlap": int(n_dropped_overlap),
@@ -487,7 +613,8 @@ def episode_study(
         "event_values": event_values,
         "mean_event": float(np.mean(event_values)) if event_values else None,
         "median_event": float(np.median(event_values)) if event_values else None,
-        "mean_cluster": float(np.mean(cluster_means)) if cluster_means else None,
+        "mean_cluster": mean_cluster,
+        "diff_mean_cluster": diff_mean_cluster,
         "median_cluster": float(np.median(cluster_means)) if cluster_means else None,
         "t_stat": t_stat,
         "p_val": p_val,

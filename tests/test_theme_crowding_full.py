@@ -289,3 +289,57 @@ def test_compute_crowding_full_contract_and_dirty_open_guard(tmp_path: Path) -> 
         ) / 3.0
         ema_re = ema_joint_valid(raw_re, ~np.isnan(raw_re), span=3)
         assert np.nanmax(np.abs(ema_re[valid] - crowd[valid])) < 1e-11
+
+
+def test_compute_crowding_full_strict_pit_disclosures_and_frozen_t1_weights(tmp_path: Path) -> None:
+    # Build synthetic DB where SOX/QQQ first disclosures fall INSIDE the calendar (index 25),
+    # and SOX has a missing open on index 650 for one of its members.
+    db_path = tmp_path / "strict_pit_market.db"
+    meta = _build_synthetic_market_db(db_path, n_days=740)
+    dates = meta["dates"]
+    dirty_open_idx = meta["dirty_open_idx"]
+    first_disc_sox = dates[45]
+    first_disc_qqq = dates[45]
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM fmp_fund_disclosure_holdings")
+    conn.executemany(
+        "INSERT INTO fmp_fund_disclosure_holdings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("SOXX", "2023-03-01", "disclosure", 0, "2023-02-28", first_disc_sox, first_disc_sox, "MU", "MU", 1, "ok"),
+            ("SOXX", "2023-03-01", "disclosure", 1, "2023-02-28", first_disc_sox, first_disc_sox, "ASML", "ASML", 1, "ok"),
+            ("QQQ", "2023-03-01", "disclosure", 0, "2023-02-28", first_disc_qqq, first_disc_qqq, "MSFT", "MSFT", 1, "ok"),
+            ("QQQ", "2023-03-01", "disclosure", 1, "2023-02-28", first_disc_qqq, first_disc_qqq, "WBD", "WBD", 1, "ok"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    # Legacy mode clamps k < 0 -> k = 0 (so index 35 after 30-bar IPO warmup ALREADY has b_ret!)
+    legacy_payload, legacy_full = compute_crowding_full(db_path, strict_pit_disclosures=False)
+    assert legacy_full["strict_pit_disclosures"] is False
+    assert np.isfinite(legacy_full["baskets"]["QQQ"]["b_on"][dirty_open_idx])
+    assert np.isfinite(legacy_full["baskets"]["SOX"]["b_ret"][35])
+
+    # Strict PIT mode:
+    # 1) Pre-disclosure dates have empty members (b_ret / b_on are NaN) and first_disclosure_date <= valid_start
+    strict_payload, strict_full = compute_crowding_full(db_path, strict_pit_disclosures=True)
+    assert strict_full["strict_pit_disclosures"] is True
+    assert strict_payload["as_of"] == legacy_payload["as_of"]
+
+    sox_b = strict_full["baskets"]["SOX"]
+    qqq_b = strict_full["baskets"]["QQQ"]
+    assert sox_b["first_disclosure_date"] == first_disc_sox
+    assert qqq_b["first_disclosure_date"] == first_disc_qqq
+    assert first_disc_sox <= strict_full["calendar"][sox_b["first_i"]]
+    assert first_disc_qqq <= strict_full["calendar"][qqq_b["first_i"]]
+    assert np.all(np.isnan(sox_b["b_ret"][:46]))
+    assert np.all(np.isnan(qqq_b["b_ret"][:46]))
+
+    # 2) Partial open quote on WBD at dirty_open_idx forces QQQ b_on[dirty_open_idx] -> NaN (never reweights ex-post!)
+    assert np.isnan(qqq_b["b_on"][dirty_open_idx])
+    assert strict_full["hygiene"]["n_partial_open_deferred_days"] >= 1
+    assert "n_partial_close_carry_days" in strict_full["hygiene"]
+    assert legacy_full["baskets"]["IGV"]["has_pre2026_pit_holdings"] is False
+    assert strict_full["baskets"]["IGV"]["has_pre2026_pit_holdings"] is False
+

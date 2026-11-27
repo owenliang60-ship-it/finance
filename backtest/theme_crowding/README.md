@@ -108,7 +108,7 @@ tests/
   --out-result notes/2026-11-27_美股主题拥挤度回测_result.json \
   --out-data notes/2026-11-27_美股主题拥挤度回测_data.json
 
-# 2. 运行异构独立复算校验器（严禁导入 bt_* 模块；含 8 类篡改负例自检）
+# 2. 运行异构独立复算校验器（严禁导入 bt_* 模块；含 14 类篡改负例自检）
 .venv/bin/python scripts/verify_theme_crowding_backtest.py \
   --result notes/2026-11-27_美股主题拥挤度回测_result.json \
   --data notes/2026-11-27_美股主题拥挤度回测_data.json \

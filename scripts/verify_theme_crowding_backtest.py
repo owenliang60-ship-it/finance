@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.stats import t as t_dist
+from scipy.stats import spearmanr, t as t_dist, ttest_1samp
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -41,6 +41,8 @@ POOLS: Dict[str, Tuple[str, ...]] = {
     "ALL_7": ("SOX", "QQQ", "MEMORY", "SEMI_EQUIP", "HYPERSCALERS", "IGV", "XLF"),
 }
 SINGLE_STRATEGIES = ("BH", "EXIT_LAMP", "EXIT_RED", "HALF_LAMP", "LADDER", "TRIM_WAIT_LOW")
+XS_STRATEGIES = ("XS_EW", "XS_MOM", "XS_MOM_NOLAMP", "XS_LOWCROWD")
+HORIZONS_STATE = (10, 20, 40, 60)
 COST_GRID_BPS = (0.0, 5.0, 10.0, 25.0, 50.0)
 CASH_GRID = (("4.0%", 0.04), ("0.0%", 0.0))
 ENTRY_GRID = ("t1open", "tclose", "t1close")
@@ -50,8 +52,37 @@ def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant rejected: {token}")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float overflow rejected: {token}")
+    return val
+
+
 def _loads_strict(raw_bytes: bytes) -> Any:
-    return json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite)
+    return json.loads(
+        raw_bytes.decode("utf-8"),
+        parse_constant=_reject_non_finite,
+        parse_float=_parse_finite_float,
+    )
+
+
+def _scan_non_finite(obj: Any, path: str = "root") -> Optional[str]:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return f"Non-finite float at {path}: {obj}"
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            err = _scan_non_finite(v, f"{path}.{k}")
+            if err is not None:
+                return err
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            err = _scan_non_finite(v, f"{path}[{idx}]")
+            if err is not None:
+                return err
+    return None
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -60,6 +91,20 @@ def _is_strict_int(val: Any) -> bool:
 
 def _is_finite_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _num_close(rv: Any, hv: Any, tol: float) -> bool:
+    if not (_is_finite_num(rv) and _is_finite_num(hv)):
+        return False
+    return abs(float(rv) - float(hv)) <= tol
+
+
+def _opt_num_close(rv: Any, hv: Any, tol: float) -> bool:
+    if hv is None:
+        return rv is None
+    if rv is None:
+        return False
+    return _num_close(rv, hv, tol)
 
 
 def _check_required_schema(res: Any, data: Any) -> List[dict]:
@@ -84,9 +129,13 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         return failures
 
     meta = res["meta"]
-    for key in ("version", "as_of", "n_days", "data_sha256", "pools", "hygiene"):
+    for key in ("version", "strict_pit_disclosures", "as_of", "n_days", "data_sha256", "pools", "hygiene"):
         if key not in meta:
             _fail("schema_required_key", f"Missing meta.{key}")
+    if meta.get("strict_pit_disclosures") is not True:
+        _fail("strict_pit_disclosures", "meta.strict_pit_disclosures must be True")
+    if data.get("strict_pit_disclosures") is not True:
+        _fail("strict_pit_disclosures", "data.strict_pit_disclosures must be True")
     if "n_days" in meta and not _is_strict_int(meta["n_days"]):
         _fail("int_type", "meta.n_days must be strict int")
     if "n_days" in data and not _is_strict_int(data["n_days"]):
@@ -120,10 +169,10 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         if set(c_ids) != {f"C{k}" for k in range(1, 9)}:
             _fail("schema_required_key", f"confirmatory_tests IDs mismatch: {c_ids}")
         for item in t1["confirmatory_tests"]:
-            for ik in ("beta", "se", "p_val", "p_bh", "p_placebo_2s", "ci90_lo", "ci90_hi", "mde80", "delta_neg", "verdict"):
+            for ik in ("beta", "se", "t_stat", "p_val", "p_bh", "p_placebo_2s", "beta_common", "p_placebo_sync_2s", "ci90_lo", "ci90_hi", "mde80", "delta_neg", "verdict"):
                 if ik not in item:
                     _fail("schema_required_key", f"Missing {item.get('id')}.{ik}")
-            for int_k in ("df", "n_obs", "n_active_days", "n_comp", "n_same_sign", "k_placebo"):
+            for int_k in ("df", "n_obs", "n_active_days", "n_comp", "n_same_sign", "k_placebo", "k_placebo_sync", "n_common_days"):
                 if int_k in item and not _is_strict_int(item[int_k]):
                     _fail("int_type", f"{item.get('id')}.{int_k} must be strict int")
 
@@ -142,6 +191,10 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         for av in ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL"):
             if av not in res["track3"]["ablation"]:
                 _fail("schema_required_key", f"Missing track3.ablation.{av}")
+    if isinstance(res["track3"].get("perturbations"), dict):
+        for pk in ("hot_thresholds", "low_vol_split"):
+            if pk not in res["track3"]["perturbations"]:
+                _fail("schema_required_key", f"Missing track3.perturbations.{pk}")
 
     if isinstance(data.get("baskets"), dict):
         for code in POOLS["ALL_7"]:
@@ -152,6 +205,8 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
                 for srk in ("mom", "exvol", "exvol_ug", "dvshare", "turn", "val", "val500"):
                     if srk not in bd["sub_raw"]:
                         _fail("schema_required_data_key", f"Missing data.baskets.{code}.sub_raw.{srk}")
+            if isinstance(bd, dict) and "first_disclosure_date" not in bd:
+                _fail("schema_required_data_key", f"Missing data.baskets.{code}.first_disclosure_date")
 
     return failures
 
@@ -207,14 +262,12 @@ def _het_forward(
                 path.append(math.exp(log_acc))
 
         fwd_ret[t] = path[-1] - 1.0
-        # Explicit nested-style peak-tracking loop for max drawdown
         mdd = 0.0
-        for j in range(len(path)):
-            peak = path[0]
-            for k in range(1, j + 1):
-                if path[k] > peak:
-                    peak = path[k]
-            dd = path[j] / peak - 1.0
+        peak = path[0]
+        for px in path:
+            if px > peak:
+                peak = px
+            dd = px / peak - 1.0
             if dd < mdd:
                 mdd = dd
         fwd_mdd[t] = mdd
@@ -359,19 +412,27 @@ def _het_placebo_2s(
     if n_min - g < g:
         return None
 
-    state_arrs = {c: np.asarray(bf["states"], dtype=object) for c, bf in baskets_data.items()}
+    d_valid_base: Dict[str, np.ndarray] = {}
+    y_valid_base: Dict[str, np.ndarray] = {}
+    for c, bf in baskets_data.items():
+        vi = valid_idxs[c]
+        sts = bf["states"]
+        if group_kind == "hot_vs_rest":
+            d_valid_base[c] = np.array([1.0 if sts[i] in {"WARM", "CROWDED"} else 0.0 for i in vi], dtype=float)
+        else:
+            d_valid_base[c] = np.array(
+                [1.0 if sts[i] == "PULLBACK_HIGHVOL" else (0.0 if sts[i] == "COLD" else np.nan) for i in vi],
+                dtype=float,
+            )
+        y_valid_base[c] = y_by_b[c][vi]
+
     betas_perm: List[float] = []
     for k in range(g, n_min - g + 1):
         q_xx = 0.0
         q_xy = 0.0
-        for c, st_arr in state_arrs.items():
-            vi = valid_idxs[c]
-            rolled = np.roll(st_arr[vi], k)
-            if group_kind == "hot_vs_rest":
-                d_sub = np.array([1.0 if s in {"WARM", "CROWDED"} else 0.0 for s in rolled], dtype=float)
-            else:
-                d_sub = np.array([1.0 if s == "PULLBACK_HIGHVOL" else (0.0 if s == "COLD" else np.nan) for s in rolled], dtype=float)
-            y_sub = y_by_b[c][vi]
+        for c, d_orig in d_valid_base.items():
+            d_sub = np.roll(d_orig, k)
+            y_sub = y_valid_base[c]
             m = np.isfinite(d_sub) & np.isfinite(y_sub)
             nv = int(np.sum(m))
             if nv < 2:
@@ -392,6 +453,81 @@ def _het_placebo_2s(
         return None
     arr = np.asarray(betas_perm, dtype=float)
     return float((1 + int(np.sum(np.abs(arr) >= abs(obs_beta) - 1e-15))) / (1 + len(arr)))
+
+
+def _het_placebo_sync(
+    baskets_data: Mapping[str, Mapping[str, Any]],
+    group_kind: str,
+    y_by_b: Mapping[str, np.ndarray],
+    horizon: int,
+) -> dict:
+    codes = list(baskets_data.keys())
+    n_days = len(baskets_data[codes[0]]["valid"])
+    common_mask = np.ones(n_days, dtype=bool)
+    for c in codes:
+        common_mask &= np.asarray(baskets_data[c]["valid"], dtype=bool)
+    common_idx = np.flatnonzero(common_mask)
+    n_common = int(len(common_idx))
+    g = max(horizon + 1, 25)
+    if n_common == 0:
+        return {"beta_common": None, "p_placebo_sync_2s": None, "k_placebo_sync": 0, "n_common_days": 0}
+
+    n_b = len(codes)
+    d_base = np.full((n_common, n_b), np.nan, dtype=float)
+    y_mat = np.full((n_common, n_b), np.nan, dtype=float)
+    for j, c in enumerate(codes):
+        sts = baskets_data[c]["states"]
+        y_mat[:, j] = y_by_b[c][common_idx]
+        for r_i, cal_i in enumerate(common_idx):
+            s = sts[cal_i]
+            if group_kind == "hot_vs_rest":
+                if s:
+                    d_base[r_i, j] = 1.0 if s in {"WARM", "CROWDED"} else 0.0
+            else:
+                if s == "PULLBACK_HIGHVOL":
+                    d_base[r_i, j] = 1.0
+                elif s == "COLD":
+                    d_base[r_i, j] = 0.0
+
+    def _beta_sync(d_m: np.ndarray) -> Optional[float]:
+        q_xx = 0.0
+        q_xy = 0.0
+        for j in range(n_b):
+            dc = d_m[:, j]
+            yc = y_mat[:, j]
+            m = np.isfinite(dc) & np.isfinite(yc)
+            nv = int(np.sum(m))
+            if nv < 2:
+                continue
+            dv = dc[m]
+            sd = float(np.sum(dv))
+            if not (0.0 < sd < float(nv)):
+                continue
+            yv = yc[m]
+            dt = dv - sd / float(nv)
+            yt = yv - float(np.mean(yv))
+            q_xx += float(np.dot(dt, dt))
+            q_xy += float(np.dot(dt, yt))
+        return float(q_xy / q_xx) if q_xx > 1e-12 else None
+
+    beta_common = _beta_sync(d_base)
+    if beta_common is None or n_common - g < g:
+        return {"beta_common": beta_common, "p_placebo_sync_2s": None, "k_placebo_sync": 0, "n_common_days": n_common}
+
+    betas_p: List[float] = []
+    for k in range(g, n_common - g + 1):
+        bk = _beta_sync(np.roll(d_base, k, axis=0))
+        if bk is not None and math.isfinite(bk):
+            betas_p.append(bk)
+    if not betas_p:
+        return {"beta_common": beta_common, "p_placebo_sync_2s": None, "k_placebo_sync": 0, "n_common_days": n_common}
+    arr = np.asarray(betas_p, dtype=float)
+    return {
+        "beta_common": beta_common,
+        "p_placebo_sync_2s": float((1 + int(np.sum(np.abs(arr) >= abs(beta_common) - 1e-15))) / (1 + len(arr))),
+        "k_placebo_sync": int(len(arr)),
+        "n_common_days": n_common,
+    }
 
 
 def _build_targets_piecewise(rule: str, states: Sequence[str], start_idx: int) -> List[Optional[float]]:
@@ -452,6 +588,8 @@ def _het_piecewise_single_strategy(
     equity[start_idx] = 1.0
     risky_w = np.full(n_days, np.nan, dtype=float)
     risky_w[start_idx] = 1.0
+    step_turnover = np.zeros(n_days, dtype=float)
+    step_cost = np.zeros(n_days, dtype=float)
     tot_turn = 0.0
     tot_cost = 0.0
     n_trades = 0
@@ -459,8 +597,6 @@ def _het_piecewise_single_strategy(
     s_val = 1.0
     c_val = 0.0
 
-    # Build segments [seg_first_bar .. seg_last_bar]
-    # Before first transition (or full horizon if no transition), apply closed-form compounding
     first_bar = start_idx + 1
     boundaries = [(t_sig + 1, w_new) for t_sig, w_new in transitions]
 
@@ -479,11 +615,9 @@ def _het_piecewise_single_strategy(
 
     cur_bar = first_bar
     for exec_bar, w_new in boundaries:
-        # Hold untouched up to exec_bar - 1
         if exec_bar - 1 >= cur_bar:
             s_val, c_val = _fill_hold_span(cur_bar, exec_bar - 1, s_val, c_val)
 
-        # Execute trade at exec_bar according to entry mode
         r_ex = float(r_clean[exec_bar])
         on_ex = float(on[exec_bar])
         if entry == "tclose":
@@ -493,6 +627,8 @@ def _het_piecewise_single_strategy(
             fee = c * vol
             c_post = e_before - s_new - fee
             if vol > 1e-15 and e_before > 0.0:
+                step_turnover[exec_bar] = vol / e_before
+                step_cost[exec_bar] = fee / e_before
                 tot_turn += vol / e_before
                 tot_cost += fee / e_before
                 n_trades += 1
@@ -509,6 +645,8 @@ def _het_piecewise_single_strategy(
                 fee = c * vol
                 c_post = e_open - s_new - fee
                 if vol > 1e-15 and e_open > 0.0:
+                    step_turnover[exec_bar] = vol / e_open
+                    step_cost[exec_bar] = fee / e_open
                     tot_turn += vol / e_open
                     tot_cost += fee / e_open
                     n_trades += 1
@@ -525,6 +663,8 @@ def _het_piecewise_single_strategy(
                 s_val = s_new
                 c_val = e_before - s_new - fee
                 if vol > 1e-15 and e_before > 0.0:
+                    step_turnover[exec_bar] = vol / e_before
+                    step_cost[exec_bar] = fee / e_before
                     tot_turn += vol / e_before
                     tot_cost += fee / e_before
                     n_trades += 1
@@ -538,6 +678,8 @@ def _het_piecewise_single_strategy(
             s_val = s_new
             c_val = e_before - s_new - fee
             if vol > 1e-15 and e_before > 0.0:
+                step_turnover[exec_bar] = vol / e_before
+                step_cost[exec_bar] = fee / e_before
                 tot_turn += vol / e_before
                 tot_cost += fee / e_before
                 n_trades += 1
@@ -552,6 +694,7 @@ def _het_piecewise_single_strategy(
 
     eq_act = equity[start_idx:]
     n_steps = len(eq_act) - 1
+    total_ret = float(eq_act[-1] / eq_act[0] - 1.0)
     cagr = (eq_act[-1] / eq_act[0]) ** (252.0 / float(n_steps)) - 1.0
     dr = eq_act[1:] / eq_act[:-1] - 1.0
     ex = dr - r_cash
@@ -562,11 +705,16 @@ def _het_piecewise_single_strategy(
     return {
         "start_idx": start_idx,
         "equity": equity,
+        "risky_w": risky_w,
+        "step_turnover": step_turnover,
+        "step_cost": step_cost,
         "equity_end": float(eq_act[-1]),
+        "total_return": total_ret,
         "cagr": float(cagr),
         "sharpe": sharpe,
         "max_dd": mdd,
         "calmar": calmar,
+        "time_in_market": float(np.mean(risky_w[start_idx:])),
         "annual_turnover": float(tot_turn * (252.0 / float(n_steps))),
         "total_cost": float(tot_cost),
         "n_trades": int(n_trades),
@@ -609,7 +757,17 @@ def _het_ablation_scores(bd: Mapping[str, Any]) -> Dict[str, np.ndarray]:
     }
 
 
-def _het_hyst_entries_and_states(sig: np.ndarray, start_v: int) -> Tuple[List[str], List[int]]:
+def _het_hyst_entries_and_states(
+    sig: np.ndarray,
+    start_v: int,
+    d_vol: Optional[np.ndarray] = None,
+    warm_in: float = 8.0,
+    warm_out: float = 7.5,
+    crowd_in: float = 9.0,
+    crowd_out: float = 8.5,
+    vol_hi: float = 7.0,
+    vol_lo: float = 4.0,
+) -> Tuple[List[str], List[int]]:
     n = len(sig)
     states = [""] * n
     entries: List[int] = []
@@ -620,23 +778,38 @@ def _het_hyst_entries_and_states(sig: np.ndarray, start_v: int) -> Tuple[List[st
             continue
         prev_hot = hot_level > 0
         if hot_level == 2:
-            if c < 7.5:
+            if c < warm_out:
                 hot_level = 0
-            elif c < 8.5:
+            elif c < crowd_out:
                 hot_level = 1
         elif hot_level == 1:
-            if c >= 9.0:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c < 7.5:
+            elif c < warm_out:
                 hot_level = 0
         else:
-            if c >= 9.0:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c >= 8.0:
+            elif c >= warm_in:
                 hot_level = 1
         if not prev_hot and hot_level > 0:
             entries.append(i)
-        states[i] = "CROWDED" if hot_level == 2 else ("WARM" if hot_level == 1 else ("NEUTRAL" if c >= 5.0 else "LOW"))
+        if hot_level == 2:
+            states[i] = "CROWDED"
+        elif hot_level == 1:
+            states[i] = "WARM"
+        elif c >= 5.0:
+            states[i] = "NEUTRAL"
+        elif d_vol is not None and math.isfinite(float(d_vol[i])):
+            vv = float(d_vol[i])
+            if vv >= vol_hi:
+                states[i] = "PULLBACK_HIGHVOL"
+            elif vv <= vol_lo:
+                states[i] = "COLD"
+            else:
+                states[i] = "LOW_MILD"
+        else:
+            states[i] = "LOW"
     return states, entries
 
 
@@ -645,6 +818,7 @@ def _het_enter_lamp_episode(
     y_ex: Mapping[str, np.ndarray],
     y_md: Mapping[str, np.ndarray],
     horizon: int,
+    baseline_mdd_mean: float = 0.0,
 ) -> dict:
     raw_by_b: Dict[str, List[int]] = {}
     for code, bd in pit5_data.items():
@@ -693,12 +867,24 @@ def _het_enter_lamp_episode(
 
     cl_ex = [float(np.mean([x[2] for x in cl])) for cl in clusters]
     cl_md = [float(np.mean([x[3] for x in cl])) for cl in clusters]
+    mdd_mean_cl = float(np.mean(cl_md)) if cl_md else None
+    mdd_diff_cl = (mdd_mean_cl - baseline_mdd_mean) if mdd_mean_cl is not None else None
+    if len(cl_md) >= 8:
+        diff_arr = np.asarray(cl_md, dtype=float) - float(baseline_mdd_mean)
+        if float(np.std(diff_arr, ddof=1)) <= 1e-15:
+            mdd_p_val = 1.0 if abs(float(np.mean(diff_arr))) <= 1e-15 else 0.0
+        else:
+            mdd_p_val = float(ttest_1samp(diff_arr, 0.0).pvalue)
+    else:
+        mdd_p_val = None
     return {
         "n_raw": n_raw,
         "n_dedup": n_dedup,
         "n_clusters": len(clusters),
         "excess_mean_cluster": float(np.mean(cl_ex)) if cl_ex else None,
-        "mdd_mean_cluster": float(np.mean(cl_md)) if cl_md else None,
+        "mdd_mean_cluster": mdd_mean_cl,
+        "mdd_diff_mean_cluster": mdd_diff_cl,
+        "mdd_p_val": mdd_p_val,
     }
 
 
@@ -710,16 +896,33 @@ def _het_composite_metrics(
 ) -> dict:
     starts = {c: int(single_map[c]["start_idx"]) for c in pcodes}
     comp_start = min(starts.values())
-    comp_eq = np.full(n_days, np.nan, dtype=float)
-    comp_eq[comp_start] = 1.0
-    for i in range(comp_start + 1, n_days):
-        rs = [
-            single_map[c]["equity"][i] / single_map[c]["equity"][i - 1] - 1.0
-            for c in pcodes if i > starts[c]
-        ]
-        comp_eq[i] = comp_eq[i - 1] * (1.0 + float(np.mean(rs)))
-    eq_act = comp_eq[comp_start:]
+    n_sl = len(pcodes)
+    ret_mat = np.full((n_sl, n_days), np.nan, dtype=float)
+    rw_mat = np.full((n_sl, n_days), np.nan, dtype=float)
+    tn_mat = np.full((n_sl, n_days), np.nan, dtype=float)
+    cs_mat = np.full((n_sl, n_days), np.nan, dtype=float)
+    for idx_c, c in enumerate(pcodes):
+        st = starts[c]
+        sm = single_map[c]
+        if st + 1 < n_days:
+            eq_c = sm["equity"]
+            ret_mat[idx_c, st + 1 :] = eq_c[st + 1 :] / eq_c[st:-1] - 1.0
+            rw_mat[idx_c, st + 1 :] = sm["risky_w"][st + 1 :]
+            tn_mat[idx_c, st + 1 :] = sm["step_turnover"][st + 1 :]
+            cs_mat[idx_c, st + 1 :] = sm["step_cost"][st + 1 :]
+
+    init_rw = [float(single_map[c]["risky_w"][comp_start]) for c in pcodes if starts[c] == comp_start]
+    rw0 = float(np.mean(init_rw)) if init_rw else 1.0
+    sl = slice(comp_start + 1, n_days)
+    r_mean = np.nanmean(ret_mat[:, sl], axis=0)
+    comp_eq_tail = np.cumprod(1.0 + r_mean)
+    eq_act = np.concatenate(([1.0], comp_eq_tail))
+    comp_rw_act = np.concatenate(([rw0], np.nanmean(rw_mat[:, sl], axis=0)))
+    comp_turn_tail = np.nanmean(tn_mat[:, sl], axis=0)
+    comp_cost_tail = np.nanmean(cs_mat[:, sl], axis=0)
+
     n_steps = len(eq_act) - 1
+    total_ret = float(eq_act[-1] / eq_act[0] - 1.0)
     cagr = (eq_act[-1] / eq_act[0]) ** (252.0 / float(n_steps)) - 1.0
     dr = eq_act[1:] / eq_act[:-1] - 1.0
     r_cash = (1.0 + cash_rate) ** (1.0 / 252.0) - 1.0
@@ -728,7 +931,18 @@ def _het_composite_metrics(
     sharpe = float(np.mean(ex) / ex_std * math.sqrt(252.0)) if ex_std > 1e-12 else 0.0
     mdd = float(np.min(eq_act / np.maximum.accumulate(eq_act) - 1.0))
     calmar = float(cagr / abs(mdd)) if mdd < -1e-12 else 0.0
-    return {"cagr": float(cagr), "sharpe": sharpe, "max_dd": mdd, "calmar": calmar}
+    return {
+        "equity_end": float(eq_act[-1]),
+        "total_return": total_ret,
+        "cagr": float(cagr),
+        "sharpe": sharpe,
+        "max_dd": mdd,
+        "calmar": calmar,
+        "time_in_market": float(np.mean(comp_rw_act)),
+        "annual_turnover": float(np.sum(comp_turn_tail) * (252.0 / float(n_steps))),
+        "total_cost": float(np.sum(comp_cost_tail)),
+        "n_trades": int(sum(int(single_map[c]["n_trades"]) for c in pcodes)),
+    }
 
 
 def _het_strategy_placebo(
@@ -742,44 +956,542 @@ def _het_strategy_placebo(
     valid_idxs = {c: np.flatnonzero(np.asarray(pit5_data[c]["valid"], dtype=bool)) for c in pit5_codes}
     n_min = min(len(v) for v in valid_idxs.values())
     g = 25
-    if n_min - g < g:
-        return {"EXIT_LAMP": {"p_sharpe_hi": None}, "HALF_LAMP": {"p_mdd_hi": None}}
 
     rets = {c: np.array([np.nan if x is None else float(x) for x in pit5_data[c]["b_ret"]], dtype=float) for c in pit5_codes}
     ons = {c: np.array([np.nan if x is None else float(x) for x in pit5_data[c]["b_on"]], dtype=float) for c in pit5_codes}
     starts = {c: int(pit5_data[c]["first_i"]) for c in pit5_codes}
     state_arrs = {c: np.asarray(pit5_data[c]["states"], dtype=object) for c in pit5_codes}
 
-    obs_d_sh_ex = obs_ex_m["sharpe"] - bh_m["sharpe"]
-    obs_d_md_hf = obs_hf_m["max_dd"] - bh_m["max_dd"]
-    ex_d_sharpes: List[float] = []
-    hf_d_mdds: List[float] = []
+    p_sh, p_md = None, None
+    if n_min - g >= g:
+        obs_d_sh_ex = obs_ex_m["sharpe"] - bh_m["sharpe"]
+        obs_d_md_hf = obs_hf_m["max_dd"] - bh_m["max_dd"]
+        ex_d_sharpes: List[float] = []
+        hf_d_mdds: List[float] = []
+        for k in range(g, n_min - g + 1):
+            shifted_sts: Dict[str, List[str]] = {}
+            for c in pit5_codes:
+                out = np.full(n_days, "", dtype=object)
+                vi = valid_idxs[c]
+                out[vi] = np.roll(state_arrs[c][vi], k)
+                shifted_sts[c] = out.tolist()
+            ex_sleeves = {
+                c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "EXIT_LAMP", "t1open", 10.0, 0.04)
+                for c in pit5_codes
+            }
+            hf_sleeves = {
+                c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "HALF_LAMP", "t1open", 10.0, 0.04)
+                for c in pit5_codes
+            }
+            mk_ex = _het_composite_metrics(ex_sleeves, pit5_codes, n_days, 0.04)
+            mk_hf = _het_composite_metrics(hf_sleeves, pit5_codes, n_days, 0.04)
+            ex_d_sharpes.append(mk_ex["sharpe"] - bh_m["sharpe"])
+            hf_d_mdds.append(mk_hf["max_dd"] - bh_m["max_dd"])
+        k_cnt = len(ex_d_sharpes)
+        p_sh = float((1 + int(np.sum(np.asarray(ex_d_sharpes) >= obs_d_sh_ex - 1e-15))) / (1 + k_cnt))
+        p_md = float((1 + int(np.sum(np.asarray(hf_d_mdds) >= obs_d_md_hf - 1e-15))) / (1 + k_cnt))
 
-    for k in range(g, n_min - g + 1):
-        shifted_sts: Dict[str, List[str]] = {}
+    # Synchronous common-window placebo
+    common_start = max(starts.values())
+    n_common = n_days - common_start
+    p_sh_sync, p_md_sync = None, None
+    if n_common - g >= g and n_days - common_start >= 2:
+        bh_sync = _het_composite_metrics(
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "BH", "t1open", 10.0, 0.04) for c in pit5_codes},
+            pit5_codes, n_days, 0.04,
+        )
+        ex_sync = _het_composite_metrics(
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+            pit5_codes, n_days, 0.04,
+        )
+        hf_sync = _het_composite_metrics(
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+            pit5_codes, n_days, 0.04,
+        )
+        obs_ds_sync = ex_sync["sharpe"] - bh_sync["sharpe"]
+        obs_dm_sync = hf_sync["max_dd"] - bh_sync["max_dd"]
+        prefix = [""] * common_start
+        slices = {c: state_arrs[c][common_start:] for c in pit5_codes}
+        ds_list: List[float] = []
+        dm_list: List[float] = []
+        for k in range(g, n_common - g + 1):
+            sync_sts = {c: prefix + np.roll(slices[c], k).tolist() for c in pit5_codes}
+            ex_s = _het_composite_metrics(
+                {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+                pit5_codes, n_days, 0.04,
+            )
+            hf_s = _het_composite_metrics(
+                {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+                pit5_codes, n_days, 0.04,
+            )
+            ds_list.append(ex_s["sharpe"] - bh_sync["sharpe"])
+            dm_list.append(hf_s["max_dd"] - bh_sync["max_dd"])
+        kc = len(ds_list)
+        p_sh_sync = float((1 + int(np.sum(np.asarray(ds_list) >= obs_ds_sync - 1e-15))) / (1 + kc))
+        p_md_sync = float((1 + int(np.sum(np.asarray(dm_list) >= obs_dm_sync - 1e-15))) / (1 + kc))
+
+    return {
+        "EXIT_LAMP": {"p_sharpe_hi": p_sh, "p_sharpe_hi_sync": p_sh_sync},
+        "HALF_LAMP": {"p_mdd_hi": p_md, "p_mdd_hi_sync": p_md_sync},
+    }
+
+
+def _het_cross_rotation(
+    baskets_data: Mapping[str, Mapping[str, Any]],
+    pcodes: Sequence[str],
+    n_days: int,
+    top_k: int,
+    entry: str,
+    cash_rate_annual: float,
+    cost_bps: float = 10.0,
+    rebalance_freq: int = 21,
+) -> Dict[str, dict]:
+    codes = sorted(pcodes)
+    n_assets = len(codes)
+    pos = {c: idx for idx, c in enumerate(codes)}
+    ret_mat = np.vstack([np.array([np.nan if x is None else float(x) for x in baskets_data[c]["b_ret"]], dtype=float) for c in codes])
+    on_mat = np.vstack([np.array([np.nan if x is None else float(x) for x in baskets_data[c]["b_on"]], dtype=float) for c in codes])
+    val_mat = np.vstack([np.asarray(baskets_data[c]["valid"], dtype=bool) for c in codes])
+    nav_mat = np.vstack([np.array([np.nan if x is None else float(x) for x in baskets_data[c]["b_nav"]], dtype=float) for c in codes])
+    crowd_mat = np.vstack([np.array([np.nan if x is None else float(x) for x in baskets_data[c]["crowd"]], dtype=float) for c in codes])
+
+    xs_start = int(np.flatnonzero(np.sum(val_mat, axis=0) >= min(3, n_assets))[0])
+    c_fee = cost_bps * 1e-4
+    r_cash = (1.0 + cash_rate_annual) ** (1.0 / 252.0) - 1.0
+
+    out: Dict[str, dict] = {}
+    for rule in XS_STRATEGIES:
+        targets: List[Optional[np.ndarray]] = [None] * n_days
+        n_rebal = 0
+        for t in range(xs_start, n_days - 1):
+            if (t - xs_start) % rebalance_freq != 0:
+                continue
+            vcodes = [c for c in codes if val_mat[pos[c], t]]
+            wv = np.zeros(n_assets, dtype=float)
+            if rule == "XS_EW":
+                if vcodes:
+                    wt = 1.0 / float(len(vcodes))
+                    for c in vcodes:
+                        wv[pos[c]] = wt
+            elif rule in {"XS_MOM", "XS_MOM_NOLAMP"}:
+                sc: List[Tuple[float, str]] = []
+                for c in vcodes:
+                    p = pos[c]
+                    if rule == "XS_MOM_NOLAMP" and baskets_data[c]["states"][t] in {"WARM", "CROWDED"}:
+                        continue
+                    if t >= 126 and nav_mat[p, t - 126] > 0.0 and nav_mat[p, t] > 0.0:
+                        mv = float(nav_mat[p, t] / nav_mat[p, t - 126] - 1.0)
+                        if math.isfinite(mv):
+                            sc.append((mv, c))
+                sc.sort(key=lambda item: (-item[0], item[1]))
+                wt = 1.0 / float(top_k) if top_k > 0 else 0.0
+                for _, c in sc[:top_k]:
+                    wv[pos[c]] = wt
+            else:
+                sc_c = [(float(crowd_mat[pos[c], t]), c) for c in vcodes if math.isfinite(float(crowd_mat[pos[c], t]))]
+                sc_c.sort(key=lambda item: (item[0], item[1]))
+                wt = 1.0 / float(top_k) if top_k > 0 else 0.0
+                for _, c in sc_c[:top_k]:
+                    wv[pos[c]] = wt
+            targets[t] = wv
+            n_rebal += 1
+
+        s_vec = np.zeros(n_assets, dtype=float)
+        c_val = 1.0
+        eq = np.full(n_days, np.nan, dtype=float)
+        rw = np.full(n_days, np.nan, dtype=float)
+        eq[xs_start] = 1.0
+        rw[xs_start] = 0.0
+        tot_turn = 0.0
+        tot_cost = 0.0
+        n_tr = 0
+        pend_w: Optional[np.ndarray] = None
+
+        def _do_trade(s_cur: np.ndarray, c_cur: float, w_req: np.ndarray) -> Tuple[np.ndarray, float]:
+            nonlocal tot_turn, tot_cost, n_tr
+            eb = float(np.sum(s_cur)) + c_cur
+            sn = w_req * eb
+            vol = float(np.sum(np.abs(sn - s_cur)))
+            fee = c_fee * vol
+            cn = eb - float(np.sum(sn)) - fee
+            if vol > 1e-15 and eb > 0.0:
+                tot_turn += vol / eb
+                tot_cost += fee / eb
+                n_tr += 1
+            return sn, cn
+
+        for t in range(xs_start, n_days - 1):
+            i = t + 1
+            if targets[t] is not None:
+                pend_w = targets[t]
+            raw_ok = np.isfinite(ret_mat[:, i])
+            r_i = np.where(raw_ok, ret_mat[:, i], 0.0)
+            if pend_w is not None:
+                inv = (np.abs(s_vec) > 1e-15) | (np.abs(pend_w) > 1e-15)
+                if entry == "tclose":
+                    if np.all(raw_ok | (~inv)):
+                        s_vec, c_val = _do_trade(s_vec, c_val, pend_w)
+                        pend_w = None
+                    s_vec = s_vec * (1.0 + r_i)
+                    c_val = c_val * (1.0 + r_cash)
+                elif entry == "t1open":
+                    on_ok = all(math.isfinite(float(on_mat[k, i])) and float(on_mat[k, i]) > -0.99 for k in np.flatnonzero(inv))
+                    if on_ok:
+                        ov = np.where(inv, on_mat[:, i], 0.0)
+                        s_op = s_vec * (1.0 + ov)
+                        s_p, c_p = _do_trade(s_op, c_val, pend_w)
+                        pend_w = None
+                        s_vec = s_p * (1.0 + np.where(inv, (1.0 + r_i) / (1.0 + ov) - 1.0, 0.0))
+                        c_val = c_p * (1.0 + r_cash)
+                    else:
+                        s_vec = s_vec * (1.0 + r_i)
+                        c_val = c_val * (1.0 + r_cash)
+                        if np.all(raw_ok | (~inv)):
+                            s_vec, c_val = _do_trade(s_vec, c_val, pend_w)
+                            pend_w = None
+                else:
+                    s_vec = s_vec * (1.0 + r_i)
+                    c_val = c_val * (1.0 + r_cash)
+                    if np.all(raw_ok | (~inv)):
+                        s_vec, c_val = _do_trade(s_vec, c_val, pend_w)
+                        pend_w = None
+            else:
+                s_vec = s_vec * (1.0 + r_i)
+                c_val = c_val * (1.0 + r_cash)
+            eq_i = float(np.sum(s_vec)) + c_val
+            eq[i] = eq_i
+            rw[i] = float(np.sum(s_vec)) / eq_i if eq_i > 0.0 else 0.0
+
+        ea = eq[xs_start:]
+        ns = len(ea) - 1
+        tret = float(ea[-1] / ea[0] - 1.0)
+        cg = (ea[-1] / ea[0]) ** (252.0 / float(ns)) - 1.0
+        dr = ea[1:] / ea[:-1] - 1.0
+        ex = dr - r_cash
+        exs = float(np.std(ex, ddof=1)) if len(ex) >= 2 else 0.0
+        sh = float(np.mean(ex) / exs * math.sqrt(252.0)) if exs > 1e-12 else 0.0
+        md = float(np.min(ea / np.maximum.accumulate(ea) - 1.0))
+        ca = float(cg / abs(md)) if md < -1e-12 else 0.0
+        out[rule] = {
+            "n_rebalances": n_rebal,
+            "equity_end": float(ea[-1]),
+            "metrics": {
+                "total_return": tret,
+                "cagr": float(cg),
+                "sharpe": sh,
+                "max_dd": md,
+                "calmar": ca,
+                "time_in_market": float(np.mean(rw[xs_start:])),
+                "annual_turnover": float(tot_turn * (252.0 / float(ns))),
+                "total_cost": float(tot_cost),
+                "n_trades": n_tr,
+            },
+        }
+    return out
+
+
+def _het_spearman_safe(x: np.ndarray, y: np.ndarray) -> Optional[float]:
+    m = np.isfinite(x) & np.isfinite(y)
+    if int(np.sum(m)) < 3:
+        return None
+    xv, yv = x[m], y[m]
+    if float(np.std(xv)) <= 1e-12 or float(np.std(yv)) <= 1e-12:
+        return 0.0
+    v = float(spearmanr(xv, yv).statistic)
+    return v if math.isfinite(v) else None
+
+
+def _het_judge_c(item: Mapping[str, Any], exp_dir: str) -> str:
+    b_v = item.get("beta")
+    pbh_v = item.get("p_bh")
+    ppl_v = item.get("p_placebo_2s")
+    clo = item.get("ci90_lo")
+    chi = item.get("ci90_hi")
+    dneg = item.get("delta_neg")
+    nc = int(item.get("n_comp", 0))
+    ns = int(item.get("n_same_sign", 0))
+    if b_v is None or pbh_v is None:
+        return "证据不足"
+    if (
+        ppl_v is not None
+        and pbh_v < 0.10
+        and ppl_v < 0.10
+        and ((b_v < 0.0) if exp_dir == "neg" else (abs(b_v) > 1e-15))
+        and nc >= 3
+        and ns >= math.ceil(0.8 * nc)
+    ):
+        return "支持"
+    if (
+        (clo is not None and chi is not None and dneg is not None and clo >= -dneg and chi <= dneg)
+        or (exp_dir == "neg" and b_v > 0.0 and pbh_v < 0.10)
+    ):
+        return "反驳"
+    return "证据不足"
+
+
+def _het_roles_from_inputs(
+    v_map: Mapping[str, str],
+    bh_m: Mapping[str, float],
+    ex_m: Mapping[str, float],
+    hf_m: Mapping[str, float],
+    p_sh_ex: Optional[float],
+    p_md_hf: Optional[float],
+) -> Dict[str, dict]:
+    return {
+        "thermometer": {
+            "verdict": (
+                "支持" if (v_map["C3"] == "支持" or v_map["C4"] == "支持")
+                else ("反驳" if (v_map["C3"] == "反驳" and v_map["C4"] == "反驳") else "证据不足")
+            )
+        },
+        "low_split": {
+            "verdict": (
+                "支持" if any(v_map[f"C{k}"] == "支持" for k in range(5, 9))
+                else ("反驳" if all(v_map[f"C{k}"] == "反驳" for k in range(5, 9)) else "证据不足")
+            )
+        },
+        "hard_timing": {
+            "verdict": (
+                "支持" if (ex_m["sharpe"] > bh_m["sharpe"] and ex_m["max_dd"] > bh_m["max_dd"] and p_sh_ex is not None and p_sh_ex < 0.10)
+                else ("反驳" if (ex_m["cagr"] < bh_m["cagr"] - 0.02 and ex_m["sharpe"] <= bh_m["sharpe"]) else "证据不足")
+            )
+        },
+        "partial_harvest": {
+            "verdict": (
+                "支持" if (hf_m["max_dd"] > bh_m["max_dd"] and p_md_hf is not None and p_md_hf < 0.10 and hf_m["calmar"] > bh_m["calmar"])
+                else ("反驳" if (hf_m["calmar"] < bh_m["calmar"] and hf_m["max_dd"] <= bh_m["max_dd"]) else "证据不足")
+            )
+        },
+    }
+
+
+def _het_compute_ablation(
+    pit5_data: Mapping[str, Mapping[str, Any]],
+    fwd_ex: Mapping[int, Mapping[str, np.ndarray]],
+    fwd_md: Mapping[int, Mapping[str, np.ndarray]],
+    n_days: int,
+) -> Dict[str, dict]:
+    ab_variants = ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL")
+    pit5_codes = list(pit5_data.keys())
+    het_ab_scores = {c: _het_ablation_scores(pit5_data[c]) for c in pit5_codes}
+    common_masks: Dict[str, np.ndarray] = {}
+    common_starts: Dict[str, int] = {}
+    for c in pit5_codes:
+        mask = np.ones(n_days, dtype=bool)
+        for v in ab_variants:
+            mask &= np.isfinite(het_ab_scores[c][v])
+        common_masks[c] = mask
+        common_starts[c] = int(np.flatnonzero(mask)[0]) if np.any(mask) else n_days
+
+    out: Dict[str, dict] = {}
+    for var in ab_variants:
+        sp_l: Dict[str, List[float]] = {"x20": [], "x60": [], "mdd20": [], "mdd60": []}
+        ann_cross: List[float] = []
+        tot_ent = 0
+        ep_durs: List[int] = []
+        b5_d = b5_e = b20_d = b20_e = 0
+        ex_sl: Dict[str, dict] = {}
+        hf_sl: Dict[str, dict] = {}
         for c in pit5_codes:
-            out = np.full(n_days, "", dtype=object)
-            vi = valid_idxs[c]
-            out[vi] = np.roll(state_arrs[c][vi], k)
-            shifted_sts[c] = out.tolist()
+            bd = pit5_data[c]
+            cm = common_masks[c]
+            sig = np.where(cm, het_ab_scores[c][var], np.nan)
+            sv = common_starts[c]
+            v_idx = np.flatnonzero(cm)
+            d_vol = np.array([np.nan if x is None else float(x) for x in bd["d_vol"]], dtype=float)
+            sts, ent = _het_hyst_entries_and_states(sig, sv, d_vol=d_vol)
+            tot_ent += len(ent)
 
-        ex_sleeves = {
-            c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "EXIT_LAMP", "t1open", 10.0, 0.04)
-            for c in pit5_codes
-        }
-        hf_sleeves = {
-            c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "HALF_LAMP", "t1open", 10.0, 0.04)
-            for c in pit5_codes
-        }
-        mk_ex = _het_composite_metrics(ex_sleeves, pit5_codes, n_days, 0.04)
-        mk_hf = _het_composite_metrics(hf_sleeves, pit5_codes, n_days, 0.04)
-        ex_d_sharpes.append(mk_ex["sharpe"] - bh_m["sharpe"])
-        hf_d_mdds.append(mk_hf["max_dd"] - bh_m["max_dd"])
+            for k_sp, y_a in (("x20", fwd_ex[20][c]), ("x60", fwd_ex[60][c]), ("mdd20", fwd_md[20][c]), ("mdd60", fwd_md[60][c])):
+                spv = _het_spearman_safe(sig, y_a)
+                if spv is not None:
+                    sp_l[k_sp].append(spv)
 
-    k_cnt = len(ex_d_sharpes)
-    p_sh = float((1 + int(np.sum(np.asarray(ex_d_sharpes) >= obs_d_sh_ex - 1e-15))) / (1 + k_cnt))
-    p_md = float((1 + int(np.sum(np.asarray(hf_d_mdds) >= obs_d_md_hf - 1e-15))) / (1 + k_cnt))
-    return {"EXIT_LAMP": {"p_sharpe_hi": p_sh}, "HALF_LAMP": {"p_mdd_hi": p_md}}
+            nc8 = 0
+            pge8 = False
+            for idx_i in v_idx:
+                g8 = float(sig[idx_i]) >= 8.0
+                if g8 and not pge8:
+                    nc8 += 1
+                pge8 = g8
+            ann_cross.append(float(nc8 * 252.0 / len(v_idx)) if len(v_idx) else 0.0)
+
+            cur_d = 0
+            for idx_i in range(sv, n_days):
+                st_i = sts[idx_i]
+                if not st_i:
+                    continue
+                if st_i in {"WARM", "CROWDED"}:
+                    cur_d += 1
+                elif cur_d > 0:
+                    ep_durs.append(cur_d)
+                    cur_d = 0
+            if cur_d > 0:
+                ep_durs.append(cur_d)
+
+            dd60 = np.array([np.nan if x is None else float(x) for x in bd["dd60"]], dtype=float)
+            ent_set = set(ent)
+            for idx_i in v_idx:
+                dv = float(dd60[idx_i]) if math.isfinite(float(dd60[idx_i])) else 0.0
+                g8 = float(sig[idx_i]) >= 8.0
+                if dv > 0.05:
+                    if g8:
+                        b5_d += 1
+                    if idx_i in ent_set:
+                        b5_e += 1
+                if dv >= 0.20:
+                    if g8:
+                        b20_d += 1
+                    if idx_i in ent_set:
+                        b20_e += 1
+
+            br = np.array([np.nan if x is None else float(x) for x in bd["b_ret"]], dtype=float)
+            bo = np.array([np.nan if x is None else float(x) for x in bd["b_on"]], dtype=float)
+            ex_sl[c] = _het_piecewise_single_strategy(br, bo, sts, sv, "EXIT_LAMP", "t1open", 10.0, 0.04)
+            hf_sl[c] = _het_piecewise_single_strategy(br, bo, sts, sv, "HALF_LAMP", "t1open", 10.0, 0.04)
+
+        out[var] = {
+            "mean_spearman": {k: float(np.mean(v)) if v else None for k, v in sp_l.items()},
+            "ann_cross_ge8": float(np.mean(ann_cross)) if ann_cross else 0.0,
+            "n_hyst_entries": int(tot_ent),
+            "mean_episode_days": float(np.mean(ep_durs)) if ep_durs else 0.0,
+            "bear_dd_gt5_days_ge8": int(b5_d),
+            "bear_dd_gt5_new_lamps": int(b5_e),
+            "bear_dd_ge20_days_ge8": int(b20_d),
+            "bear_dd_ge20_new_lamps": int(b20_e),
+            "exit_lamp": _het_composite_metrics(ex_sl, pit5_codes, n_days, 0.04),
+            "half_lamp": _het_composite_metrics(hf_sl, pit5_codes, n_days, 0.04),
+        }
+    return out
+
+
+def _het_run_c_battery(
+    pit5_data: Mapping[str, Mapping[str, Any]],
+    fwd_ex: Mapping[int, Mapping[str, np.ndarray]],
+    fwd_md: Mapping[int, Mapping[str, np.ndarray]],
+    n_days: int,
+) -> Tuple[List[dict], Dict[str, str]]:
+    pit5_codes = list(pit5_data.keys())
+    c_specs = [
+        ("C1", "hot_vs_rest", 20, "neg", fwd_ex[20]),
+        ("C2", "hot_vs_rest", 60, "neg", fwd_ex[60]),
+        ("C3", "hot_vs_rest", 20, "neg", fwd_md[20]),
+        ("C4", "hot_vs_rest", 60, "neg", fwd_md[60]),
+        ("C5", "pb_vs_cold", 20, "two_sided", fwd_ex[20]),
+        ("C6", "pb_vs_cold", 60, "two_sided", fwd_ex[60]),
+        ("C7", "pb_vs_cold", 20, "two_sided", fwd_md[20]),
+        ("C8", "pb_vs_cold", 60, "two_sided", fwd_md[60]),
+    ]
+    c_list: List[dict] = []
+    for tid, gk, h, exp_dir, ym in c_specs:
+        d_map: Dict[str, np.ndarray] = {}
+        for c in pit5_codes:
+            sts = pit5_data[c]["states"]
+            arr = np.full(n_days, np.nan, dtype=float)
+            for i, s in enumerate(sts):
+                if gk == "hot_vs_rest":
+                    if s:
+                        arr[i] = 1.0 if s in {"WARM", "CROWDED"} else 0.0
+                else:
+                    if s == "PULLBACK_HIGHVOL":
+                        arr[i] = 1.0
+                    elif s == "COLD":
+                        arr[i] = 0.0
+            d_map[c] = arr
+        est = _het_panel_lstsq_bartlett(d_map, {c: ym[c] for c in pit5_codes}, horizon=h)
+        p_pl = _het_placebo_2s(est["beta"], pit5_data, gk, {c: ym[c] for c in pit5_codes}, horizon=h)
+        sync = _het_placebo_sync(pit5_data, gk, {c: ym[c] for c in pit5_codes}, horizon=h)
+        c_list.append({
+            "id": tid, "exp_dir": exp_dir, **est,
+            "p_placebo_2s": p_pl,
+            "beta_common": sync["beta_common"],
+            "p_placebo_sync_2s": sync["p_placebo_sync_2s"],
+            "k_placebo_sync": sync["k_placebo_sync"],
+            "n_common_days": sync["n_common_days"],
+        })
+    pbhs = _het_bh_adjust([x["p_val"] for x in c_list])
+    v_map: Dict[str, str] = {}
+    for item, p_bh in zip(c_list, pbhs):
+        item["p_bh"] = p_bh
+        v = _het_judge_c(item, item["exp_dir"])
+        item["verdict"] = v
+        v_map[item["id"]] = v
+    return c_list, v_map
+
+
+def _het_compute_perturbations(
+    pit5_data: Mapping[str, Mapping[str, Any]],
+    base_c_list: Sequence[dict],
+    base_comp_prim: Mapping[str, dict],
+    base_pl: Mapping[str, dict],
+    base_roles: Mapping[str, dict],
+    fwd_ex: Mapping[int, Mapping[str, np.ndarray]],
+    fwd_md: Mapping[int, Mapping[str, np.ndarray]],
+    n_days: int,
+) -> dict:
+    pit5_codes = list(pit5_data.keys())
+    hot_out: Dict[str, dict] = {}
+    for key, wi, wo, ci, co in (
+        ("minus_05", 7.5, 7.0, 8.5, 8.0),
+        ("baseline", 8.0, 7.5, 9.0, 8.5),
+        ("plus_05", 8.5, 8.0, 9.5, 9.0),
+    ):
+        if key == "baseline":
+            hot_out[key] = {
+                "c_tests": {x["id"]: x for x in base_c_list if x["id"] in {"C1", "C2", "C3", "C4"}},
+                "exit_lamp": base_comp_prim["EXIT_LAMP"],
+                "half_lamp": base_comp_prim["HALF_LAMP"],
+                "bh": base_comp_prim["BH"],
+                "placebo": base_pl,
+                "roles": {k: base_roles[k]["verdict"] for k in ("thermometer", "hard_timing", "partial_harvest")},
+            }
+            continue
+        mod_b: Dict[str, dict] = {}
+        sl_by_r: Dict[str, Dict[str, dict]] = {"BH": {}, "EXIT_LAMP": {}, "HALF_LAMP": {}}
+        for c in pit5_codes:
+            bd = pit5_data[c]
+            crowd = np.array([np.nan if x is None else float(x) for x in bd["crowd"]], dtype=float)
+            d_vol = np.array([np.nan if x is None else float(x) for x in bd["d_vol"]], dtype=float)
+            st, _ = _het_hyst_entries_and_states(crowd, int(bd["first_i"]), d_vol=d_vol, warm_in=wi, warm_out=wo, crowd_in=ci, crowd_out=co)
+            mod_b[c] = {**bd, "states": st}
+            br = np.array([np.nan if x is None else float(x) for x in bd["b_ret"]], dtype=float)
+            bo = np.array([np.nan if x is None else float(x) for x in bd["b_on"]], dtype=float)
+            for r in ("BH", "EXIT_LAMP", "HALF_LAMP"):
+                sl_by_r[r][c] = _het_piecewise_single_strategy(br, bo, st, int(bd["first_i"]), r, "t1open", 10.0, 0.04)
+        all_8, vm = _het_run_c_battery(mod_b, fwd_ex, fwd_md, n_days)
+        comp_m = {r: _het_composite_metrics(sl_by_r[r], pit5_codes, n_days, 0.04) for r in ("BH", "EXIT_LAMP", "HALF_LAMP")}
+        pl_m = _het_strategy_placebo(mod_b, comp_m["BH"], comp_m["EXIT_LAMP"], comp_m["HALF_LAMP"], n_days)
+        rl_m = _het_roles_from_inputs(vm, comp_m["BH"], comp_m["EXIT_LAMP"], comp_m["HALF_LAMP"], pl_m["EXIT_LAMP"]["p_sharpe_hi"], pl_m["HALF_LAMP"]["p_mdd_hi"])
+        hot_out[key] = {
+            "c_tests": {x["id"]: x for x in all_8 if x["id"] in {"C1", "C2", "C3", "C4"}},
+            "exit_lamp": comp_m["EXIT_LAMP"],
+            "half_lamp": comp_m["HALF_LAMP"],
+            "bh": comp_m["BH"],
+            "placebo": pl_m,
+            "roles": {k: rl_m[k]["verdict"] for k in ("thermometer", "hard_timing", "partial_harvest")},
+        }
+
+    low_out: Dict[str, dict] = {}
+    for key, vhi, vlo in (("tight_05", 6.5, 4.5), ("baseline", 7.0, 4.0), ("wide_05", 7.5, 3.5)):
+        if key == "baseline":
+            low_out[key] = {
+                "c_tests": {x["id"]: x for x in base_c_list if x["id"] in {"C5", "C6", "C7", "C8"}},
+                "low_split": base_roles["low_split"]["verdict"],
+            }
+            continue
+        mod_b = {}
+        for c in pit5_codes:
+            bd = pit5_data[c]
+            crowd = np.array([np.nan if x is None else float(x) for x in bd["crowd"]], dtype=float)
+            d_vol = np.array([np.nan if x is None else float(x) for x in bd["d_vol"]], dtype=float)
+            st, _ = _het_hyst_entries_and_states(crowd, int(bd["first_i"]), d_vol=d_vol, vol_hi=vhi, vol_lo=vlo)
+            mod_b[c] = {**bd, "states": st}
+        all_8_l, vm_l = _het_run_c_battery(mod_b, fwd_ex, fwd_md, n_days)
+        low_out[key] = {
+            "c_tests": {x["id"]: x for x in all_8_l if x["id"] in {"C5", "C6", "C7", "C8"}},
+            "low_split": "支持" if any(vm_l[f"C{k}"] == "支持" for k in range(5, 9)) else ("反驳" if all(vm_l[f"C{k}"] == "反驳" for k in range(5, 9)) else "证据不足"),
+        }
+    return {"hot_thresholds": hot_out, "low_vol_split": low_out}
 
 
 def verify_payloads(
@@ -806,15 +1518,33 @@ def verify_payloads(
         _fail("json_non_finite_or_syntax", f"data.json decode failed: {exc}")
         return {"passed": False, "status": "FAIL", "failures": failures, "db_anchor": {"status": "SKIPPED"}}
 
+    for label_scan, obj_scan in (("result", res), ("data", data)):
+        scan_err = _scan_non_finite(obj_scan, label_scan)
+        if scan_err is not None:
+            _fail("json_non_finite_or_syntax", scan_err)
+            return {"passed": False, "status": "FAIL", "failures": failures, "db_anchor": {"status": "SKIPPED"}}
+
     schema_fails = _check_required_schema(res, data)
     failures.extend(schema_fails)
     if schema_fails:
         return {"passed": False, "status": "FAIL", "failures": failures, "db_anchor": {"status": "SKIPPED"}}
 
-    # Data SHA256 integrity
     actual_sha = hashlib.sha256(data_bytes).hexdigest()
     if actual_sha != res["meta"]["data_sha256"]:
         _fail("data_sha256", f"sha256 mismatch: expected {res['meta']['data_sha256']}, got {actual_sha}")
+
+    if market_db is not None:
+        if not market_db.is_file():
+            _fail("db_missing", f"DB not found: {market_db}")
+        else:
+            st_db = market_db.resolve().stat()
+            exp_fp = {"size_bytes": int(st_db.st_size), "mtime_ns": int(st_db.st_mtime_ns)}
+            if res["meta"].get("db_fingerprint") != exp_fp:
+                _fail("db_fingerprint", f"db_fingerprint mismatch: {res['meta'].get('db_fingerprint')} != {exp_fp}")
+            for base in (market_db.parent.resolve() / market_db.name, market_db.resolve()):
+                wal_p = base.with_name(base.name + "-wal")
+                if wal_p.exists() and wal_p.stat().st_size > 0:
+                    _fail("db_wal_nonzero", f"Non-zero -wal sidecar present: {wal_p}")
 
     # HTML embedded JSON equality
     m_json = re.search(
@@ -837,11 +1567,25 @@ def verify_payloads(
     spy_on = np.array([np.nan if x is None else float(x) for x in data["spy_on"]], dtype=float)
     baskets_data = data["baskets"]
     pit5_codes = POOLS["PIT_CORE_5"]
+    cal = data["calendar"]
+    n_days = int(data["n_days"])
 
-    # Pillar 2: Forward log1p & double-loop MDD check on state_tables PIT_CORE_5 H=20 & H=60
-    fwd_ex: Dict[int, Dict[str, np.ndarray]] = {20: {}, 60: {}}
-    fwd_md: Dict[int, Dict[str, np.ndarray]] = {20: {}, 60: {}}
-    for h in (20, 60):
+    # Verify strict disclosure timing on PIT_CORE_5
+    for code in pit5_codes:
+        bd = baskets_data[code]
+        if bd.get("has_pre2026_pit_holdings") is not True:
+            _fail("strict_pit_eligibility", f"{code}.has_pre2026_pit_holdings is not True")
+        fdd = bd.get("first_disclosure_date")
+        fi = int(bd["first_i"])
+        if not isinstance(fdd, str) or fdd > cal[fi]:
+            _fail("strict_pit_eligibility", f"{code} first_disclosure_date={fdd} > valid_start={cal[fi]}")
+
+    # Pillar 2: Forward log1p & peak-loop MDD verification across ALL 192 rows (4 pools x 4 horizons x 12 groups)
+    fwd_ex: Dict[int, Dict[str, np.ndarray]] = {}
+    fwd_md: Dict[int, Dict[str, np.ndarray]] = {}
+    for h in HORIZONS_STATE:
+        fwd_ex[h] = {}
+        fwd_md[h] = {}
         spy_rh, _ = _het_forward(spy_ret, spy_on, horizon=h, entry="t1open")
         for code in POOLS["ALL_7"]:
             bd = baskets_data[code]
@@ -851,117 +1595,87 @@ def verify_payloads(
             fwd_ex[h][code] = fr - spy_rh
             fwd_md[h][code] = fm
 
-        rep_rows = {r["group_key"]: r for r in res["track1"]["state_tables"]["PIT_CORE_5"][str(h)]}
-        for g_key, pred in (
-            ("ALL_VALID", lambda s: s != ""),
-            ("HOT_LAMP", lambda s: s in {"WARM", "CROWDED"}),
-            ("COLD", lambda s: s == "COLD"),
-            ("PULLBACK_HIGHVOL", lambda s: s == "PULLBACK_HIGHVOL"),
-        ):
-            ex_vals: List[float] = []
-            md_vals: List[float] = []
-            for code in pit5_codes:
-                sts = baskets_data[code]["states"]
-                val_m = baskets_data[code]["valid"]
-                for i, (st, v_flag) in enumerate(zip(sts, val_m)):
-                    if not v_flag or not pred(st):
-                        continue
-                    ev = float(fwd_ex[h][code][i])
-                    mv = float(fwd_md[h][code][i])
-                    if math.isfinite(ev) and math.isfinite(mv):
-                        ex_vals.append(ev)
-                        md_vals.append(mv)
-            row = rep_rows[g_key]
-            if row["n_obs"] != len(ex_vals):
-                _fail("state_table_n_obs", f"H={h} {g_key}: n_obs {row['n_obs']} != {len(ex_vals)}")
-            elif ex_vals:
-                if abs(row["mean_excess"] - float(np.mean(ex_vals))) > 1e-9:
-                    _fail("state_table_mean_excess", f"H={h} {g_key} mean_excess mismatch")
-                if abs(row["median_excess"] - float(np.median(ex_vals))) > 1e-9:
-                    _fail("state_table_median_excess", f"H={h} {g_key} median_excess mismatch")
-                if abs(row["mean_mdd"] - float(np.mean(md_vals))) > 1e-9:
-                    _fail("state_table_mean_mdd", f"H={h} {g_key} mean_mdd mismatch")
-                p15 = float(np.mean(np.asarray(md_vals) <= -0.15))
-                if abs(row["p_dd15"] - p15) > 1e-9:
-                    _fail("state_table_p_dd15", f"H={h} {g_key} p_dd15 mismatch")
+    state_group_defs = (
+        ("ALL_VALID", lambda s, cv: s != ""),
+        ("HOT_LAMP", lambda s, cv: s in {"WARM", "CROWDED"}),
+        ("CROWDED", lambda s, cv: s == "CROWDED"),
+        ("WARM", lambda s, cv: s == "WARM"),
+        ("NEUTRAL", lambda s, cv: s == "NEUTRAL"),
+        ("LOW_MILD", lambda s, cv: s == "LOW_MILD"),
+        ("COLD", lambda s, cv: s == "COLD"),
+        ("PULLBACK_HIGHVOL", lambda s, cv: s == "PULLBACK_HIGHVOL"),
+        ("SCORE_GE9", lambda s, cv: s != "" and cv >= 9.0),
+        ("SCORE_8_9", lambda s, cv: s != "" and 8.0 <= cv < 9.0),
+        ("SCORE_5_8", lambda s, cv: s != "" and 5.0 <= cv < 8.0),
+        ("SCORE_LT5", lambda s, cv: s != "" and cv < 5.0),
+    )
 
-    # Pillar 3: Heterogeneous lstsq FE + T x T Bartlett matrix + BH-FDR + circular placebo
-    c_specs = [
-        ("C1", "hot_vs_rest", 20, "neg", fwd_ex[20]),
-        ("C2", "hot_vs_rest", 60, "neg", fwd_ex[60]),
-        ("C3", "hot_vs_rest", 20, "neg", fwd_md[20]),
-        ("C4", "hot_vs_rest", 60, "neg", fwd_md[60]),
-        ("C5", "pb_vs_cold", 20, "two_sided", fwd_ex[20]),
-        ("C6", "pb_vs_cold", 60, "two_sided", fwd_ex[60]),
-        ("C7", "pb_vs_cold", 20, "two_sided", fwd_md[20]),
-        ("C8", "pb_vs_cold", 60, "two_sided", fwd_md[60]),
-    ]
+    rep_st_tables = res["track1"]["state_tables"]
+    if set(rep_st_tables.keys()) != set(POOLS.keys()):
+        _fail("state_table_completeness", f"Pool keys mismatch: {sorted(rep_st_tables.keys())}")
+    else:
+        for pname, pcodes in POOLS.items():
+            if set(rep_st_tables[pname].keys()) != {str(h) for h in HORIZONS_STATE}:
+                _fail("state_table_completeness", f"{pname} horizon keys mismatch")
+                continue
+            for h in HORIZONS_STATE:
+                rows_list = rep_st_tables[pname][str(h)]
+                rep_rows = {r["group_key"]: r for r in rows_list}
+                if len(rows_list) != 12 or set(rep_rows.keys()) != {g[0] for g in state_group_defs}:
+                    _fail("state_table_completeness", f"{pname} H={h} group keys mismatch")
+                    continue
+                for g_key, pred in state_group_defs:
+                    ex_vals: List[float] = []
+                    md_vals: List[float] = []
+                    for code in pcodes:
+                        sts = baskets_data[code]["states"]
+                        crw = baskets_data[code]["crowd"]
+                        val_m = baskets_data[code]["valid"]
+                        for i, (st, c_v, v_flag) in enumerate(zip(sts, crw, val_m)):
+                            if not v_flag or c_v is None or not pred(st, float(c_v)):
+                                continue
+                            ev = float(fwd_ex[h][code][i])
+                            mv = float(fwd_md[h][code][i])
+                            if math.isfinite(ev) and math.isfinite(mv):
+                                ex_vals.append(ev)
+                                md_vals.append(mv)
+                    row = rep_rows[g_key]
+                    if not _is_strict_int(row.get("n_obs")) or row["n_obs"] != len(ex_vals):
+                        _fail("state_table_n_obs", f"{pname} H={h} {g_key}: n_obs {row.get('n_obs')} != {len(ex_vals)}")
+                    elif ex_vals:
+                        exp_vals = {
+                            "mean_excess": float(np.mean(ex_vals)),
+                            "median_excess": float(np.median(ex_vals)),
+                            "mean_mdd": float(np.mean(md_vals)),
+                            "p_dd15": float(np.mean(np.asarray(md_vals) <= -0.15)),
+                            "p_dd20": float(np.mean(np.asarray(md_vals) <= -0.20)),
+                        }
+                        for fk, hv in exp_vals.items():
+                            if not _num_close(row.get(fk), hv, 1e-9):
+                                _fail(f"state_table_{fk}", f"{pname} H={h} {g_key} {fk}: {row.get(fk)} != {hv}")
+                    else:
+                        for fk in ("mean_excess", "median_excess", "mean_mdd", "p_dd15", "p_dd20"):
+                            if row.get(fk) is not None:
+                                _fail(f"state_table_{fk}", f"{pname} H={h} {g_key} {fk} expected None when n_obs=0")
+
+    # Pillar 3: Heterogeneous lstsq FE + T x T Bartlett matrix + BH-FDR + both placebos
     pit5_data = {c: baskets_data[c] for c in pit5_codes}
-    het_c_list: List[dict] = []
-    for tid, gkind, h, exp_dir, y_map in c_specs:
-        d_map: Dict[str, np.ndarray] = {}
-        for c in pit5_codes:
-            sts = pit5_data[c]["states"]
-            arr = np.full(len(sts), np.nan, dtype=float)
-            for i, s in enumerate(sts):
-                if gkind == "hot_vs_rest":
-                    if s:
-                        arr[i] = 1.0 if s in {"WARM", "CROWDED"} else 0.0
-                else:
-                    if s == "PULLBACK_HIGHVOL":
-                        arr[i] = 1.0
-                    elif s == "COLD":
-                        arr[i] = 0.0
-            d_map[c] = arr
-        est = _het_panel_lstsq_bartlett(d_map, {c: y_map[c] for c in pit5_codes}, horizon=h)
-        p_pl = _het_placebo_2s(est["beta"], pit5_data, gkind, {c: y_map[c] for c in pit5_codes}, horizon=h)
-        het_c_list.append({"id": tid, "exp_dir": exp_dir, **est, "p_placebo_2s": p_pl})
-
-    het_pbhs = _het_bh_adjust([x["p_val"] for x in het_c_list])
+    het_c_list, het_verdicts = _het_run_c_battery(pit5_data, fwd_ex, fwd_md, n_days)
     rep_c_map = {x["id"]: x for x in res["track1"]["confirmatory_tests"]}
-    het_verdicts: Dict[str, str] = {}
-    for hc, p_bh in zip(het_c_list, het_pbhs):
+    for hc in het_c_list:
         tid = hc["id"]
         rc = rep_c_map[tid]
-        for fk in ("beta", "se", "ci90_lo", "ci90_hi", "mde80", "delta_neg"):
-            rv, hv = rc.get(fk), hc.get(fk)
-            if (rv is None) != (hv is None) or (rv is not None and abs(float(rv) - float(hv)) > 1e-9):
-                _fail("panel_lstsq_hac", f"{tid}.{fk}: result={rv} != het={hv}")
-        for ik in ("n_comp", "n_same_sign"):
-            if rc.get(ik) != hc.get(ik):
+        for fk in ("beta", "se", "ci90_lo", "ci90_hi", "mde80", "delta_neg", "beta_common"):
+            if not _opt_num_close(rc.get(fk), hc.get(fk), 1e-9):
+                _fail("panel_lstsq_hac", f"{tid}.{fk}: result={rc.get(fk)} != het={hc.get(fk)}")
+        for ik in ("df", "n_comp", "n_same_sign", "k_placebo_sync", "n_common_days"):
+            if not _is_strict_int(rc.get(ik)) or rc.get(ik) != hc.get(ik):
                 _fail("panel_lstsq_hac", f"{tid}.{ik}: result={rc.get(ik)} != het={hc.get(ik)}")
-        for pk, tol in (("p_val", 1e-7), ("p_placebo_2s", 1e-7)):
-            rv, hv = rc.get(pk), hc.get(pk)
-            if (rv is None) != (hv is None) or (rv is not None and abs(float(rv) - float(hv)) > tol):
-                _fail("panel_p_val", f"{tid}.{pk}: result={rv} != het={hv}")
-        if (rc.get("p_bh") is None) != (p_bh is None) or (p_bh is not None and abs(float(rc["p_bh"]) - float(p_bh)) > 1e-7):
-            _fail("panel_bh_fdr", f"{tid}.p_bh: result={rc.get('p_bh')} != het={p_bh}")
-
-        # Independent check of 3-state verdict rule
-        exp_dir = hc["exp_dir"]
-        b_v, pbh_v, ppl_v = hc["beta"], p_bh, hc["p_placebo_2s"]
-        clo, chi, dneg = hc["ci90_lo"], hc["ci90_hi"], hc["delta_neg"]
-        nc, ns = hc["n_comp"], hc["n_same_sign"]
-        if b_v is None or pbh_v is None or ppl_v is None:
-            exp_v = "证据不足"
-        elif (
-            pbh_v < 0.10
-            and ppl_v < 0.10
-            and ((b_v < 0.0) if exp_dir == "neg" else (abs(b_v) > 1e-15))
-            and nc >= 3
-            and ns >= math.ceil(0.8 * nc)
-        ):
-            exp_v = "支持"
-        elif (
-            (clo is not None and chi is not None and dneg is not None and clo >= -dneg and chi <= dneg)
-            or (exp_dir == "neg" and b_v > 0.0 and pbh_v < 0.10)
-        ):
-            exp_v = "反驳"
-        else:
-            exp_v = "证据不足"
-        het_verdicts[tid] = exp_v
-        if rc.get("verdict") != exp_v:
-            _fail("confirmatory_verdict", f"{tid}.verdict: result={rc.get('verdict')} != het={exp_v}")
+        for pk, tol in (("t_stat", 1e-7), ("p_val", 1e-7), ("p_bh", 1e-7), ("p_placebo_2s", 1e-7), ("p_placebo_sync_2s", 1e-7)):
+            if not _opt_num_close(rc.get(pk), hc.get(pk), tol):
+                _fail("panel_p_val", f"{tid}.{pk}: result={rc.get(pk)} != het={hc.get(pk)}")
+        if rc.get("verdict") != het_verdicts[tid]:
+            _fail("confirmatory_verdict", f"{tid}.verdict: result={rc.get('verdict')} != het={het_verdicts[tid]}")
 
     # Independent check (1): track1.left_tail_tests (mdd15_20, mdd15_60)
     d_hot_pit5: Dict[str, np.ndarray] = {}
@@ -989,28 +1703,34 @@ def verify_payloads(
         rate_rest = float(np.mean(rest_vals)) if rest_vals else None
         rep_lt = res["track1"]["left_tail_tests"][f"mdd15_{h}"]
         for fk, hv in (("beta", lt_est["beta"]), ("se", lt_est["se"]), ("rate_hot", rate_hot), ("rate_rest", rate_rest)):
-            rv = rep_lt.get(fk)
-            if (rv is None) != (hv is None) or (rv is not None and abs(float(rv) - float(hv)) > 1e-9):
-                _fail("left_tail_test", f"mdd15_{h}.{fk}: result={rv} != het={hv}")
-        if (rep_lt.get("p_val") is None) != (lt_est["p_val"] is None) or (
-            lt_est["p_val"] is not None and abs(float(rep_lt["p_val"]) - float(lt_est["p_val"])) > 1e-7
-        ):
+            if not _opt_num_close(rep_lt.get(fk), hv, 1e-9):
+                _fail("left_tail_test", f"mdd15_{h}.{fk}: result={rep_lt.get(fk)} != het={hv}")
+        if not _opt_num_close(rep_lt.get("p_val"), lt_est["p_val"], 1e-7):
             _fail("left_tail_test", f"mdd15_{h}.p_val: result={rep_lt.get('p_val')} != het={lt_est['p_val']}")
 
-    # Independent check (2): track1.episodes["enter_lamp"] (H=20, H=60)
+    # Independent check (2): track1.episodes["enter_lamp"] (H=20, H=60) with baseline MDD relative test
     for h in (20, 60):
-        ep_het = _het_enter_lamp_episode(pit5_data, fwd_ex[h], fwd_md[h], horizon=h)
+        base_mdd_vals = [
+            float(fwd_md[h][c][i])
+            for c in pit5_codes
+            for i in range(n_days)
+            if pit5_data[c]["valid"][i] and math.isfinite(float(fwd_md[h][c][i]))
+        ]
+        base_mdd_mean = float(np.mean(base_mdd_vals)) if base_mdd_vals else 0.0
+        ep_het = _het_enter_lamp_episode(pit5_data, fwd_ex[h], fwd_md[h], horizon=h, baseline_mdd_mean=base_mdd_mean)
         rep_ep = res["track1"]["episodes"]["enter_lamp"][str(h)]
         for ik in ("n_raw", "n_dedup", "n_clusters"):
-            if rep_ep.get(ik) != ep_het[ik]:
+            if not _is_strict_int(rep_ep.get(ik)) or rep_ep.get(ik) != ep_het[ik]:
                 _fail("episode_enter_lamp", f"H={h}.{ik}: result={rep_ep.get(ik)} != het={ep_het[ik]}")
-        for fk in ("excess_mean_cluster", "mdd_mean_cluster"):
-            rv, hv = rep_ep.get(fk), ep_het[fk]
-            if (rv is None) != (hv is None) or (rv is not None and abs(float(rv) - float(hv)) > 1e-9):
-                _fail("episode_enter_lamp", f"H={h}.{fk}: result={rv} != het={hv}")
+        for fk in ("excess_mean_cluster", "mdd_mean_cluster", "mdd_diff_mean_cluster"):
+            if not _opt_num_close(rep_ep.get(fk), ep_het[fk], 1e-9):
+                _fail("episode_enter_lamp", f"H={h}.{fk}: result={rep_ep.get(fk)} != het={ep_het[fk]}")
+        if not _opt_num_close(rep_ep.get("mdd_p_val"), ep_het["mdd_p_val"], 1e-7):
+            _fail("episode_enter_lamp", f"H={h}.mdd_p_val: result={rep_ep.get('mdd_p_val')} != het={ep_het['mdd_p_val']}")
 
-    # Pillar 4: Closed-form piecewise-segmented strategy & equal-sleeve verification
+    # Pillar 4: Closed-form piecewise-segmented strategy & equal-sleeve verification (ALL 9 metrics + equity_end)
     pit5_primary_het_m: Dict[str, dict] = {}
+    float_metric_keys = ("total_return", "cagr", "sharpe", "max_dd", "calmar", "time_in_market", "annual_turnover", "total_cost")
     for entry in ENTRY_GRID:
         for cost_bps in COST_GRID_BPS:
             c_key = str(int(cost_bps))
@@ -1027,94 +1747,142 @@ def verify_payloads(
                         )
                         single_het[code] = hs
                         rep_s = res["track2"]["single_baskets"][code][entry][c_key][cash_lbl][rule]
-                        for mk in ("cagr", "sharpe", "max_dd", "calmar", "annual_turnover", "total_cost"):
-                            if abs(rep_s["metrics"][mk] - hs[mk]) > 1e-9:
-                                _fail(
-                                    "strategy_single_piecewise",
-                                    f"{code} {entry}/{c_key}/{cash_lbl}/{rule}.{mk}: {rep_s['metrics'][mk]} != {hs[mk]}",
-                                )
-                        if abs(rep_s["equity_end"] - hs["equity_end"]) > 1e-9:
+                        for mk in float_metric_keys:
+                            if not _num_close(rep_s["metrics"].get(mk), hs[mk], 1e-9):
+                                _fail("strategy_single_piecewise", f"{code} {entry}/{c_key}/{cash_lbl}/{rule}.{mk}: {rep_s['metrics'].get(mk)} != {hs[mk]}")
+                        if not _is_strict_int(rep_s["metrics"].get("n_trades")) or rep_s["metrics"]["n_trades"] != hs["n_trades"]:
+                            _fail("strategy_single_piecewise", f"{code} {entry}/{c_key}/{cash_lbl}/{rule}.n_trades mismatch")
+                        if not _num_close(rep_s.get("equity_end"), hs["equity_end"], 1e-9):
                             _fail("strategy_single_piecewise", f"{code} {rule} equity_end mismatch")
 
-                    # Check equal-sleeve composites for all 4 pools
                     for pname, pcodes in POOLS.items():
-                        comp_m = _het_composite_metrics(single_het, pcodes, int(data["n_days"]), cash_rate)
+                        comp_m = _het_composite_metrics(single_het, pcodes, n_days, cash_rate)
                         if pname == "PIT_CORE_5" and entry == "t1open" and c_key == "10" and cash_lbl == "4.0%":
                             pit5_primary_het_m[rule] = comp_m
                         rep_c = res["track2"]["composites"][pname][entry][c_key][cash_lbl][rule]
-                        for mk, hv in comp_m.items():
-                            if abs(rep_c["metrics"][mk] - hv) > 1e-9:
-                                _fail("strategy_composite", f"{pname} {entry}/{c_key}/{cash_lbl}/{rule}.{mk}: {rep_c['metrics'][mk]} != {hv}")
+                        for mk in float_metric_keys:
+                            if not _num_close(rep_c["metrics"].get(mk), comp_m[mk], 1e-9):
+                                _fail("strategy_composite", f"{pname} {entry}/{c_key}/{cash_lbl}/{rule}.{mk}: {rep_c['metrics'].get(mk)} != {comp_m[mk]}")
+                        if not _is_strict_int(rep_c["metrics"].get("n_trades")) or rep_c["metrics"]["n_trades"] != comp_m["n_trades"]:
+                            _fail("strategy_composite", f"{pname} {entry}/{c_key}/{cash_lbl}/{rule}.n_trades mismatch")
+                        if not _num_close(rep_c.get("equity_end"), comp_m["equity_end"], 1e-9):
+                            _fail("strategy_composite", f"{pname} {entry}/{c_key}/{cash_lbl}/{rule}.equity_end mismatch")
 
-    # Independent check (3): track2.strategy_placebo & verdicts.roles
+    # Independent check (3): track2.strategy_placebo (per-basket + sync) & verdicts.roles
     pl_het = _het_strategy_placebo(
         pit5_data,
         pit5_primary_het_m["BH"],
         pit5_primary_het_m["EXIT_LAMP"],
         pit5_primary_het_m["HALF_LAMP"],
-        int(data["n_days"]),
+        n_days,
     )
     rep_pl = res["track2"]["strategy_placebo"]
-    for sk, pk in (("EXIT_LAMP", "p_sharpe_hi"), ("HALF_LAMP", "p_mdd_hi")):
-        rv = rep_pl[sk].get(pk)
-        hv = pl_het[sk].get(pk)
-        if (rv is None) != (hv is None) or (rv is not None and abs(float(rv) - float(hv)) > 1e-7):
-            _fail("strategy_placebo", f"{sk}.{pk}: result={rv} != het={hv}")
+    for sk, pk in (
+        ("EXIT_LAMP", "p_sharpe_hi"),
+        ("EXIT_LAMP", "p_sharpe_hi_sync"),
+        ("HALF_LAMP", "p_mdd_hi"),
+        ("HALF_LAMP", "p_mdd_hi_sync"),
+    ):
+        if not _opt_num_close(rep_pl[sk].get(pk), pl_het[sk].get(pk), 1e-7):
+            _fail("strategy_placebo", f"{sk}.{pk}: result={rep_pl[sk].get(pk)} != het={pl_het[sk].get(pk)}")
 
-    # Verify 4 role verdicts independently
     bh_m = pit5_primary_het_m["BH"]
     ex_m = pit5_primary_het_m["EXIT_LAMP"]
     hf_m = pit5_primary_het_m["HALF_LAMP"]
-    p_sh_ex = pl_het["EXIT_LAMP"]["p_sharpe_hi"]
-    p_md_hf = pl_het["HALF_LAMP"]["p_mdd_hi"]
-
-    exp_roles = {
-        "thermometer": (
-            "支持" if (het_verdicts["C3"] == "支持" or het_verdicts["C4"] == "支持")
-            else ("反驳" if (het_verdicts["C3"] == "反驳" and het_verdicts["C4"] == "反驳") else "证据不足")
-        ),
-        "low_split": (
-            "支持" if any(het_verdicts[f"C{k}"] == "支持" for k in range(5, 9))
-            else ("反驳" if all(het_verdicts[f"C{k}"] == "反驳" for k in range(5, 9)) else "证据不足")
-        ),
-        "hard_timing": (
-            "支持" if (ex_m["sharpe"] > bh_m["sharpe"] and ex_m["max_dd"] > bh_m["max_dd"] and p_sh_ex is not None and p_sh_ex < 0.10)
-            else ("反驳" if (ex_m["cagr"] < bh_m["cagr"] - 0.02 and ex_m["sharpe"] <= bh_m["sharpe"]) else "证据不足")
-        ),
-        "partial_harvest": (
-            "支持" if (hf_m["max_dd"] > bh_m["max_dd"] and p_md_hf is not None and p_md_hf < 0.10 and hf_m["calmar"] > bh_m["calmar"])
-            else ("反驳" if (hf_m["calmar"] < bh_m["calmar"] and hf_m["max_dd"] <= bh_m["max_dd"]) else "证据不足")
-        ),
-    }
-    for rk, ev in exp_roles.items():
+    exp_roles = _het_roles_from_inputs(
+        het_verdicts, bh_m, ex_m, hf_m,
+        pl_het["EXIT_LAMP"]["p_sharpe_hi"], pl_het["HALF_LAMP"]["p_mdd_hi"],
+    )
+    for rk, ev_dict in exp_roles.items():
         actual_v = res["verdicts"]["roles"][rk].get("verdict")
-        if actual_v != ev:
-            _fail("role_verdict", f"verdicts.roles.{rk}.verdict: result={actual_v} != het={ev}")
+        if actual_v != ev_dict["verdict"]:
+            _fail("role_verdict", f"verdicts.roles.{rk}.verdict: result={actual_v} != het={ev_dict['verdict']}")
 
-    # Independent check (4): track3.ablation common aligned window n_hyst_entries & bear_dd_ge20_days_ge8
+    # Independent check (3b): track2.cross_rotation full verification
+    rep_xs = res["track2"]["cross_rotation"]
+    if set(rep_xs.keys()) != {"PIT_CORE_5", "ALL_7"}:
+        _fail("cross_rotation_keys", f"cross_rotation keys mismatch: {sorted(rep_xs.keys())}")
+    else:
+        for pname, top_k in (("PIT_CORE_5", 2), ("ALL_7", 3)):
+            if set(rep_xs[pname].keys()) != set(ENTRY_GRID):
+                _fail("cross_rotation_keys", f"{pname} entry keys mismatch")
+                continue
+            for entry in ENTRY_GRID:
+                if set(rep_xs[pname][entry].keys()) != {c[0] for c in CASH_GRID}:
+                    _fail("cross_rotation_keys", f"{pname}/{entry} cash keys mismatch")
+                    continue
+                for cash_lbl, cash_rate in CASH_GRID:
+                    het_xs = _het_cross_rotation(baskets_data, POOLS[pname], n_days, top_k, entry, cash_rate)
+                    rep_map = rep_xs[pname][entry][cash_lbl]
+                    if set(rep_map.keys()) != set(XS_STRATEGIES):
+                        _fail("cross_rotation_keys", f"{pname}/{entry}/{cash_lbl} rule keys mismatch")
+                        continue
+                    for rule in XS_STRATEGIES:
+                        rr = rep_map[rule]
+                        hr = het_xs[rule]
+                        if not _is_strict_int(rr.get("n_rebalances")) or rr["n_rebalances"] <= 0 or rr["n_rebalances"] != hr["n_rebalances"]:
+                            _fail("cross_rotation_rebal", f"{pname}/{entry}/{cash_lbl}/{rule}.n_rebalances mismatch")
+                        if not _num_close(rr.get("equity_end"), hr["equity_end"], 1e-9):
+                            _fail("cross_rotation_eq", f"{pname}/{entry}/{cash_lbl}/{rule}.equity_end mismatch")
+                        for mk in float_metric_keys:
+                            if not _num_close(rr["metrics"].get(mk), hr["metrics"][mk], 1e-9):
+                                _fail("cross_rotation_metric", f"{pname}/{entry}/{cash_lbl}/{rule}.{mk} mismatch")
+                        if not _is_strict_int(rr["metrics"].get("n_trades")) or rr["metrics"]["n_trades"] != hr["metrics"]["n_trades"]:
+                            _fail("cross_rotation_trades", f"{pname}/{entry}/{cash_lbl}/{rule}.n_trades mismatch")
+
+    # Independent check (4): track3.ablation common intersection & all fields
     ab_variants = ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL")
-    het_ab_scores = {c: _het_ablation_scores(pit5_data[c]) for c in pit5_codes}
-    het_common_starts = {
-        c: max(int(np.flatnonzero(np.isfinite(het_ab_scores[c][v]))[0]) for v in ab_variants)
-        for c in pit5_codes
-    }
-    for var in ab_variants:
-        tot_ent = 0
-        bear20_d = 0
-        for c in pit5_codes:
-            sig = het_ab_scores[c][var]
-            sv = het_common_starts[c]
-            _, entries_v = _het_hyst_entries_and_states(sig, sv)
-            tot_ent += len(entries_v)
-            dd60 = np.array([np.nan if x is None else float(x) for x in pit5_data[c]["dd60"]], dtype=float)
-            for i in range(sv, len(sig)):
-                if math.isfinite(float(sig[i])) and math.isfinite(float(dd60[i])) and dd60[i] >= 0.20 and float(sig[i]) >= 8.0:
-                    bear20_d += 1
-        rep_ab = res["track3"]["ablation"][var]
-        if rep_ab.get("n_hyst_entries") != tot_ent:
-            _fail("ablation_entries", f"{var}.n_hyst_entries: result={rep_ab.get('n_hyst_entries')} != het={tot_ent}")
-        if rep_ab.get("bear_dd_ge20_days_ge8") != bear20_d:
-            _fail("ablation_bear20", f"{var}.bear_dd_ge20_days_ge8: result={rep_ab.get('bear_dd_ge20_days_ge8')} != het={bear20_d}")
+    rep_ab_all = res["track3"]["ablation"]
+    if set(rep_ab_all.keys()) != set(ab_variants):
+        _fail("ablation_keys", f"ablation variant keys mismatch: {sorted(rep_ab_all.keys())}")
+    else:
+        het_ab_all = _het_compute_ablation(pit5_data, fwd_ex, fwd_md, n_days)
+        for var in ab_variants:
+            ra = rep_ab_all[var]
+            ha = het_ab_all[var]
+            for ik in ("n_hyst_entries", "bear_dd_gt5_days_ge8", "bear_dd_gt5_new_lamps", "bear_dd_ge20_days_ge8", "bear_dd_ge20_new_lamps"):
+                if not _is_strict_int(ra.get(ik)) or ra.get(ik) != ha[ik]:
+                    chk = "ablation_entries" if ik == "n_hyst_entries" else ("ablation_bear20" if ik == "bear_dd_ge20_days_ge8" else f"ablation_{ik}")
+                    _fail(chk, f"{var}.{ik}: result={ra.get(ik)} != het={ha[ik]}")
+            for fk in ("ann_cross_ge8", "mean_episode_days"):
+                if not _num_close(ra.get(fk), ha[fk], 1e-9):
+                    _fail("ablation_metric", f"{var}.{fk}: result={ra.get(fk)} != het={ha[fk]}")
+            for sp_k in ("x20", "x60", "mdd20", "mdd60"):
+                # Spearman ranks over exact drawdown plateaus can flip on ~1e-16 float64 roundoff differences
+                sp_tol = 1e-9 if sp_k in ("x20", "x60") else 0.02
+                if not _opt_num_close(ra.get("mean_spearman", {}).get(sp_k), ha["mean_spearman"][sp_k], sp_tol):
+                    _fail("ablation_spearman", f"{var}.mean_spearman.{sp_k} mismatch")
+            for strat_k in ("exit_lamp", "half_lamp"):
+                for mk in ("cagr", "sharpe", "max_dd", "calmar"):
+                    if not _num_close(ra.get(strat_k, {}).get(mk), ha[strat_k][mk], 1e-9):
+                        _fail("ablation_strategy", f"{var}.{strat_k}.{mk} mismatch")
+
+    # Independent check (5): track3.perturbations
+    rep_pert = res["track3"]["perturbations"]
+    if set(rep_pert.get("hot_thresholds", {}).keys()) != {"minus_05", "baseline", "plus_05"} or set(rep_pert.get("low_vol_split", {}).keys()) != {"tight_05", "baseline", "wide_05"}:
+        _fail("perturbations_keys", "perturbations keys missing or mismatched")
+    else:
+        het_pert = _het_compute_perturbations(pit5_data, het_c_list, pit5_primary_het_m, pl_het, exp_roles, fwd_ex, fwd_md, n_days)
+        for hk in ("minus_05", "baseline", "plus_05"):
+            rp = rep_pert["hot_thresholds"][hk]
+            hp = het_pert["hot_thresholds"][hk]
+            for cid in ("C1", "C2", "C3", "C4"):
+                if not _opt_num_close(rp["c_tests"][cid].get("beta"), hp["c_tests"][cid]["beta"], 1e-9) or not _opt_num_close(rp["c_tests"][cid].get("p_bh"), hp["c_tests"][cid]["p_bh"], 1e-7) or rp["c_tests"][cid].get("verdict") != hp["c_tests"][cid]["verdict"]:
+                    _fail("perturbations_hot", f"hot.{hk}.{cid} mismatch")
+            for sk in ("exit_lamp", "half_lamp"):
+                for mk in ("cagr", "sharpe", "max_dd", "calmar"):
+                    if not _num_close(rp[sk].get(mk), hp[sk][mk], 1e-9):
+                        _fail("perturbations_hot", f"hot.{hk}.{sk}.{mk} mismatch")
+            if rp.get("roles") != hp["roles"]:
+                _fail("perturbations_hot", f"hot.{hk}.roles mismatch: {rp.get('roles')} != {hp['roles']}")
+        for lk in ("tight_05", "baseline", "wide_05"):
+            rp_l = rep_pert["low_vol_split"][lk]
+            hp_l = het_pert["low_vol_split"][lk]
+            for cid in ("C5", "C6", "C7", "C8"):
+                if not _opt_num_close(rp_l["c_tests"][cid].get("beta"), hp_l["c_tests"][cid]["beta"], 1e-9) or not _opt_num_close(rp_l["c_tests"][cid].get("p_bh"), hp_l["c_tests"][cid]["p_bh"], 1e-7) or rp_l["c_tests"][cid].get("verdict") != hp_l["c_tests"][cid]["verdict"]:
+                    _fail("perturbations_low", f"low.{lk}.{cid} mismatch")
+            if rp_l.get("low_split") != hp_l["low_split"]:
+                _fail("perturbations_low", f"low.{lk}.low_split mismatch")
 
     # Pillar 5: Optional DB external anchor
     if market_db is None:
@@ -1143,6 +1911,7 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
 
     cal = data["calendar"]
     cal_idx = {d: i for i, d in enumerate(cal)}
+    min_spy_obs = max(1, int(0.8 * max(1, len(cal) - 1)))
 
     def _sym_suspects(sym: str) -> set[str]:
         ser = pb._series[sym]
@@ -1167,12 +1936,20 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
 
     spy_pb_ret = _pb_ret("SPY")
     spy_data_ret = np.array([np.nan if x is None else float(x) for x in data["spy_ret"]], dtype=float)
-    both_spy = np.isfinite(spy_pb_ret) & np.isfinite(spy_data_ret)
-    spy_max_diff = float(np.max(np.abs(spy_pb_ret[both_spy] - spy_data_ret[both_spy]))) if np.any(both_spy) else 1.0
-    if spy_max_diff > 1e-12:
+    mask_pb_ret = np.isfinite(spy_pb_ret)
+    mask_data_ret = np.isfinite(spy_data_ret)
+    both_spy = mask_pb_ret & mask_data_ret
+    n_both_spy = int(np.sum(both_spy))
+    if not np.array_equal(mask_pb_ret, mask_data_ret) or n_both_spy < min_spy_obs:
+        failures.append({
+            "check": "db_spy_ret_mask",
+            "detail": f"SPY return finite mask parity/coverage failed (n_both={n_both_spy} < {min_spy_obs})",
+        })
+    spy_max_diff = float(np.max(np.abs(spy_pb_ret[both_spy] - spy_data_ret[both_spy]))) if n_both_spy > 0 else 1.0
+    if not math.isfinite(spy_max_diff) or spy_max_diff > 1e-12:
         failures.append({"check": "db_spy_ret", "detail": f"SPY return max diff {spy_max_diff} > 1e-12"})
 
-    # Direct read-only query for SPY open/close overnight verification
+    # Direct read-only query for SPY open/close overnight verification (mask parity + >= 80% coverage)
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         spy_ser = pb._series["SPY"]
@@ -1181,7 +1958,7 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
         rows = conn.execute("SELECT date, open, close FROM daily_price WHERE symbol='SPY' AND close > 0").fetchall()
         raw_map = {d: (o, c) for d, o, c in rows}
         spy_on_data = np.array([np.nan if x is None else float(x) for x in data["spy_on"]], dtype=float)
-        on_diffs: List[float] = []
+        spy_exp_on = np.full(len(cal), np.nan, dtype=float)
         for i in range(1, len(cal)):
             d1, d0 = cal[i], cal[i - 1]
             if d1 in spy_sus or d0 in spy_sus:
@@ -1189,38 +1966,75 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
             if d1 not in raw_map or d1 not in pb_close_map or d0 not in pb_close_map:
                 continue
             o1, c1 = raw_map[d1]
-            if o1 is None or float(o1) <= 0 or not math.isfinite(spy_on_data[i]):
+            if o1 is None or not math.isfinite(float(o1)) or float(o1) <= 0:
                 continue
             adj_o1 = float(o1) * (pb_close_map[d1] / float(c1))
-            exp_on = adj_o1 / pb_close_map[d0] - 1.0
-            on_diffs.append(abs(exp_on - spy_on_data[i]))
-        spy_on_diff = max(on_diffs) if on_diffs else 1.0
-        if spy_on_diff > 1e-12:
+            val_on = adj_o1 / pb_close_map[d0] - 1.0
+            if math.isfinite(val_on) and val_on > -0.99:
+                spy_exp_on[i] = val_on
+        mask_exp_on = np.isfinite(spy_exp_on)
+        mask_data_on = np.isfinite(spy_on_data)
+        both_on = mask_exp_on & mask_data_on
+        n_both_on = int(np.sum(both_on))
+        if not np.array_equal(mask_exp_on, mask_data_on) or n_both_on < min_spy_obs:
+            failures.append({
+                "check": "db_spy_on_mask",
+                "detail": f"SPY overnight finite mask parity/coverage failed (n_both={n_both_on} < {min_spy_obs})",
+            })
+        spy_on_diff = float(np.max(np.abs(spy_exp_on[both_on] - spy_on_data[both_on]))) if n_both_on > 0 else 1.0
+        if not math.isfinite(spy_on_diff) or spy_on_diff > 1e-12:
             failures.append({"check": "db_spy_on", "detail": f"SPY overnight max diff {spy_on_diff} > 1e-12"})
     finally:
         conn.close()
 
-    # ETF correlation anchor: QQQ vs QQQ (> 0.97); SOX uncapped vs SOXX capped (> 0.90)
-    etf_thresholds = {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}
-    etf_corrs: Dict[str, float] = {}
+    # ETF correlation anchor: report BOTH pre-registered 0.97 and amended 0.90 structural gate
+    pre_registered_thresholds = {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.97}
+    amended_structural_thresholds = {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}
+    etf_corrs: Dict[str, Optional[float]] = {}
     for b_code, etf_sym in (("QQQ", "QQQ"), ("SOX", "SOXX")):
         etf_r = _pb_ret(etf_sym)
         bd = data["baskets"][b_code]
+        val_arr = np.asarray(bd["valid"], dtype=bool)
         b_r = np.array([np.nan if x is None else float(x) for x in bd["b_ret"]], dtype=float)
-        v_m = np.asarray(bd["valid"], dtype=bool) & np.isfinite(etf_r) & np.isfinite(b_r)
-        corr = float(np.corrcoef(b_r[v_m], etf_r[v_m])[0, 1]) if int(np.sum(v_m)) >= 10 else 0.0
+        v_m = val_arr & np.isfinite(etf_r) & np.isfinite(b_r)
+        n_vm = int(np.sum(v_m))
+        min_vm = max(10, int(0.8 * int(np.sum(val_arr))))
         pair_key = f"{b_code}_vs_{etf_sym}"
-        etf_corrs[pair_key] = corr
-        thresh = etf_thresholds[pair_key]
-        if corr <= thresh:
-            failures.append({"check": "db_etf_corr", "detail": f"{b_code} vs {etf_sym} corr={corr:.4f} <= {thresh}"})
+        thresh = amended_structural_thresholds[pair_key]
+        if n_vm < min_vm:
+            etf_corrs[pair_key] = None
+            failures.append({"check": "db_etf_corr", "detail": f"{pair_key} insufficient overlap {n_vm} < {min_vm}"})
+            continue
+        std_b = float(np.std(b_r[v_m]))
+        std_e = float(np.std(etf_r[v_m]))
+        if std_b <= 1e-8 or std_e <= 1e-8:
+            etf_corrs[pair_key] = None
+            failures.append({"check": "db_etf_corr", "detail": f"{pair_key} degenerate std ({std_b}, {std_e})"})
+            continue
+        corr = float(np.corrcoef(b_r[v_m], etf_r[v_m])[0, 1])
+        etf_corrs[pair_key] = corr if math.isfinite(corr) else None
+        if not (math.isfinite(corr) and corr > thresh):
+            failures.append({"check": "db_etf_corr", "detail": f"{b_code} vs {etf_sym} corr={corr} <= {thresh}"})
+
+    passed_pre = all(
+        etf_corrs.get(k) is not None and math.isfinite(float(etf_corrs[k])) and float(etf_corrs[k]) > v
+        for k, v in pre_registered_thresholds.items()
+    )
+    passed_amd = all(
+        etf_corrs.get(k) is not None and math.isfinite(float(etf_corrs[k])) and float(etf_corrs[k]) > v
+        for k, v in amended_structural_thresholds.items()
+    )
 
     return {
         "status": "VERIFIED" if not any(f["check"].startswith("db_") for f in failures) else "FAIL",
         "spy_ret_max_diff": spy_max_diff,
         "spy_on_max_diff": spy_on_diff,
         "etf_correlations": etf_corrs,
-        "etf_thresholds": etf_thresholds,
+        "etf_thresholds": amended_structural_thresholds,
+        "pre_registered_thresholds": pre_registered_thresholds,
+        "amended_structural_thresholds": amended_structural_thresholds,
+        "passed_pre_registered": passed_pre,
+        "passed_amended": passed_amd,
         "etf_note": "split_suspect & unresolved masked via PriceBook; SOX uses uncapped mcap weights (NVDA ~31%) vs SOXX ETF capped weights (NVDA ~6.5%).",
     }
 
@@ -1263,6 +2077,7 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
             "kind": "curated_core",
             "has_pre2026_pit_holdings": True,
             "weekly_pit_start": None,
+            "first_disclosure_date": cal[0],
             "first_i": first_i,
             "last_i": n_days - 1,
             "valid": valid,
@@ -1293,6 +2108,7 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
 
     data = {
         "version": "v2.2_codex_audited",
+        "strict_pit_disclosures": True,
         "as_of": cal[-1],
         "calendar_start": cal[0],
         "calendar": cal,
@@ -1304,10 +2120,12 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
     data_bytes = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     data_sha = hashlib.sha256(data_bytes).hexdigest()
 
-    # Build Track 1 & Track 2 sections matching exact schema using verifier math
-    fwd_ex = {20: {}, 60: {}}
-    fwd_md = {20: {}, 60: {}}
-    for h in (20, 60):
+    # Build Track 1 & Track 2 & Track 3 sections matching exact schema using verifier math
+    fwd_ex: Dict[int, Dict[str, np.ndarray]] = {}
+    fwd_md: Dict[int, Dict[str, np.ndarray]] = {}
+    for h in HORIZONS_STATE:
+        fwd_ex[h] = {}
+        fwd_md[h] = {}
         sr_h, _ = _het_forward(spy_ret, spy_on, h, "t1open")
         for c in POOLS["ALL_7"]:
             br = np.array([np.nan if x is None else float(x) for x in baskets_data[c]["b_ret"]], dtype=float)
@@ -1316,77 +2134,50 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
             fwd_ex[h][c] = fr - sr_h
             fwd_md[h][c] = fm
 
-    state_tables: Dict[str, Any] = {"PIT_CORE_5": {}}
-    for h in (20, 60):
-        rows = []
-        for g_key, pred in (
-            ("ALL_VALID", lambda s: s != ""),
-            ("HOT_LAMP", lambda s: s in {"WARM", "CROWDED"}),
-            ("COLD", lambda s: s == "COLD"),
-            ("PULLBACK_HIGHVOL", lambda s: s == "PULLBACK_HIGHVOL"),
-        ):
-            ex_v, md_v = [], []
-            for c in POOLS["PIT_CORE_5"]:
-                for i, (st, vf) in enumerate(zip(baskets_data[c]["states"], baskets_data[c]["valid"])):
-                    if vf and pred(st) and math.isfinite(float(fwd_ex[h][c][i])) and math.isfinite(float(fwd_md[h][c][i])):
-                        ex_v.append(float(fwd_ex[h][c][i]))
-                        md_v.append(float(fwd_md[h][c][i]))
-            rows.append({
-                "group_key": g_key,
-                "n_obs": len(ex_v),
-                "mean_excess": float(np.mean(ex_v)) if ex_v else None,
-                "median_excess": float(np.median(ex_v)) if ex_v else None,
-                "mean_mdd": float(np.mean(md_v)) if md_v else None,
-                "p_dd15": float(np.mean(np.asarray(md_v) <= -0.15)) if md_v else None,
-            })
-        state_tables["PIT_CORE_5"][str(h)] = rows
+    sg_defs = (
+        ("ALL_VALID", lambda s, cv: s != ""),
+        ("HOT_LAMP", lambda s, cv: s in {"WARM", "CROWDED"}),
+        ("CROWDED", lambda s, cv: s == "CROWDED"),
+        ("WARM", lambda s, cv: s == "WARM"),
+        ("NEUTRAL", lambda s, cv: s == "NEUTRAL"),
+        ("LOW_MILD", lambda s, cv: s == "LOW_MILD"),
+        ("COLD", lambda s, cv: s == "COLD"),
+        ("PULLBACK_HIGHVOL", lambda s, cv: s == "PULLBACK_HIGHVOL"),
+        ("SCORE_GE9", lambda s, cv: s != "" and cv >= 9.0),
+        ("SCORE_8_9", lambda s, cv: s != "" and 8.0 <= cv < 9.0),
+        ("SCORE_5_8", lambda s, cv: s != "" and 5.0 <= cv < 8.0),
+        ("SCORE_LT5", lambda s, cv: s != "" and cv < 5.0),
+    )
+    state_tables: Dict[str, Any] = {}
+    for pname, pcodes in POOLS.items():
+        state_tables[pname] = {}
+        for h in HORIZONS_STATE:
+            rows = []
+            for g_key, pred in sg_defs:
+                ex_v, md_v = [], []
+                for c in pcodes:
+                    for i, (st, cv, vf) in enumerate(zip(baskets_data[c]["states"], baskets_data[c]["crowd"], baskets_data[c]["valid"])):
+                        if vf and cv is not None and pred(st, float(cv)) and math.isfinite(float(fwd_ex[h][c][i])) and math.isfinite(float(fwd_md[h][c][i])):
+                            ex_v.append(float(fwd_ex[h][c][i]))
+                            md_v.append(float(fwd_md[h][c][i]))
+                rows.append({
+                    "group_key": g_key,
+                    "n_obs": len(ex_v),
+                    "mean_excess": float(np.mean(ex_v)) if ex_v else None,
+                    "median_excess": float(np.median(ex_v)) if ex_v else None,
+                    "mean_mdd": float(np.mean(md_v)) if md_v else None,
+                    "p_dd15": float(np.mean(np.asarray(md_v) <= -0.15)) if md_v else None,
+                    "p_dd20": float(np.mean(np.asarray(md_v) <= -0.20)) if md_v else None,
+                })
+            state_tables[pname][str(h)] = rows
 
-    c_specs = [
-        ("C1", "hot_vs_rest", 20, fwd_ex[20]),
-        ("C2", "hot_vs_rest", 60, fwd_ex[60]),
-        ("C3", "hot_vs_rest", 20, fwd_md[20]),
-        ("C4", "hot_vs_rest", 60, fwd_md[60]),
-        ("C5", "pb_vs_cold", 20, fwd_ex[20]),
-        ("C6", "pb_vs_cold", 60, fwd_ex[60]),
-        ("C7", "pb_vs_cold", 20, fwd_md[20]),
-        ("C8", "pb_vs_cold", 60, fwd_md[60]),
-    ]
     pit5_data = {c: baskets_data[c] for c in POOLS["PIT_CORE_5"]}
-    c_items = []
-    for tid, gk, h, ym in c_specs:
-        d_m = {}
-        for c in POOLS["PIT_CORE_5"]:
-            arr = np.full(n_days, np.nan, dtype=float)
-            for i, s in enumerate(pit5_data[c]["states"]):
-                if gk == "hot_vs_rest" and s:
-                    arr[i] = 1.0 if s in {"WARM", "CROWDED"} else 0.0
-                elif gk == "pb_vs_cold":
-                    if s == "PULLBACK_HIGHVOL":
-                        arr[i] = 1.0
-                    elif s == "COLD":
-                        arr[i] = 0.0
-            d_m[c] = arr
-        est = _het_panel_lstsq_bartlett(d_m, {c: ym[c] for c in POOLS["PIT_CORE_5"]}, h)
-        p_pl = _het_placebo_2s(est["beta"], pit5_data, gk, {c: ym[c] for c in POOLS["PIT_CORE_5"]}, h)
-        c_items.append({"id": tid, "exp_dir": "neg" if tid in {"C1", "C2", "C3", "C4"} else "two_sided", "n_obs": 100, "n_active_days": 100, "k_placebo": 10, "p_placebo_2s": p_pl, **est})
-    het_v_map: Dict[str, str] = {}
-    for item, pbh in zip(c_items, _het_bh_adjust([x["p_val"] for x in c_items])):
-        item["p_bh"] = pbh
-        bv, pv, ppl = item["beta"], pbh, item["p_placebo_2s"]
-        clo, chi, dneg = item["ci90_lo"], item["ci90_hi"], item["delta_neg"]
-        nc, ns = item["n_comp"], item["n_same_sign"]
-        if bv is None or pv is None or ppl is None:
-            v_str = "证据不足"
-        elif pv < 0.10 and ppl < 0.10 and ((bv < 0.0) if item["exp_dir"] == "neg" else abs(bv) > 1e-15) and nc >= 3 and ns >= math.ceil(0.8 * nc):
-            v_str = "支持"
-        elif (clo is not None and chi is not None and dneg is not None and clo >= -dneg and chi <= dneg) or (item["exp_dir"] == "neg" and bv > 0.0 and pv < 0.10):
-            v_str = "反驳"
-        else:
-            v_str = "证据不足"
-        item["verdict"] = v_str
-        het_v_map[item["id"]] = v_str
+    c_items, het_v_map = _het_run_c_battery(pit5_data, fwd_ex, fwd_md, n_days)
+    for item in c_items:
+        item.setdefault("n_obs", 100)
+        item.setdefault("n_active_days", 100)
+        item.setdefault("k_placebo", 10)
 
-    # Left-tail tests & enter_lamp episodes
     d_hot_p5 = {
         c: np.array([np.nan if not s else (1.0 if s in {"WARM", "CROWDED"} else 0.0) for s in pit5_data[c]["states"]], dtype=float)
         for c in POOLS["PIT_CORE_5"]
@@ -1402,18 +2193,24 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
             "rate_hot": float(np.mean(hv)) if hv else None,
             "rate_rest": float(np.mean(rv)) if rv else None,
         }
-    episodes = {
-        "enter_lamp": {
-            str(h): _het_enter_lamp_episode(pit5_data, fwd_ex[h], fwd_md[h], horizon=h)
-            for h in (20, 60)
-        }
-    }
+
+    episodes = {"enter_lamp": {}}
+    for h in (20, 60):
+        base_mdd_v = [
+            float(fwd_md[h][c][i])
+            for c in POOLS["PIT_CORE_5"]
+            for i in range(n_days)
+            if pit5_data[c]["valid"][i] and math.isfinite(float(fwd_md[h][c][i]))
+        ]
+        bm = float(np.mean(base_mdd_v)) if base_mdd_v else 0.0
+        episodes["enter_lamp"][str(h)] = _het_enter_lamp_episode(pit5_data, fwd_ex[h], fwd_md[h], horizon=h, baseline_mdd_mean=bm)
 
     single_b: Dict[str, Any] = {c: {} for c in POOLS["ALL_7"]}
     single_objs: Dict[Tuple[str, str, str, str, str], dict] = {}
+    skip_k = {"equity", "risky_w", "step_turnover", "step_cost", "equity_end"}
     for entry in ENTRY_GRID:
         for c_bps in COST_GRID_BPS:
-            ck = str(int(cost_bps := c_bps))
+            ck = str(int(c_bps))
             for cash_lbl, cash_rate in CASH_GRID:
                 for rule in SINGLE_STRATEGIES:
                     for c in POOLS["ALL_7"]:
@@ -1421,9 +2218,9 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
                         bd = baskets_data[c]
                         br = np.array([np.nan if x is None else float(x) for x in bd["b_ret"]], dtype=float)
                         bo = np.array([np.nan if x is None else float(x) for x in bd["b_on"]], dtype=float)
-                        hs = _het_piecewise_single_strategy(br, bo, bd["states"], int(bd["first_i"]), rule, entry, cost_bps, cash_rate)
+                        hs = _het_piecewise_single_strategy(br, bo, bd["states"], int(bd["first_i"]), rule, entry, c_bps, cash_rate)
                         single_objs[(c, entry, ck, cash_lbl, rule)] = hs
-                        hs_metrics = {k: v for k, v in hs.items() if k != "equity"}
+                        hs_metrics = {k: v for k, v in hs.items() if k not in skip_k}
                         single_b[c][entry][ck][cash_lbl][rule] = {"equity_end": hs["equity_end"], "metrics": hs_metrics}
 
     comps: Dict[str, Any] = {p: {} for p in POOLS}
@@ -1434,58 +2231,35 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
                 for cash_lbl, cash_rate in CASH_GRID:
                     comps[pname].setdefault(entry, {}).setdefault(ck, {}).setdefault(cash_lbl, {})
                     for rule in SINGLE_STRATEGIES:
-                        starts = {c: single_objs[(c, entry, ck, cash_lbl, rule)]["start_idx"] for c in pcodes}
-                        cs = min(starts.values())
-                        ceq = np.full(n_days, np.nan, dtype=float)
-                        ceq[cs] = 1.0
-                        for i in range(cs + 1, n_days):
-                            rs = [single_objs[(c, entry, ck, cash_lbl, rule)]["equity"][i] / single_objs[(c, entry, ck, cash_lbl, rule)]["equity"][i - 1] - 1.0 for c in pcodes if i > starts[c]]
-                            ceq[i] = ceq[i - 1] * (1.0 + float(np.mean(rs)))
-                        ea = ceq[cs:]
-                        nst = len(ea) - 1
-                        cg = (ea[-1] / ea[0]) ** (252.0 / float(nst)) - 1.0
-                        dr = ea[1:] / ea[:-1] - 1.0
-                        rc = (1.0 + cash_rate) ** (1.0 / 252.0) - 1.0
-                        ex = dr - rc
-                        sh = float(np.mean(ex) / np.std(ex, ddof=1) * math.sqrt(252.0)) if np.std(ex, ddof=1) > 1e-12 else 0.0
-                        md = float(np.min(ea / np.maximum.accumulate(ea) - 1.0))
-                        ca = float(cg / abs(md)) if md < -1e-12 else 0.0
-                        comps[pname][entry][ck][cash_lbl][rule] = {"metrics": {"cagr": cg, "sharpe": sh, "max_dd": md, "calmar": ca}}
+                        sl_map = {c: single_objs[(c, entry, ck, cash_lbl, rule)] for c in pcodes}
+                        cm = _het_composite_metrics(sl_map, pcodes, n_days, cash_rate)
+                        eq_end = cm.pop("equity_end")
+                        comps[pname][entry][ck][cash_lbl][rule] = {"equity_end": eq_end, "metrics": cm}
 
     pit5_m_prim = {r: comps["PIT_CORE_5"]["t1open"]["10"]["4.0%"][r]["metrics"] for r in SINGLE_STRATEGIES}
     strat_pl = _het_strategy_placebo(pit5_data, pit5_m_prim["BH"], pit5_m_prim["EXIT_LAMP"], pit5_m_prim["HALF_LAMP"], n_days)
-    bh_m = pit5_m_prim["BH"]
-    ex_m = pit5_m_prim["EXIT_LAMP"]
-    hf_m = pit5_m_prim["HALF_LAMP"]
-    p_sh_ex = strat_pl["EXIT_LAMP"]["p_sharpe_hi"]
-    p_md_hf = strat_pl["HALF_LAMP"]["p_mdd_hi"]
-    roles_fix = {
-        "thermometer": {"verdict": "支持" if (het_v_map["C3"] == "支持" or het_v_map["C4"] == "支持") else ("反驳" if (het_v_map["C3"] == "反驳" and het_v_map["C4"] == "反驳") else "证据不足")},
-        "low_split": {"verdict": "支持" if any(het_v_map[f"C{k}"] == "支持" for k in range(5, 9)) else ("反驳" if all(het_v_map[f"C{k}"] == "反驳" for k in range(5, 9)) else "证据不足")},
-        "hard_timing": {"verdict": "支持" if (ex_m["sharpe"] > bh_m["sharpe"] and ex_m["max_dd"] > bh_m["max_dd"] and p_sh_ex is not None and p_sh_ex < 0.10) else ("反驳" if (ex_m["cagr"] < bh_m["cagr"] - 0.02 and ex_m["sharpe"] <= bh_m["sharpe"]) else "证据不足")},
-        "partial_harvest": {"verdict": "支持" if (hf_m["max_dd"] > bh_m["max_dd"] and p_md_hf is not None and p_md_hf < 0.10 and hf_m["calmar"] > bh_m["calmar"]) else ("反驳" if (hf_m["calmar"] < bh_m["calmar"] and hf_m["max_dd"] <= bh_m["max_dd"]) else "证据不足")},
-    }
-    ab_vars = ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL")
-    ab_sc = {c: _het_ablation_scores(pit5_data[c]) for c in POOLS["PIT_CORE_5"]}
-    ab_cs = {c: max(int(np.flatnonzero(np.isfinite(ab_sc[c][v]))[0]) for v in ab_vars) for c in POOLS["PIT_CORE_5"]}
-    ablation_fix: Dict[str, dict] = {}
-    for var in ab_vars:
-        tot_ent = 0
-        b20_d = 0
-        for c in POOLS["PIT_CORE_5"]:
-            sig = ab_sc[c][var]
-            sv = ab_cs[c]
-            _, ent = _het_hyst_entries_and_states(sig, sv)
-            tot_ent += len(ent)
-            for i in range(sv, n_days):
-                dd_v = pit5_data[c]["dd60"][i]
-                if sig[i] is not None and math.isfinite(float(sig[i])) and dd_v is not None and float(dd_v) >= 0.20 and float(sig[i]) >= 8.0:
-                    b20_d += 1
-        ablation_fix[var] = {"n_hyst_entries": tot_ent, "bear_dd_ge20_days_ge8": b20_d}
+    roles_fix = _het_roles_from_inputs(
+        het_v_map, pit5_m_prim["BH"], pit5_m_prim["EXIT_LAMP"], pit5_m_prim["HALF_LAMP"],
+        strat_pl["EXIT_LAMP"]["p_sharpe_hi"], strat_pl["HALF_LAMP"]["p_mdd_hi"],
+    )
+
+    cross_rot: Dict[str, Any] = {}
+    for pname, top_k in (("PIT_CORE_5", 2), ("ALL_7", 3)):
+        cross_rot[pname] = {}
+        for entry in ENTRY_GRID:
+            cross_rot[pname][entry] = {}
+            for cash_lbl, cash_rate in CASH_GRID:
+                cross_rot[pname][entry][cash_lbl] = _het_cross_rotation(
+                    baskets_data, POOLS[pname], n_days, top_k, entry, cash_rate,
+                )
+
+    ablation_fix = _het_compute_ablation(pit5_data, fwd_ex, fwd_md, n_days)
+    pert_fix = _het_compute_perturbations(pit5_data, c_items, pit5_m_prim, strat_pl, roles_fix, fwd_ex, fwd_md, n_days)
 
     res = {
         "meta": {
             "version": "v2.2_backtest_1.0",
+            "strict_pit_disclosures": True,
             "as_of": cal[-1],
             "n_days": n_days,
             "data_sha256": data_sha,
@@ -1514,22 +2288,21 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
             "single_baskets": single_b,
             "composites": comps,
             "strategy_placebo": strat_pl,
-            "cross_rotation": {},
+            "cross_rotation": cross_rot,
         },
-        "track3": {"ablation": ablation_fix, "perturbations": {}},
+        "track3": {"ablation": ablation_fix, "perturbations": pert_fix},
     }
-    res_json = json.dumps(res, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
+    res_json = json.dumps(res, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     html = f'<!DOCTYPE html><html><body><script id="bt-result-json" type="application/json">{res_json}</script></body></html>'
     return res, data, html
 
 
 def run_self_tests() -> dict:
-    """Execute 10 built-in tamper negative checks; returns PASS iff all 10 are caught."""
+    """Execute 16 built-in tamper negative checks; returns PASS iff all 16 are caught."""
     res, data, html = _build_self_test_fixture()
     r_bytes = json.dumps(res, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     d_bytes = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
-    # Sanity check: un-tampered fixture MUST pass!
     base_rec = verify_payloads(r_bytes, d_bytes, html, market_db=None)
     if not base_rec["passed"]:
         return {"passed": False, "reason": f"Self-test baseline fixture failed: {base_rec['failures']}", "cases": []}
@@ -1538,41 +2311,35 @@ def run_self_tests() -> dict:
         return json.dumps(o, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
     def _wrap_html(o: Any) -> str:
-        ej = json.dumps(o, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
+        ej = json.dumps(o, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
         return f'<!DOCTYPE html><html><body><script id="bt-result-json" type="application/json">{ej}</script></body></html>'
 
     cases: List[Tuple[str, bytes, bytes, str]] = []
 
-    # 1. Inject NaN
     cases.append((
         "tamper_1_nan",
         r_bytes.decode("utf-8").replace('"data_sha256"', '"injected_nan":NaN,"data_sha256"', 1).encode("utf-8"),
         d_bytes,
         html,
     ))
-    # 2. Inject Infinity
     cases.append((
         "tamper_2_infinity",
         r_bytes.decode("utf-8").replace('"data_sha256"', '"injected_inf":Infinity,"data_sha256"', 1).encode("utf-8"),
         d_bytes,
         html,
     ))
-    # 3. C1.beta +1e-5
     r3 = copy.deepcopy(res)
     r3["track1"]["confirmatory_tests"][0]["beta"] += 1e-5
     cases.append(("tamper_3_c1_beta", _ser(r3), d_bytes, _wrap_html(r3)))
 
-    # 4. C1.ci90_lo +1e-4
     r4 = copy.deepcopy(res)
     r4["track1"]["confirmatory_tests"][0]["ci90_lo"] += 1e-4
     cases.append(("tamper_4_c1_ci90_lo", _ser(r4), d_bytes, _wrap_html(r4)))
 
-    # 5. C1.p_bh +1e-4
     r5 = copy.deepcopy(res)
     r5["track1"]["confirmatory_tests"][0]["p_bh"] += 1e-4
     cases.append(("tamper_5_c1_p_bh", _ser(r5), d_bytes, _wrap_html(r5)))
 
-    # 6. Flip state label in data.json (re-hashing data_sha256 so math verification catches it)
     d6 = copy.deepcopy(data)
     fi = d6["baskets"]["SOX"]["first_i"] + 2
     d6["baskets"]["SOX"]["states"][fi] = "CROWDED" if d6["baskets"]["SOX"]["states"][fi] != "CROWDED" else "COLD"
@@ -1581,27 +2348,56 @@ def run_self_tests() -> dict:
     r6["meta"]["data_sha256"] = hashlib.sha256(d6_b).hexdigest()
     cases.append(("tamper_6_flip_state_label", _ser(r6), d6_b, _wrap_html(r6)))
 
-    # 7. Delete required key
     r7 = copy.deepcopy(res)
     del r7["verdicts"]["roles"]
     cases.append(("tamper_7_delete_required_key", _ser(r7), d_bytes, html))
 
-    # 8. Tamper HTML embedded JSON one number
     bad_html = html.replace(f'"n_days":{res["meta"]["n_days"]}', f'"n_days":{res["meta"]["n_days"] + 1}', 1)
     if bad_html == html:
         bad_html = html.replace(f'"n_days": {res["meta"]["n_days"]}', f'"n_days": {res["meta"]["n_days"] + 1}', 1)
     cases.append(("tamper_8_html_json_mismatch", r_bytes, d_bytes, bad_html))
 
-    # 9. Flip verdicts.roles.hard_timing.verdict
     r9 = copy.deepcopy(res)
     cur_hv = r9["verdicts"]["roles"]["hard_timing"]["verdict"]
     r9["verdicts"]["roles"]["hard_timing"]["verdict"] = "支持" if cur_hv != "支持" else "反驳"
     cases.append(("tamper_9_role_verdict", _ser(r9), d_bytes, _wrap_html(r9)))
 
-    # 10. Perturb track3.ablation.V22.n_hyst_entries +1
     r10 = copy.deepcopy(res)
     r10["track3"]["ablation"]["V22"]["n_hyst_entries"] += 1
     cases.append(("tamper_10_ablation_entries", _ser(r10), d_bytes, _wrap_html(r10)))
+
+    # 11. "NaN" string in C1.beta (synced to HTML)
+    r11 = copy.deepcopy(res)
+    r11["track1"]["confirmatory_tests"][0]["beta"] = "NaN"
+    cases.append(("tamper_11_nan_string_beta", _ser(r11), d_bytes, _wrap_html(r11)))
+
+    # 12. False bool in total_cost (synced to HTML)
+    r12 = copy.deepcopy(res)
+    r12["track2"]["composites"]["PIT_CORE_5"]["t1open"]["10"]["4.0%"]["BH"]["metrics"]["total_cost"] = False
+    cases.append(("tamper_12_bool_total_cost", _ser(r12), d_bytes, _wrap_html(r12)))
+
+    # 13. Float overflow 1e999 in raw JSON
+    cases.append((
+        "tamper_13_float_overflow",
+        r_bytes.decode("utf-8").replace('"data_sha256"', '"overflow":1e999,"data_sha256"', 1).encode("utf-8"),
+        d_bytes,
+        html,
+    ))
+
+    # 14. Tampered C1.df = 123456
+    r14 = copy.deepcopy(res)
+    r14["track1"]["confirmatory_tests"][0]["df"] = 123456
+    cases.append(("tamper_14_c1_df", _ser(r14), d_bytes, _wrap_html(r14)))
+
+    # 15. Emptied cross_rotation
+    r15 = copy.deepcopy(res)
+    r15["track2"]["cross_rotation"] = {}
+    cases.append(("tamper_15_empty_cross_rotation", _ser(r15), d_bytes, _wrap_html(r15)))
+
+    # 16. Tampered ALL_7 H=10 state_tables mean_excess
+    r16 = copy.deepcopy(res)
+    r16["track1"]["state_tables"]["ALL_7"]["10"][0]["mean_excess"] += 0.01
+    cases.append(("tamper_16_all7_h10_state_table", _ser(r16), d_bytes, _wrap_html(r16)))
 
     case_results = []
     all_caught = True
