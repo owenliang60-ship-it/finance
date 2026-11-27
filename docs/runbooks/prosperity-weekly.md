@@ -137,10 +137,10 @@ cron 和周更入口都不会移除任何数据。空间不足时周更退出 6�
   不可用原因四种：`prosperity_pool_missing` / `_criteria_mismatch` / `_stale` / `_invalid`。
   能读原榜的读取端另调 `board_mismatch(pool, stored)` 核对池文件自报的榜级计数与切点，
   再逐成员对照原榜核对排名和评级（`board_mismatch` 不查成员，北极星 §4.1）。
-  2026-11-27 起 `criteria.liquidity` 改为 `top_dollar_volume_days`（90 日 ≥31 天），且生产主方案升至 `F2`；此前按旧规则或旧 `F1` 方案生成的池文件读取时报 `_criteria_mismatch`（预期；周六 08:00 晨报前部署时若需平滑过渡，可经 Boss 确认后按下方重建方法对已落库的最新 live 周榜刷新一次池文件）。
+  2026-11-27 起 `criteria.liquidity` 改为 `top_dollar_volume_days`（90 日 ≥31 天），且生产主方案升至 `F2`；此前按旧规则或旧 `F1` 方案生成的池文件读取时报 `_criteria_mismatch`（预期）。注意区分两类升级：① **同主方案仅改选池规则**：可经 Boss 确认后按下方重建方法对已落库的同方案最新 live 周榜刷新一次池文件；② **首次升级 `F2` 主方案（新 `code_version`）切换**：旧 `code_version` 下库内无 `F2` live 周榜，调新版 `build_pool` 会报 `pool_source_invalid`，且 `--rebuild-chain` 只产出 `replay`/`quarter_final` 榜、不能发布实盘池，必须等新 `code_version` 落库首张 `F2` live 周榜并发布绑定通过的 `F2` 池文件后，晨报 `0d` 才恢复可用。无缝切换窗口为**周六 08:00 晨报发出后、16:30 周更前**完成部署与 21 季 `--rebuild-chain`，由当晚 16:30 自动产出首张 `F2` live 周榜与池文件（周日/周一无晨报，周二 08:00 零断档）；若在周中（周二至周六 08:00 前）部署，在周六 16:30 首张 `F2` live 周榜发布前，晨报 `0d` 按设计 fail-closed 显示 `prosperity_pool_criteria_mismatch`（不影响晨报其余段落）。
 - 周榜一旦标记已发布，同周再跑只返回 `already_published`，**不会检查或重写池文件**。
   发布后池文件被删或损坏，读取端会报 `prosperity_pool_missing` / `_invalid`（fail-closed，不会读到错数据）；
-  重建方法：在云端用 `liquidity_top_days` + `build_pool` + `publish_prosperity_pool` 对本周 F2 周榜手动重建，需 Boss 确认。
+  手动重建方法（仅适用于**本周 `F2` live 周榜已落库后**池文件丢失或损坏的补救）：在云端用 `liquidity_top_days` + `build_pool` + `publish_prosperity_pool` 对本周已落库的 `F2` live 周榜手动重建，需 Boss 确认。
 - 前 100 天数（`top100_days`）在发布时读当时的 `market.db`，不随周榜冻结。同一天内重试结果相同（正常周六与同次运行的 M16 动量榜读同一份行情，恒满足 `U70 ⊆ 选池准入`）；
   隔几天手动重建或事后核对时，若期间 `as_of` 之前的价格被回补或修正，成员或天数可能与当周已写出的文件略有不同。
 - M13 起，live 周发布成功后在同一次运行里投递网页到 Telegram 私聊，见文末「Telegram 投递（M13）」。

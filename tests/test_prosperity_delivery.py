@@ -507,6 +507,26 @@ def test_same_week_engine_upgrade_delivers_the_new_board(env):
     assert deliver(env, FakeRun(), FakeSend(), version='test-v2').status == 'already_delivered'
 
 
+def test_same_week_engine_upgrade_with_invalid_pool_clears_stale_pool_members(env):
+    """Codex P2: same-week upgrade with an unbound pool must clear old version's ledger pool_members."""
+    seed_previous(env, members=['OLD'])
+    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+    assert d.read_ledger(env['dir'], WEEK)['pool_members'] == env['members']
+    with ProsperityStore(env['db'], read_only=False) as s:
+        s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
+                                   code_version='test-v2'))
+    # env['pool'] still belongs to test-v1, so under test-v2 binding fails (members is None)
+    send = FakeSend()
+    out = deliver(env, FakeRun(), send, version='test-v2')
+    assert out.status == 'delivered' and 'pool_text' in out.sent
+    assert '池文件不可用' in send.msgs[0]
+    ledger = d.read_ledger(env['dir'], WEEK)
+    assert ledger['items']['pool_text']['code_version'] == 'test-v2'
+    assert 'pool_members' not in ledger
+    prev = d.previous_ledger(env['dir'], '2026-10-10')
+    assert prev is not None and prev['as_of'] == '2026-09-26' and prev['pool_members'] == ['OLD']
+
+
 def test_unknown_binding_note_is_not_trusted(env, monkeypatch):
     """M14 review: only a note starting with 入池 counts as bound; a new failure wording fails closed."""
     monkeypatch.setattr(d, 'pool_binding', lambda pool, stored: ({}, 'some new wording'))

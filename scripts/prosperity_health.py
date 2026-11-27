@@ -91,6 +91,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 'AND code_version=? ORDER BY as_of', (h, version)).fetchall()
             weekly[sid] = [board_view(store.get_board(BoardKey('weekly', r[0], h, version))) for r in live]
 
+    ref_sid = computed[0]
+    ref_periods = [(v.quarter_label, v.as_of) for v in boards[ref_sid]]
+    for sid in computed[1:]:
+        periods = [(v.quarter_label, v.as_of) for v in boards[sid]]
+        if periods != ref_periods:
+            missing = [p for p in ref_periods if p not in periods]
+            extra = [p for p in periods if p not in ref_periods]
+            print(f'quarter_final periods mismatch ({ref_sid} vs {sid}): missing={missing} extra={extra}',
+                  file=sys.stderr)
+            return 3
+
     symbols = {r.symbol for views in boards.values() for v in views for r in v.rows if r.status != 'excluded'}
     market = MarketStore(db_path=args.market_db, read_only=True)
     try:

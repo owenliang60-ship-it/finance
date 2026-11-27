@@ -455,6 +455,8 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version}
                 if members is not None:
                     ledger['pool_members'] = members
+                else:
+                    ledger.pop('pool_members', None)
                 write_ledger(delivery_dir, ledger)
                 sent.append('pool_text')
             except Exception as exc:

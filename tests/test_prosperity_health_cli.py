@@ -140,3 +140,28 @@ def test_report_includes_the_prosperity_pool_replay(dbs, tmp_path):
     periods = summary['schemes']['F1']['chapters']['对照组']['pool_periods']
     assert [p['as_of'] for p in periods] == ['2026-09-26', '2026-10-03']
     assert all(isinstance(p['members'], int) for p in periods)
+
+
+def test_mismatched_quarter_final_periods_across_schemes_fails_closed(dbs, tmp_path, capsys):
+    """Codex P2: if one scheme misses a quarter_final period, refuse to mix BH across unequal periods."""
+    import sqlite3
+    db, _ = dbs
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute('PRAGMA foreign_keys=ON')
+        bid = conn.execute(
+            "SELECT board_id FROM board WHERE board_type='quarter_final' AND scheme_id='F2' AND as_of='2026-09-26'"
+        ).fetchone()[0]
+        for table in ('publication', 'score', 'factor_value', 'stock_period', 'board'):
+            conn.execute(f'DELETE FROM {table} WHERE board_id=?', (bid,))
+        conn.commit()
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    finally:
+        conn.close()
+    out = tmp_path / 'out'
+    assert run(dbs, out) == 3
+    err = capsys.readouterr().err
+    assert 'F2' in err and '2026Q2' in err
+    assert not out.exists()
+    assert run(dbs, out, '--schemes', 'F1') == 3
+    assert not out.exists()
