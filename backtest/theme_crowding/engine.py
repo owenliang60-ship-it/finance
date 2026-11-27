@@ -785,7 +785,7 @@ def compute_crowding_full(
                 f = f_num / f_den
                 if f == 1.0 or max(f, 1.0 / f) < 1.05:
                     continue
-                if calendar[0] <= sd <= calendar[-1]:
+                if sd >= calendar[0]:
                     split_pos = bisect.bisect_left(calendar, sd)
                     splits_by_sym[sym].append((split_pos, sd, f))
 
@@ -812,10 +812,10 @@ def compute_crowding_full(
                             rc_ratio = rc_k / rc_prev
                             matched_sp_idx: Optional[int] = None
                             matched_f = 1.0
-                            for sp_idx, (split_pos, _sd, f) in enumerate(sym_splits):
+                            for sp_idx, (split_pos, sd, f) in enumerate(sym_splits):
                                 if sp_idx in consumed_at:
                                     continue
-                                if abs(k - split_pos) <= 5:
+                                if sd <= calendar[k] and 0 <= (k - split_pos) <= 5:
                                     if (
                                         abs(math.log(rc_ratio)) >= abs(math.log(f)) / 2.0
                                         and abs(rc_ratio * f - 1.0) <= 0.25
@@ -860,11 +860,11 @@ def compute_crowding_full(
                         continue
                     raw_ratio = ro_i / rc_prev
                     f_eff = 1.0
-                    for sp_idx, (split_pos, _sd, f) in enumerate(sym_splits):
+                    for sp_idx, (split_pos, sd, f) in enumerate(sym_splits):
                         prev_jump = consumed_at.get(sp_idx)
                         if prev_jump is not None and prev_jump < i:
                             continue
-                        if abs(i - split_pos) <= 5:
+                        if sd <= calendar[i] and 0 <= (i - split_pos) <= 5:
                             if (
                                 abs(math.log(raw_ratio)) >= abs(math.log(f)) / 2.0
                                 and abs(raw_ratio * f - 1.0) <= 0.25

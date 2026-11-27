@@ -223,7 +223,7 @@ def test_verifier_db_anchor_masks_split_suspect_and_uses_tiered_thresholds(tmp_p
 def test_verifier_builtin_self_test_flag() -> None:
     report = run_self_tests()
     assert report["passed"] is True
-    assert len(report["cases"]) == 18
+    assert len(report["cases"]) == 19
     assert all(c["caught"] for c in report["cases"])
     assert verify_main(["--self-test"]) == 0
 
@@ -265,6 +265,17 @@ def test_verifier_code_version_and_duplicate_c1_rejection() -> None:
     r_dup8["track1"]["confirmatory_tests"][1]["id"] = "C1"
     rec_dup8 = verify_payloads(serialize_json_bytes(r_dup8), d_bytes, render_backtest_html(r_dup8))
     assert not rec_dup8["passed"]
+
+    # R3-P2: ALL strategy_placebo numeric fields across ALL non-BH rules must be checked
+    r_hl = copy.deepcopy(res)
+    r_hl["track2"]["strategy_placebo"]["HALF_LAMP"]["delta_sharpe_sync"] = 5.0
+    rec_hl = verify_payloads(serialize_json_bytes(r_hl), d_bytes, render_backtest_html(r_hl))
+    assert not rec_hl["passed"] and any(f["check"] == "strategy_placebo" for f in rec_hl["failures"])
+
+    r_er = copy.deepcopy(res)
+    r_er["track2"]["strategy_placebo"]["EXIT_RED"]["p_calmar_hi_sync"] = 0.01
+    rec_er = verify_payloads(serialize_json_bytes(r_er), d_bytes, render_backtest_html(r_er))
+    assert not rec_er["passed"] and any(f["check"] == "strategy_placebo" for f in rec_er["failures"])
 
 
 def test_verifier_rejects_constant_sox_and_one_day_spy_mask(tmp_path: Path) -> None:

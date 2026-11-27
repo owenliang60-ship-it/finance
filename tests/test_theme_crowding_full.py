@@ -414,3 +414,66 @@ def test_strict_pit_on_ret_invariant_to_same_day_eod_close(tmp_path: Path) -> No
         float(f_c["baskets"]["QQQ"]["b_on"][norm_idx]), abs=1e-15
     )
 
+
+def test_strict_pit_split_truncation_invariance_before_split_date(tmp_path: Path) -> None:
+    """R3-P1: A split dated `sd` must NOT retroactively alter `b_on` on earlier days (< sd) when horizon extends past `sd`."""
+    import shutil
+
+    db_long = tmp_path / "split_long.db"
+    meta = _build_synthetic_market_db(db_long, n_days=740)
+    dates = meta["dates"]
+    early_jump_idx = 716
+    split_record_idx = 720  # 4 days AFTER early_jump_idx!
+    sd = dates[split_record_idx]
+
+    conn = sqlite3.connect(db_long)
+    # Use AMZN (HYPERSCALERS member + add to QQQ so both multi-stock baskets stay valid through day 719)
+    conn.execute(
+        "INSERT INTO fmp_fund_disclosure_holdings VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("QQQ", "2021-05-01", "disclosure", 2, "2021-04-30", "2021-05-01", "2021-05-15", "AMZN", "AMZN", 1, "ok"),
+    )
+    prev_c = conn.execute(
+        "SELECT close FROM daily_price WHERE symbol='AMZN' AND date=?",
+        (dates[early_jump_idx - 1],),
+    ).fetchone()[0]
+    for j in range(early_jump_idx, len(dates)):
+        d_j = dates[j]
+        drift_j = 1.0 + 0.0004 * j + 0.03 * np.sin(j / 18.0)
+        base_j = 100.0 * drift_j * (1.0 + 0.01 * (hash("AMZN") % 7))
+        c_new = float(base_j * 0.5)
+        o_new = float(prev_c * 0.505) if j == early_jump_idx else float(c_new * 1.001)
+        conn.execute(
+            "UPDATE daily_price SET open=?, close=? WHERE symbol='AMZN' AND date=?",
+            (o_new, c_new, d_j),
+        )
+    conn.execute(
+        "INSERT INTO fmp_stock_splits VALUES (?,?,?,?,?,?,?)",
+        ("AMZN", sd, 2.0, 1.0, "stock-split", "fmp", "2026-01-01"),
+    )
+    conn.commit()
+    conn.close()
+
+    # Truncated DB ending on day 719 (strictly before sd = dates[720]), even with the split row present
+    db_short = tmp_path / "split_short.db"
+    shutil.copy2(db_long, db_short)
+    conn_s = sqlite3.connect(db_short)
+    conn_s.execute("DELETE FROM daily_price WHERE date >= ?", (sd,))
+    conn_s.execute("DELETE FROM historical_market_cap WHERE date >= ?", (sd,))
+    conn_s.commit()
+    conn_s.close()
+
+    _, full_short = compute_crowding_full(db_short, strict_pit_disclosures=True)
+    _, full_long = compute_crowding_full(db_long, strict_pit_disclosures=True)
+
+    assert len(full_short["calendar"]) == split_record_idx
+    assert np.isnan(full_short["baskets"]["QQQ"]["b_on"][early_jump_idx])
+    assert np.isnan(full_long["baskets"]["QQQ"]["b_on"][early_jump_idx])
+    assert np.isnan(full_short["baskets"]["HYPERSCALERS"]["b_on"][early_jump_idx])
+    assert np.isnan(full_long["baskets"]["HYPERSCALERS"]["b_on"][early_jump_idx])
+    for code in full_short["baskets"]:
+        assert np.array_equal(
+            full_short["baskets"][code]["b_on"][:split_record_idx],
+            full_long["baskets"][code]["b_on"][:split_record_idx],
+            equal_nan=True,
+        ), f"b_on prefix mismatch on {code}"
+

@@ -305,4 +305,7 @@
 5. **Codex R2 -> R3 闭环收口（不触碰看板展示口径 `compute_crowding_payload`）**：
    - **当日收盘零前视因果隔夜收益与资格门控（`R2-P1-1`）**：`strict_pit_disclosures=True` 下 `on_ret_matrix[sym][i]` 与 `elig_prev` 完全基于 `raw_close[0..i-1]`、`raw_open[i]`、`fmp_stock_splits` 与前向累积复权 `causal_mcap_matrix[0..i-1]`，叠加开盘时 `[0.55, 1.80]` 拆股疑跳过滤，`HON 2026-06-23` 类单日错价不再受当日收盘 `close[i]` 影响；校验器 `_verify_db_anchor` `SPY` 隔夜复算同步切换为同一因果规则。
    - **重复行拦截、同步交集对齐与 `tclose` 当日可交易门（`R2-P1-2`, `R2-P2-1`, `R2-P2-2`, `R2-P2-3`, `R2-P3-1`）**：校验器强检验 `confirmatory_tests` 严格顺序去重、192 格状态表与 `prior_vs_posterior` 键唯一性，强制校验非全零十六进制 `code_version` 及 `strategy_placebo` `delta_sharpe`/`delta_max_dd`（单篮与同步双口径），自检扩充至 18 类负例；`strategy_placebo_test` 同步平移精确对齐逐日 `valid` 交集并掩蔽缺日状态；`tclose` 多资产模拟与校验器改查当日 `t` 收盘可交易性；CLI 回滚二次失败时保留 `.bak` 并告警。
+6. **Codex R3 -> R4 终极收口（不触碰看板展示口径 `compute_crowding_payload`）**：
+   - **拆股记录发布日因果前视门（`R3-P1`）**：`engine.py`（`strict_pit_disclosures=True`）与校验器 `_verify_db_anchor` 不再以 `calendar[-1]` 过滤拆股表且禁止在拆股记录日期 `sd` 之前（`sd <= calendar[k]` 且 `0 <= k - split_pos <= 5`）回溯匹配先期跳变（如 `MNST 2026-08-05` / `SNDK 2026-11-16`），确保历史窗口截断前瞻严格不变。
+   - **`strategy_placebo` 全规则全字段核验（`R3-P2`）**：校验器对全部 5 条非基准策略的 12 项浮点指标与 3 项整数指标（含全部规则的 `delta_*`、`delta_*_sync`、`p_*`、`n_shifts`、`n_shifts_sync`、`common_start_idx` 与精确键集合）逐一核验，自检扩充至 19 类负例。
 

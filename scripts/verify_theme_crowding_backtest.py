@@ -192,7 +192,7 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         if k not in res["track2"]:
             _fail("schema_required_key", f"Missing track2.{k}")
     if isinstance(res["track2"].get("strategy_placebo"), dict):
-        for sk in ("EXIT_LAMP", "HALF_LAMP"):
+        for sk in [r for r in SINGLE_STRATEGIES if r != "BH"]:
             if sk not in res["track2"]["strategy_placebo"]:
                 _fail("schema_required_key", f"Missing track2.strategy_placebo.{sk}")
 
@@ -959,10 +959,9 @@ def _het_composite_metrics(
 
 def _het_strategy_placebo(
     pit5_data: Mapping[str, Mapping[str, Any]],
-    bh_m: Mapping[str, float],
-    obs_ex_m: Mapping[str, float],
-    obs_hf_m: Mapping[str, float],
+    pit5_primary_m: Mapping[str, Mapping[str, float]],
     n_days: int,
+    rules: Optional[Sequence[str]] = None,
 ) -> dict:
     pit5_codes = list(pit5_data.keys())
     valid_idxs = {c: np.flatnonzero(np.asarray(pit5_data[c]["valid"], dtype=bool)) for c in pit5_codes}
@@ -974,12 +973,22 @@ def _het_strategy_placebo(
     starts = {c: int(pit5_data[c]["first_i"]) for c in pit5_codes}
     state_arrs = {c: np.asarray(pit5_data[c]["states"], dtype=object) for c in pit5_codes}
 
-    obs_d_sh_ex = float(obs_ex_m["sharpe"] - bh_m["sharpe"])
-    obs_d_md_hf = float(obs_hf_m["max_dd"] - bh_m["max_dd"])
-    p_sh, p_md = None, None
+    rules_test = list(rules) if rules is not None else [r for r in SINGLE_STRATEGIES if r != "BH"]
+    bh_m = pit5_primary_m["BH"]
+    obs_deltas = {
+        r: {
+            "delta_sharpe": float(pit5_primary_m[r]["sharpe"] - bh_m["sharpe"]),
+            "delta_max_dd": float(pit5_primary_m[r]["max_dd"] - bh_m["max_dd"]),
+            "delta_calmar": float(pit5_primary_m[r]["calmar"] - bh_m["calmar"]),
+        }
+        for r in rules_test
+    }
+    perm_deltas: Dict[str, Dict[str, List[float]]] = {
+        r: {"sharpe": [], "max_dd": [], "calmar": []} for r in rules_test
+    }
+
+    k_cnt = 0
     if n_min - g >= g:
-        ex_d_sharpes: List[float] = []
-        hf_d_mdds: List[float] = []
         for k in range(g, n_min - g + 1):
             shifted_sts: Dict[str, List[str]] = {}
             for c in pit5_codes:
@@ -987,30 +996,27 @@ def _het_strategy_placebo(
                 vi = valid_idxs[c]
                 out[vi] = np.roll(state_arrs[c][vi], k)
                 shifted_sts[c] = out.tolist()
-            ex_sleeves = {
-                c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "EXIT_LAMP", "t1open", 10.0, 0.04)
-                for c in pit5_codes
-            }
-            hf_sleeves = {
-                c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], "HALF_LAMP", "t1open", 10.0, 0.04)
-                for c in pit5_codes
-            }
-            mk_ex = _het_composite_metrics(ex_sleeves, pit5_codes, n_days, 0.04)
-            mk_hf = _het_composite_metrics(hf_sleeves, pit5_codes, n_days, 0.04)
-            ex_d_sharpes.append(mk_ex["sharpe"] - bh_m["sharpe"])
-            hf_d_mdds.append(mk_hf["max_dd"] - bh_m["max_dd"])
-        k_cnt = len(ex_d_sharpes)
-        p_sh = float((1 + int(np.sum(np.asarray(ex_d_sharpes) >= obs_d_sh_ex - 1e-15))) / (1 + k_cnt))
-        p_md = float((1 + int(np.sum(np.asarray(hf_d_mdds) >= obs_d_md_hf - 1e-15))) / (1 + k_cnt))
+            for r in rules_test:
+                sleeves = {
+                    c: _het_piecewise_single_strategy(rets[c], ons[c], shifted_sts[c], starts[c], r, "t1open", 10.0, 0.04)
+                    for c in pit5_codes
+                }
+                mk = _het_composite_metrics(sleeves, pit5_codes, n_days, 0.04)
+                perm_deltas[r]["sharpe"].append(float(mk["sharpe"] - bh_m["sharpe"]))
+                perm_deltas[r]["max_dd"].append(float(mk["max_dd"] - bh_m["max_dd"]))
+                perm_deltas[r]["calmar"].append(float(mk["calmar"] - bh_m["calmar"]))
+        k_cnt = len(perm_deltas[rules_test[0]]["sharpe"]) if rules_test else 0
 
     # Synchronous common-window placebo over exact common valid intersection
     common_mask = np.logical_and.reduce([np.asarray(pit5_data[c]["valid"], dtype=bool) for c in pit5_codes])
     vi_common = np.flatnonzero(common_mask)
     n_common = int(len(vi_common))
     common_start = int(vi_common[0]) if n_common > 0 else 0
-    obs_ds_sync: Optional[float] = None
-    obs_dm_sync: Optional[float] = None
-    p_sh_sync, p_md_sync = None, None
+    obs_sync_deltas: Dict[str, dict] = {}
+    perm_sync_deltas: Dict[str, Dict[str, List[float]]] = {
+        r: {"sharpe": [], "max_dd": [], "calmar": []} for r in rules_test
+    }
+    ks_cnt = 0
     if n_common - g >= g and n_days - common_start >= 2:
         obs_sync_sts = {
             c: [pit5_data[c]["states"][idx] if common_mask[idx] else "" for idx in range(n_days)]
@@ -1020,52 +1026,69 @@ def _het_strategy_placebo(
             {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "BH", "t1open", 10.0, 0.04) for c in pit5_codes},
             pit5_codes, n_days, 0.04,
         )
-        ex_sync = _het_composite_metrics(
-            {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
-            pit5_codes, n_days, 0.04,
-        )
-        hf_sync = _het_composite_metrics(
-            {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
-            pit5_codes, n_days, 0.04,
-        )
-        obs_ds_sync = float(ex_sync["sharpe"] - bh_sync["sharpe"])
-        obs_dm_sync = float(hf_sync["max_dd"] - bh_sync["max_dd"])
-        ds_list: List[float] = []
-        dm_list: List[float] = []
+        for r in rules_test:
+            obs_r_sync = _het_composite_metrics(
+                {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, r, "t1open", 10.0, 0.04) for c in pit5_codes},
+                pit5_codes, n_days, 0.04,
+            )
+            obs_sync_deltas[r] = {
+                "delta_sharpe_sync": float(obs_r_sync["sharpe"] - bh_sync["sharpe"]),
+                "delta_max_dd_sync": float(obs_r_sync["max_dd"] - bh_sync["max_dd"]),
+                "delta_calmar_sync": float(obs_r_sync["calmar"] - bh_sync["calmar"]),
+            }
+
         for k in range(g, n_common - g + 1):
             sync_sts: Dict[str, List[str]] = {}
             for c in pit5_codes:
                 shifted_arr = np.full(n_days, "", dtype=object)
                 shifted_arr[vi_common] = np.roll(state_arrs[c][vi_common], k)
                 sync_sts[c] = shifted_arr.tolist()
-            ex_s = _het_composite_metrics(
-                {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
-                pit5_codes, n_days, 0.04,
-            )
-            hf_s = _het_composite_metrics(
-                {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
-                pit5_codes, n_days, 0.04,
-            )
-            ds_list.append(ex_s["sharpe"] - bh_sync["sharpe"])
-            dm_list.append(hf_s["max_dd"] - bh_sync["max_dd"])
-        kc = len(ds_list)
-        p_sh_sync = float((1 + int(np.sum(np.asarray(ds_list) >= obs_ds_sync - 1e-15))) / (1 + kc))
-        p_md_sync = float((1 + int(np.sum(np.asarray(dm_list) >= obs_dm_sync - 1e-15))) / (1 + kc))
+            for r in rules_test:
+                ms = _het_composite_metrics(
+                    {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, r, "t1open", 10.0, 0.04) for c in pit5_codes},
+                    pit5_codes, n_days, 0.04,
+                )
+                perm_sync_deltas[r]["sharpe"].append(float(ms["sharpe"] - bh_sync["sharpe"]))
+                perm_sync_deltas[r]["max_dd"].append(float(ms["max_dd"] - bh_sync["max_dd"]))
+                perm_sync_deltas[r]["calmar"].append(float(ms["calmar"] - bh_sync["calmar"]))
+        ks_cnt = len(perm_sync_deltas[rules_test[0]]["sharpe"]) if rules_test else 0
 
-    return {
-        "EXIT_LAMP": {
-            "delta_sharpe": obs_d_sh_ex,
-            "delta_sharpe_sync": obs_ds_sync,
-            "p_sharpe_hi": p_sh,
-            "p_sharpe_hi_sync": p_sh_sync,
-        },
-        "HALF_LAMP": {
-            "delta_max_dd": obs_d_md_hf,
-            "delta_max_dd_sync": obs_dm_sync,
-            "p_mdd_hi": p_md,
-            "p_mdd_hi_sync": p_md_sync,
-        },
-    }
+    out: Dict[str, dict] = {}
+    for r in rules_test:
+        row: dict = {
+            **obs_deltas[r],
+            "n_shifts": int(k_cnt),
+            "common_start_idx": int(common_start),
+        }
+        if k_cnt == 0:
+            row.update({"p_sharpe_hi": None, "p_mdd_hi": None, "p_calmar_hi": None})
+        else:
+            row.update({
+                "p_sharpe_hi": float((1 + int(np.sum(np.asarray(perm_deltas[r]["sharpe"]) >= obs_deltas[r]["delta_sharpe"] - 1e-15))) / (1 + k_cnt)),
+                "p_mdd_hi": float((1 + int(np.sum(np.asarray(perm_deltas[r]["max_dd"]) >= obs_deltas[r]["delta_max_dd"] - 1e-15))) / (1 + k_cnt)),
+                "p_calmar_hi": float((1 + int(np.sum(np.asarray(perm_deltas[r]["calmar"]) >= obs_deltas[r]["delta_calmar"] - 1e-15))) / (1 + k_cnt)),
+            })
+        if ks_cnt == 0 or r not in obs_sync_deltas:
+            row.update({
+                "delta_sharpe_sync": None,
+                "delta_max_dd_sync": None,
+                "delta_calmar_sync": None,
+                "n_shifts_sync": 0,
+                "p_sharpe_hi_sync": None,
+                "p_mdd_hi_sync": None,
+                "p_calmar_hi_sync": None,
+            })
+        else:
+            ds_obs = obs_sync_deltas[r]
+            row.update({
+                **ds_obs,
+                "n_shifts_sync": int(ks_cnt),
+                "p_sharpe_hi_sync": float((1 + int(np.sum(np.asarray(perm_sync_deltas[r]["sharpe"]) >= ds_obs["delta_sharpe_sync"] - 1e-15))) / (1 + ks_cnt)),
+                "p_mdd_hi_sync": float((1 + int(np.sum(np.asarray(perm_sync_deltas[r]["max_dd"]) >= ds_obs["delta_max_dd_sync"] - 1e-15))) / (1 + ks_cnt)),
+                "p_calmar_hi_sync": float((1 + int(np.sum(np.asarray(perm_sync_deltas[r]["calmar"]) >= ds_obs["delta_calmar_sync"] - 1e-15))) / (1 + ks_cnt)),
+            })
+        out[r] = row
+    return out
 
 
 def _het_cross_rotation(
@@ -1493,7 +1516,7 @@ def _het_compute_perturbations(
                 sl_by_r[r][c] = _het_piecewise_single_strategy(br, bo, st, int(bd["first_i"]), r, "t1open", 10.0, 0.04)
         all_8, vm = _het_run_c_battery(mod_b, fwd_ex, fwd_md, n_days)
         comp_m = {r: _het_composite_metrics(sl_by_r[r], pit5_codes, n_days, 0.04) for r in ("BH", "EXIT_LAMP", "HALF_LAMP")}
-        pl_m = _het_strategy_placebo(mod_b, comp_m["BH"], comp_m["EXIT_LAMP"], comp_m["HALF_LAMP"], n_days)
+        pl_m = _het_strategy_placebo(mod_b, comp_m, n_days, rules=("EXIT_LAMP", "HALF_LAMP"))
         rl_m = _het_roles_from_inputs(vm, comp_m["BH"], comp_m["EXIT_LAMP"], comp_m["HALF_LAMP"], pl_m["EXIT_LAMP"]["p_sharpe_hi"], pl_m["HALF_LAMP"]["p_mdd_hi"])
         hot_out[key] = {
             "c_tests": {x["id"]: x for x in all_8 if x["id"] in {"C1", "C2", "C3", "C4"}},
@@ -1817,28 +1840,34 @@ def verify_payloads(
                         if not _num_close(rep_c.get("equity_end"), comp_m["equity_end"], 1e-9):
                             _fail("strategy_composite", f"{pname} {entry}/{c_key}/{cash_lbl}/{rule}.equity_end mismatch")
 
-    # Independent check (3): track2.strategy_placebo (per-basket + sync) & verdicts.roles
-    pl_het = _het_strategy_placebo(
-        pit5_data,
-        pit5_primary_het_m["BH"],
-        pit5_primary_het_m["EXIT_LAMP"],
-        pit5_primary_het_m["HALF_LAMP"],
-        n_days,
-    )
+    # Independent check (3): track2.strategy_placebo (ALL rules, ALL numeric/int fields) & verdicts.roles
+    pl_het = _het_strategy_placebo(pit5_data, pit5_primary_het_m, n_days)
     rep_pl = res["track2"]["strategy_placebo"]
-    for sk, pk in (
-        ("EXIT_LAMP", "delta_sharpe"),
-        ("EXIT_LAMP", "delta_sharpe_sync"),
-        ("EXIT_LAMP", "p_sharpe_hi"),
-        ("EXIT_LAMP", "p_sharpe_hi_sync"),
-        ("HALF_LAMP", "delta_max_dd"),
-        ("HALF_LAMP", "delta_max_dd_sync"),
-        ("HALF_LAMP", "p_mdd_hi"),
-        ("HALF_LAMP", "p_mdd_hi_sync"),
-    ):
-        tol_pl = 1e-9 if pk.startswith("delta_") else 1e-7
-        if not _opt_num_close(rep_pl[sk].get(pk), pl_het[sk].get(pk), tol_pl):
-            _fail("strategy_placebo", f"{sk}.{pk}: result={rep_pl[sk].get(pk)} != het={pl_het[sk].get(pk)}")
+    expected_pl_rules = {r for r in SINGLE_STRATEGIES if r != "BH"}
+    if set(rep_pl.keys()) != expected_pl_rules:
+        _fail("strategy_placebo", f"rule keys mismatch: {sorted(rep_pl.keys())} != {sorted(expected_pl_rules)}")
+    else:
+        pl_float_keys = (
+            "delta_sharpe", "delta_max_dd", "delta_calmar",
+            "p_sharpe_hi", "p_mdd_hi", "p_calmar_hi",
+            "delta_sharpe_sync", "delta_max_dd_sync", "delta_calmar_sync",
+            "p_sharpe_hi_sync", "p_mdd_hi_sync", "p_calmar_hi_sync",
+        )
+        pl_int_keys = ("n_shifts", "common_start_idx", "n_shifts_sync")
+        for sk in sorted(expected_pl_rules):
+            if not isinstance(rep_pl[sk], dict):
+                _fail("strategy_placebo", f"{sk} must be dict")
+                continue
+            if set(rep_pl[sk].keys()) != set(pl_het[sk].keys()):
+                _fail("strategy_placebo", f"{sk} keys mismatch: {sorted(rep_pl[sk].keys())} != {sorted(pl_het[sk].keys())}")
+                continue
+            for pk in pl_float_keys:
+                tol_pl = 1e-9 if pk.startswith("delta_") else 1e-7
+                if not _opt_num_close(rep_pl[sk].get(pk), pl_het[sk].get(pk), tol_pl):
+                    _fail("strategy_placebo", f"{sk}.{pk}: result={rep_pl[sk].get(pk)} != het={pl_het[sk].get(pk)}")
+            for ik in pl_int_keys:
+                if not _is_strict_int(rep_pl[sk].get(ik)) or rep_pl[sk][ik] != pl_het[sk][ik]:
+                    _fail("strategy_placebo", f"{sk}.{ik}: result={rep_pl[sk].get(ik)} != het={pl_het[sk][ik]}")
 
     bh_m = pit5_primary_het_m["BH"]
     ex_m = pit5_primary_het_m["EXIT_LAMP"]
@@ -2021,7 +2050,7 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
                 f = f_num / f_den
                 if f == 1.0 or max(f, 1.0 / f) < 1.05:
                     continue
-                if cal[0] <= sd <= cal[-1]:
+                if sd >= cal[0]:
                     spy_splits.append((bisect.bisect_left(cal, sd), sd, f))
 
         spy_ro = np.full(len(cal), np.nan, dtype=float)
@@ -2047,10 +2076,10 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
                 if math.isfinite(rc_prev) and rc_prev > 0.0:
                     rc_ratio = rc_k / rc_prev
                     matched_idx: Optional[int] = None
-                    for sp_idx, (split_pos, _sd, f) in enumerate(spy_splits):
+                    for sp_idx, (split_pos, sd, f) in enumerate(spy_splits):
                         if sp_idx in consumed_at:
                             continue
-                        if abs(k - split_pos) <= 5:
+                        if sd <= cal[k] and 0 <= (k - split_pos) <= 5:
                             if (
                                 abs(math.log(rc_ratio)) >= abs(math.log(f)) / 2.0
                                 and abs(rc_ratio * f - 1.0) <= 0.25
@@ -2074,11 +2103,11 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
                 continue
             raw_ratio = ro_i / rc_prev
             f_eff = 1.0
-            for sp_idx, (split_pos, _sd, f) in enumerate(spy_splits):
+            for sp_idx, (split_pos, sd, f) in enumerate(spy_splits):
                 prev_jump = consumed_at.get(sp_idx)
                 if prev_jump is not None and prev_jump < i:
                     continue
-                if abs(i - split_pos) <= 5:
+                if sd <= cal[i] and 0 <= (i - split_pos) <= 5:
                     if (
                         abs(math.log(raw_ratio)) >= abs(math.log(f)) / 2.0
                         and abs(raw_ratio * f - 1.0) <= 0.25
@@ -2355,7 +2384,7 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
                         comps[pname][entry][ck][cash_lbl][rule] = {"equity_end": eq_end, "metrics": cm}
 
     pit5_m_prim = {r: comps["PIT_CORE_5"]["t1open"]["10"]["4.0%"][r]["metrics"] for r in SINGLE_STRATEGIES}
-    strat_pl = _het_strategy_placebo(pit5_data, pit5_m_prim["BH"], pit5_m_prim["EXIT_LAMP"], pit5_m_prim["HALF_LAMP"], n_days)
+    strat_pl = _het_strategy_placebo(pit5_data, pit5_m_prim, n_days)
     roles_fix = _het_roles_from_inputs(
         het_v_map, pit5_m_prim["BH"], pit5_m_prim["EXIT_LAMP"], pit5_m_prim["HALF_LAMP"],
         strat_pl["EXIT_LAMP"]["p_sharpe_hi"], strat_pl["HALF_LAMP"]["p_mdd_hi"],
@@ -2533,6 +2562,11 @@ def run_self_tests() -> dict:
     r18["track2"]["strategy_placebo"]["EXIT_LAMP"]["delta_sharpe_sync"] = float(ds_cur) + 1e-5
     cases.append(("tamper_18_delta_sharpe_sync", _ser(r18), d_bytes, _wrap_html(r18)))
 
+    # 19. Tampered strategy_placebo HALF_LAMP.delta_sharpe_sync = 5.0 (synced to HTML)
+    r19 = copy.deepcopy(res)
+    r19["track2"]["strategy_placebo"]["HALF_LAMP"]["delta_sharpe_sync"] = 5.0
+    cases.append(("tamper_19_half_lamp_delta_sharpe_sync", _ser(r19), d_bytes, _wrap_html(r19)))
+
     case_results = []
     all_caught = True
     for cname, rb, db, ht in cases:
@@ -2556,7 +2590,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--html", type=Path, default=None, help="Path to *.html report")
     parser.add_argument("--market-db", type=Path, default=None, help="Optional read-only market.db for external anchoring")
     parser.add_argument("--expected-code-version", type=str, default=None, help="Expected meta.code_version hex SHA")
-    parser.add_argument("--self-test", action="store_true", help="Run 18-case built-in tamper negative test suite")
+    parser.add_argument("--self-test", action="store_true", help="Run 19-case built-in tamper negative test suite")
     args = parser.parse_args(argv)
 
     has_bundle = any(x is not None for x in (args.result, args.data, args.html))
