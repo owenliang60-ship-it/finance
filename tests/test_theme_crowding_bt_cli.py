@@ -92,7 +92,7 @@ def make_synthetic_full(n_days: int = 380, seed: int = 2026) -> dict:
         d_val = s_val
         crowd = (d_ret + d_vol + d_val) / 3.0
         crowd_v1 = np.clip(crowd_raw + 0.3 * np.sin(2.0 * t_grid), 0.0, 10.0)
-        crowd_v1[:first_i] = np.nan
+        crowd_v1[: first_i + 15] = np.nan
 
         state_codes, state_labels, hyst_entries = run_hysteresis_states(crowd, dd_gate, d_vol, first_i)
 
@@ -242,6 +242,7 @@ def test_run_backtest_synthetic_invariants_and_determinism() -> None:
 
     assert b_res1 == b_res2
     assert b_data1 == b_data2
+    assert b"\n  " not in b_res1
     # Must round-trip cleanly with allow_nan=False
     json.loads(b_res1.decode("utf-8"))
     json.loads(b_data1.decode("utf-8"))
@@ -265,8 +266,11 @@ def test_run_backtest_synthetic_invariants_and_determinism() -> None:
     for rv in res1["verdicts"]["roles"].values():
         assert rv["verdict"] in {"支持", "反驳", "证据不足"}
 
-    # All 8 ablation variants + 2 threshold perturbations present
+    # All 8 ablation variants + common window alignment + 2 threshold perturbations present
     assert set(res1["track3"]["ablation"].keys()) == {"V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL"}
+    n_ab_days = {v["exit_lamp"]["n_days"] for v in res1["track3"]["ablation"].values()}
+    assert len(n_ab_days) == 1
+    assert res1["track3"]["ablation_common_start"]["SOX"]["idx"] == full["baskets"]["SOX"]["first_i"] + 15
     assert set(res1["track3"]["perturbations"]["hot_thresholds"].keys()) == {"minus_05", "baseline", "plus_05"}
     assert set(res1["track3"]["perturbations"]["low_vol_split"].keys()) == {"tight_05", "baseline", "wide_05"}
 
@@ -294,6 +298,11 @@ def test_render_backtest_html_constraints_xss_and_node_check(tmp_path: Path) -> 
     assert "#FAF9F6" in html
     assert "http://" not in html and "https://" not in html
     assert "最优参数" not in html
+    assert "因有效样本约三年" not in html
+    assert "面板效应差" in html
+    assert "以切入日 T 收盘为 0% 基准" in html
+    assert "对齐于公共有效区间" in html
+    assert "含前序预热窗" in html
 
     # Fixed 8-section anchors + 5-column decision card + 4 role verdicts + plain-language glossary terms
     for kw in (

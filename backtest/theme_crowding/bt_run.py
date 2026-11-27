@@ -70,8 +70,8 @@ SEALED_PRIORS = [
 
 
 def serialize_json_bytes(obj: Any) -> bytes:
-    """Deterministically serialize object to UTF-8 JSON bytes while rejecting NaN/Inf."""
-    return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    """Deterministically serialize object to compact UTF-8 JSON bytes while rejecting NaN/Inf."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def _arr_to_json_list(arr: np.ndarray) -> List[Optional[float]]:
@@ -117,6 +117,10 @@ def build_export_data(full: Mapping[str, Any]) -> dict:
             "states": list(bf["states"]),
             "state_labels": list(bf["state_labels"]),
             "hyst_entries": [int(i) for i in bf["hyst_entries"]],
+            "sub_raw": {
+                sk: _arr_to_json_list(bf["sub_raw"][sk])
+                for sk in ("mom", "exvol", "exvol_ug", "dvshare", "turn", "val", "val500")
+            },
         }
     return {
         "version": full["version"],
@@ -323,7 +327,7 @@ def _compute_panorama(full: Mapping[str, Any]) -> dict:
             n_jv = int(np.sum(jv))
             n_both = int(np.sum(jv & h1 & h2))
             n_either = int(np.sum(jv & (h1 | h2)))
-            jr = np.isfinite(r1) & np.isfinite(r2) & (v1 | v2)
+            jr = np.isfinite(r1) & np.isfinite(r2) & jv
             corr = float(np.corrcoef(r1[jr], r2[jr])[0, 1]) if int(np.sum(jr)) >= 2 else None
             overlap_matrix[b1][b2] = {
                 "n_joint_valid": n_jv,
@@ -661,9 +665,15 @@ def _compute_ablation(
     pit5_baskets: Mapping[str, Mapping[str, Any]],
     fwd_excess: Mapping[int, Mapping[str, np.ndarray]],
     fwd_mdd: Mapping[int, Mapping[str, np.ndarray]],
-) -> Dict[str, dict]:
+    calendar: Sequence[str],
+) -> Tuple[Dict[str, dict], Dict[str, dict]]:
     variants = ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL")
     ab_scores = {c: build_ablation_scores(bf) for c, bf in pit5_baskets.items()}
+    common_starts: Dict[str, dict] = {}
+    for code in pit5_baskets:
+        cs_idx = max(int(np.flatnonzero(np.isfinite(ab_scores[code][v]))[0]) for v in variants)
+        common_starts[code] = {"idx": int(cs_idx), "date": calendar[cs_idx]}
+
     out: Dict[str, dict] = {}
 
     for var in variants:
@@ -681,19 +691,23 @@ def _compute_ablation(
 
         for code, bf in pit5_baskets.items():
             sig = ab_scores[code][var]
-            valid_idx = np.flatnonzero(np.isfinite(sig))
+            start_v = int(common_starts[code]["idx"])
+            n_sig = len(sig)
+            idx_range = np.arange(n_sig)
+            valid_idx = np.flatnonzero(np.isfinite(sig) & (idx_range >= start_v))
             if len(valid_idx) == 0:
                 continue
-            start_v = int(valid_idx[0])
             states, _, entries = run_hysteresis_states(sig, bf["dd_gate"], bf["d_vol"], start_v)
 
+            sig_common = sig.copy()
+            sig_common[:start_v] = np.nan
             for key, y_arr in (
                 ("x20", fwd_excess[20][code]),
                 ("x60", fwd_excess[60][code]),
                 ("mdd20", fwd_mdd[20][code]),
                 ("mdd60", fwd_mdd[60][code]),
             ):
-                sp = _spearman_safe(sig, y_arr)
+                sp = _spearman_safe(sig_common, y_arr)
                 if sp is not None:
                     sp_lists[key].append(sp)
 
@@ -755,7 +769,7 @@ def _compute_ablation(
             "half_lamp": half_comp,
         }
 
-    return out
+    return out, common_starts
 
 
 def _fmt_p(val: Optional[float]) -> str:
@@ -1362,7 +1376,9 @@ def run_backtest(
     roles = _judge_role_verdicts(c_map, pit5_primary_comp, strategy_placebo)
 
     # Track 3: ablation + perturbations
-    ablation = _compute_ablation(pit5_baskets, fwd_excess_by_entry["t1open"], fwd_mdd_by_entry["t1open"])
+    ablation, ablation_common_start = _compute_ablation(
+        pit5_baskets, fwd_excess_by_entry["t1open"], fwd_mdd_by_entry["t1open"], cal,
+    )
     perturbations = _compute_perturbations(
         pit5_baskets,
         fwd_excess_by_entry["t1open"],
@@ -1432,6 +1448,7 @@ def run_backtest(
         },
         "track3": {
             "ablation": ablation,
+            "ablation_common_start": ablation_common_start,
             "perturbations": perturbations,
         },
     }

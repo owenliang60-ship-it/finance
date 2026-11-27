@@ -580,6 +580,24 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td>{_verdict_badge(lp["low_split"])}</td></tr>'
         )
 
+    # Section 7 dynamic max valid signal days
+    pit5_max_valid = max(
+        int(panorama["state_counts"][c]["n_valid_days"])
+        for c in meta["pools"]["PIT_CORE_5"]
+        if c in panorama["state_counts"]
+    )
+    ab_cs = track3.get("ablation_common_start") or {}
+    if ab_cs:
+        other_dates = sorted({v["date"] for k, v in ab_cs.items() if k != "SEMI_EQUIP"})
+        semi_d = (ab_cs.get("SEMI_EQUIP") or {}).get("date")
+        base_d = other_dates[0] if other_dates else ""
+        if semi_d and base_d and semi_d != base_d:
+            ab_sub = f"8 变体对齐于公共有效区间（{base_d} 起，半导体设备 {semi_d} 起）"
+        else:
+            ab_sub = f"8 变体对齐于公共有效区间（{base_d or semi_d} 起）"
+    else:
+        ab_sub = "8 变体对齐于公共有效区间"
+
     # Section 8: Hygiene & verification receipt
     hyg = meta["hygiene"]
     fwd20 = hyg["forward"]["H20_t1open"]
@@ -599,7 +617,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
 
     # Safely serialize result JSON for <script type="application/json"> (escape </ -> <\/ and <script -> \u003cscript)
     embedded_json = (
-        json.dumps(result, ensure_ascii=False, allow_nan=False)
+        json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         .replace("</", "<\\/")
         .replace("<script", "\\u003cscript")
     )
@@ -800,7 +818,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
 
     <div class="table-wrap">
       <table>
-        <thead><tr><th>编号</th><th>检验问题</th><th class="num">均值对比 (D=1 vs 0)</th><th class="num">面板差 beta</th><th class="num">90% 置信区间</th><th class="num">原始p / BH-FDR</th><th class="num">安慰剂p (次数)</th><th class="num">同向篮子</th><th class="num">MDE80 / 可忽略带</th><th>裁决</th></tr></thead>
+        <thead><tr><th>编号</th><th>检验问题</th><th class="num">均值对比 (D=1 vs 0)</th><th class="num">面板效应差</th><th class="num">90% 置信区间</th><th class="num">原始p / BH-FDR</th><th class="num">安慰剂p (次数)</th><th class="num">同向篮子</th><th class="num">MDE80 / 可忽略带</th><th>裁决</th></tr></thead>
         <tbody>{c_rows_html}</tbody>
       </table>
     </div>
@@ -850,7 +868,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
       </table>
     </div>
 
-    <h3>亮灯前 20 日至后 60 日平均累积超额净值路径（含 25%–75% 分位带）</h3>
+    <h3>亮灯前 20 日至后 60 日平均累积超额净值路径（以切入日 T 收盘为 0% 基准，含 25%–75% 分位带）</h3>
     {_render_event_path_svg(track1["lamp_event_path"])}
 
     <h3>主池全部亮灯脉冲逐笔台账（共 {len(track1["lamp_ledger"])} 次切入）</h3>
@@ -931,7 +949,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   <!-- Section 6: Track 3 -->
   <section class="card" id="sec-track3">
     <h2>6. Track 3：V2.2 机制消融与门限微扰</h2>
-    <h3>8 项机制变体消融对照（主池 · T+1开盘 · 10bp · 4.0%现金）</h3>
+    <h3>8 项机制变体消融对照（{_e(ab_sub)} · 主池 · T+1开盘 · 10bp · 4.0%现金）</h3>
     <div class="table-wrap">
       <table>
         <thead><tr><th>机制变体</th><th class="num">20日秩相关 (超额/回撤)</th><th class="num">60日秩相关 (超额/回撤)</th><th class="num">年均过8.0 / 亮灯(均长)</th><th class="num">熊市假警报 (回撤&gt;5% / &gt;=20%)</th><th class="num">亮灯全退 (年化/回撤)</th><th class="num">亮灯减半 (年化/回撤/Calmar)</th></tr></thead>
@@ -969,7 +987,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         <li><strong>事后成篮边界</strong>：<code>MEMORY / SEMI_EQUIP / HYPERSCALERS</code> 为现代龙头固定定义，存在事后成篮留存偏差；因此A层真PIT指数（<code>SOX + QQQ</code>）已单列对照。</li>
         <li><strong>代理回放隔离</strong>：<code>IGV</code> 与 <code>XLF</code> 在 <code>2026-07-13</code> 前使用首期快照回放，已被严格隔离出主池裁决，仅在全池对照组展示方向。</li>
         <li><strong>财报重述时点起点</strong>：<code>fundamental_vintage</code> 自 <code>2026-08-22</code> 起逐版本回放，更早历史采用当期财报快照，存在早期重述边界。</li>
-        <li><strong>全样本内无样本外切分</strong>：因有效样本约三年（共 {meta["n_days"]} 日），本次为全样本历史体检，尚未做独立滚动样本外验证。</li>
+        <li><strong>全样本内无样本外切分</strong>：主池单篮最长 {pit5_max_valid} 个有效信号交易日，全库清洗日历 {meta["n_days"]:,} 日含前序预热窗，本次为全样本历史体检，尚未做独立滚动样本外验证。</li>
         <li><strong>窗口观察重叠说明</strong>：60 日前瞻窗口已在原看板建设阶段被观察过，计划已提前标注并同步纳入 20 日窗口作主力对证。</li>
         <li><strong>价格指数口径</strong>：复权收盘与开盘价处理了拆股，但不含股息再投资收益。</li>
         <li><strong>近端未满窗截断</strong>：样本末尾尚未走满 20 / 60 个交易日的近端亮灯观测（20日截断 {fwd20["n_dropped_tail"]} 条、60日截断 {fwd60["n_dropped_tail"]} 条）在统计中已显式剔除。</li>

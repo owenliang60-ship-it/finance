@@ -53,7 +53,7 @@ def test_verifier_passes_valid_synthetic_and_flags_no_db(tmp_path: Path) -> None
     assert rc == 0
 
 
-def test_verifier_catches_all_8_tamper_cases() -> None:
+def test_verifier_catches_all_10_tamper_cases() -> None:
     full = make_synthetic_full(n_days=280, seed=77)
     res, data = run_backtest(full, code_version="abc1234", db_fingerprint={"size_bytes": 1, "mtime_ns": 2})
     html = render_backtest_html(res)
@@ -61,12 +61,12 @@ def test_verifier_catches_all_8_tamper_cases() -> None:
     d_bytes = serialize_json_bytes(data)
 
     # 1. Inject NaN
-    bad_nan = r_bytes.decode("utf-8").replace('"data_sha256"', '"bad_nan": NaN, "data_sha256"', 1).encode("utf-8")
+    bad_nan = r_bytes.decode("utf-8").replace('"data_sha256"', '"bad_nan":NaN,"data_sha256"', 1).encode("utf-8")
     rec1 = verify_payloads(bad_nan, d_bytes, html)
     assert not rec1["passed"] and any("non_finite" in f["check"] or "json" in f["check"] for f in rec1["failures"])
 
     # 2. Inject Infinity
-    bad_inf = r_bytes.decode("utf-8").replace('"data_sha256"', '"bad_inf": Infinity, "data_sha256"', 1).encode("utf-8")
+    bad_inf = r_bytes.decode("utf-8").replace('"data_sha256"', '"bad_inf":Infinity,"data_sha256"', 1).encode("utf-8")
     rec2 = verify_payloads(bad_inf, d_bytes, html)
     assert not rec2["passed"] and any("non_finite" in f["check"] or "json" in f["check"] for f in rec2["failures"])
 
@@ -106,14 +106,96 @@ def test_verifier_catches_all_8_tamper_cases() -> None:
     assert not rec7["passed"] and any("schema" in f["check"] or "required" in f["check"] for f in rec7["failures"])
 
     # 8. Tamper one number in HTML embedded JSON
-    bad_html = html.replace(f'"n_days": {res["meta"]["n_days"]}', f'"n_days": {res["meta"]["n_days"] + 1}', 1)
+    n_days_val = res["meta"]["n_days"]
+    bad_html = html.replace(f'"n_days":{n_days_val}', f'"n_days":{n_days_val + 1}', 1)
+    if bad_html == html:
+        bad_html = html.replace(f'"n_days": {n_days_val}', f'"n_days": {n_days_val + 1}', 1)
     rec8 = verify_payloads(r_bytes, d_bytes, bad_html)
     assert not rec8["passed"] and any("html" in f["check"] for f in rec8["failures"])
+
+    # 9. Flip role verdict
+    r9 = copy.deepcopy(res)
+    hv = r9["verdicts"]["roles"]["hard_timing"]["verdict"]
+    r9["verdicts"]["roles"]["hard_timing"]["verdict"] = "支持" if hv != "支持" else "反驳"
+    rec9 = verify_payloads(serialize_json_bytes(r9), d_bytes, render_backtest_html(r9))
+    assert not rec9["passed"] and any("role_verdict" in f["check"] for f in rec9["failures"])
+
+    # 10. Perturb ablation V22.n_hyst_entries
+    r10 = copy.deepcopy(res)
+    r10["track3"]["ablation"]["V22"]["n_hyst_entries"] += 1
+    rec10 = verify_payloads(serialize_json_bytes(r10), d_bytes, render_backtest_html(r10))
+    assert not rec10["passed"] and any("ablation_entries" in f["check"] for f in rec10["failures"])
+
+
+def test_verifier_db_anchor_masks_split_suspect_and_uses_tiered_thresholds(tmp_path: Path) -> None:
+    import sqlite3
+    import numpy as np
+    from datetime import date, timedelta
+    from scripts.verify_theme_crowding_backtest import _verify_db_anchor
+
+    n_days = 60
+    cal = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(n_days)]
+    rng = np.random.default_rng(11)
+    spy_c = 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.01, size=n_days))
+    qqq_c = 200.0 * np.cumprod(1.0 + rng.normal(0.0008, 0.012, size=n_days))
+    soxx_c = 300.0 * np.cumprod(1.0 + rng.normal(0.001, 0.015, size=n_days))
+    # Inject unrecorded 3:1 split on SOXX at index 45 (PriceBook flags split_suspect)
+    soxx_c[45:] /= 3.0
+
+    db_path = tmp_path / "anchor.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE daily_price (symbol TEXT, date TEXT, open REAL, close REAL, volume REAL);
+        CREATE TABLE fmp_stock_splits (symbol TEXT, date TEXT, numerator REAL, denominator REAL);
+        CREATE TABLE historical_market_cap (symbol TEXT, date TEXT, market_cap REAL);
+        """
+    )
+    rows = []
+    mc_rows = []
+    for i, d in enumerate(cal):
+        for sym, c in (("SPY", spy_c[i]), ("QQQ", qqq_c[i]), ("SOXX", soxx_c[i])):
+            o = c * (1.0 + 0.001)
+            rows.append((sym, d, float(o), float(c), 1e6))
+            mc_rows.append((sym, d, 1e11))
+    conn.executemany("INSERT INTO daily_price VALUES (?,?,?,?,?)", rows)
+    conn.executemany("INSERT INTO historical_market_cap VALUES (?,?,?)", mc_rows)
+    conn.commit()
+    conn.close()
+
+    spy_ret = [None] + [float(spy_c[i] / spy_c[i - 1] - 1.0) for i in range(1, n_days)]
+    spy_on = [None] + [float((spy_c[i] * 1.001) / spy_c[i - 1] - 1.0) for i in range(1, n_days)]
+    qqq_ret = [None] + [float(qqq_c[i] / qqq_c[i - 1] - 1.0) for i in range(1, n_days)]
+    sox_true = np.full(n_days, np.nan)
+    for i in range(1, n_days):
+        if i == 45:
+            sox_true[i] = float(soxx_c[45] * 3.0 / soxx_c[44] - 1.0)
+        else:
+            sox_true[i] = float(soxx_c[i] / soxx_c[i - 1] - 1.0)
+    # Give SOX ~0.93 correlation with SOXX (> 0.90 threshold, < 0.97)
+    sox_ret_arr = 0.93 * sox_true + 0.37 * rng.normal(0.0, 0.015, size=n_days)
+    sox_ret_arr[0] = np.nan
+
+    data = {
+        "calendar": cal,
+        "spy_ret": spy_ret,
+        "spy_on": spy_on,
+        "baskets": {
+            "QQQ": {"valid": [True] * n_days, "b_ret": qqq_ret},
+            "SOX": {"valid": [True] * n_days, "b_ret": [None if np.isnan(x) else float(x) for x in sox_ret_arr]},
+        },
+    }
+    fails: list = []
+    anchor = _verify_db_anchor(db_path, data, fails)
+    assert fails == []
+    assert anchor["status"] == "VERIFIED"
+    assert anchor["etf_correlations"]["QQQ_vs_QQQ"] > 0.97
+    assert 0.90 < anchor["etf_correlations"]["SOX_vs_SOXX"] < 0.97
 
 
 def test_verifier_builtin_self_test_flag() -> None:
     report = run_self_tests()
     assert report["passed"] is True
-    assert len(report["cases"]) == 8
+    assert len(report["cases"]) == 10
     assert all(c["caught"] for c in report["cases"])
     assert verify_main(["--self-test"]) == 0

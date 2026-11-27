@@ -210,8 +210,8 @@
   2. **前瞻收益与回撤**：用 `log1p` 累加与显式双层循环求区间峰值回撤，核对 Track 1 全部状态表均值、中位数、左尾概率。
   3. **面板效应与 HAC**：构造显式篮子固定效应哑变量设计矩阵 `X = [FE_dummies, D]`，调用 `np.linalg.lstsq` 求 `beta` 与残差，构造显式 `T x T` Bartlett 权重矩阵 `W` 计算二次型 `h @ W @ h` 重算 `SE / t / p / CI90 / MDE80`，独立排序重算 `BH-FDR`，独立滚动状态重算 `p_placebo_2s`（容差：`beta/SE/CI` `< 1e-9`，`p` `< 1e-7`）。
   4. **单篮子策略闭式分段复算（不写逐日状态循环的同构拷贝）**：将状态序列切分为连续常目标仓位区间（或在调仓点分段），独立重算每段交易扣费与段内股现各自复利增长，核对全部单篮子策略与等权袖套组合的期末净值、CAGR、MaxDD、Sharpe、Calmar、换手率（容差 `< 1e-9`）。
-  5. **数据库侧外部锚定**（传入 `--market-db` 时必跑；未传时显式标记 `"status": "UNVERIFIED_NO_DB"`，绝不伪装成 PASS）：只读直连 `market.db` 重查 `SPY` 收盘/开盘并与 `PriceBook` 核对 `spy_ret`；读取 `QQQ` 与 `SOXX` 官方 ETF 自身日收益，核对合成篮子 `QQQ`、`SOX` 在有效期内与对应 ETF 日收益率相关系数 `> 0.97`。
-  6. **内置篡改负例自检（`--self-test`）**：内存构造 8 类篡改样本（① 塞 `NaN`；② 文本塞 `Infinity`；③ 改 `C1.beta` `+1e-5`；④ 改 `C1.ci90_lo` `+1e-4`；⑤ 改 `C1.p_bh` `+1e-4`；⑥ 翻转 `data.json` 一个状态标签；⑦ 删一个必核键；⑧ 篡改 HTML 内嵌 JSON 一处数字），8 类必须 `100%` 被拦截判 FAIL，`--self-test` 才返回退出码 `0`（任一漏网返回 `6`）。
+  5. **数据库侧外部锚定**（传入 `--market-db` 时必跑；未传时显式标记 `"status": "UNVERIFIED_NO_DB"`，绝不伪装成 PASS）：只读直连 `market.db` 重查 `SPY` 收盘/开盘并与 `PriceBook` 核对 `spy_ret`；读取 `QQQ` 与 `SOXX` 官方 ETF 自身日收益（同步屏蔽 `PriceBook` 的 `split_suspect` 与 `_unresolved` 日期，如 `SOXX 2026-10-30` 未登记 3:1 拆股），核对合成篮子 `QQQ` 与 `QQQ` ETF 日收益相关系数 `> 0.97`、`SOX`（无上限纯市值加权 `NVDA ~31%`）与 `SOXX` ETF（单股权重设上限 `NVDA ~6.5%`）日收益相关系数 `> 0.90`。
+  6. **内置篡改负例自检（`--self-test`）**：内存构造 10 类篡改样本（① 塞 `NaN`；② 文本塞 `Infinity`；③ 改 `C1.beta` `+1e-5`；④ 改 `C1.ci90_lo` `+1e-4`；⑤ 改 `C1.p_bh` `+1e-4`；⑥ 翻转 `data.json` 一个状态标签；⑦ 删一个必核键；⑧ 篡改 HTML 内嵌 JSON 一处数字；⑨ 翻转角色裁决结论 `hard_timing.verdict`；⑩ 篡改消融 `V22.n_hyst_entries`），10 类必须 `100%` 被拦截判 FAIL，`--self-test` 才返回退出码 `0`（任一漏网返回 `6`）。
 
 ### 3.4 独立浅色 HTML 报告结构（`bt_report.py`）
 - 配色：纸白背景 `#FAF9F6`、卡片 `#FFFFFF`、边框 `#E3E1DA`、正文 `#1C1F24`、次要字 `#5F6672`；零外链 CDN；所有图形采用原生内嵌 SVG 或 Canvas（若含 `<script>` 交互切换器，必须过 `node --check` 语法校验，且 `<script>` 内嵌 JSON 对 `</` 转义为 `<\/` 防截断）。
