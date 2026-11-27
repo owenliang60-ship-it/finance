@@ -394,7 +394,8 @@ def simulate_portfolio(
 
         if entry == "tclose":
             if need_trade:
-                if _close_tradable(s_vec, w_req, raw_ret_ok):
+                raw_ret_ok_t = np.ones(n_assets, dtype=bool) if t == 0 else np.isfinite(ret_arr[:, t])
+                if _close_tradable(s_vec, w_req, raw_ret_ok_t):
                     s_vec, c_val = _exec_trade(s_vec, c_val, w_req, t, i)
                     active_target = w_req.copy()
                     pending_w = None
@@ -708,22 +709,34 @@ def strategy_placebo_test(
             perm_deltas[r]["max_dd"].append(float(mk["max_dd"] - bh_m["max_dd"]))
             perm_deltas[r]["calmar"].append(float(mk["calmar"] - bh_m["calmar"]))
 
-    # Synchronous common-calendar circular shift over [common_start_idx .. n_days - 1]
+    # Synchronous common-calendar circular shift over exact common valid intersection
     n_days = len(baskets[codes[0]]["valid"]) if codes else 0
-    common_start_idx = max(start_by_c.values()) if start_by_c else 0
-    n_common = max(0, n_days - common_start_idx)
+    if codes:
+        common_mask = np.ones(n_days, dtype=bool)
+        for c in codes:
+            common_mask &= np.asarray(baskets[c]["valid"], dtype=bool)
+        vi_common = np.flatnonzero(common_mask)
+    else:
+        common_mask = np.zeros(n_days, dtype=bool)
+        vi_common = np.zeros(0, dtype=int)
+    n_common = int(len(vi_common))
+    common_start_idx = int(vi_common[0]) if n_common > 0 else 0
     ks_sync = shift_k_list(n_common, horizon=20, guard=guard)
     obs_sync_deltas: Dict[str, dict] = {}
     perm_sync_deltas: Dict[str, Dict[str, List[float]]] = {
         r: {"sharpe": [], "max_dd": [], "calmar": []} for r in rules_test
     }
     if ks_sync and n_days - common_start_idx >= 2:
+        obs_sync_states = {
+            c: [baskets[c]["states"][idx] if common_mask[idx] else "" for idx in range(n_days)]
+            for c in codes
+        }
         obs_bh_sync = equal_sleeve_composite(
             {
                 c: simulate_portfolio(
                     ret_matrix=ret_by_c[c],
                     on_matrix=on_by_c[c],
-                    targets=build_strategy_targets("BH", baskets[c]["states"], common_start_idx),
+                    targets=build_strategy_targets("BH", obs_sync_states[c], common_start_idx),
                     start_idx=common_start_idx,
                     entry=entry,
                     cost_bps=cost_bps,
@@ -740,7 +753,7 @@ def strategy_placebo_test(
                     c: simulate_portfolio(
                         ret_matrix=ret_by_c[c],
                         on_matrix=on_by_c[c],
-                        targets=build_strategy_targets(r, baskets[c]["states"], common_start_idx),
+                        targets=build_strategy_targets(r, obs_sync_states[c], common_start_idx),
                         start_idx=common_start_idx,
                         entry=entry,
                         cost_bps=cost_bps,
@@ -757,16 +770,13 @@ def strategy_placebo_test(
                 "delta_calmar_sync": float(obs_r_sync["calmar"] - obs_bh_sync["calmar"]),
             }
 
-        state_slices = {
-            c: np.asarray(baskets[c]["states"][common_start_idx:], dtype=object)
-            for c in codes
-        }
-        prefix = [""] * common_start_idx
+        state_arrs = {c: np.asarray(baskets[c]["states"], dtype=object) for c in codes}
         for k in ks_sync:
-            sync_states = {
-                c: prefix + np.roll(state_slices[c], k).tolist()
-                for c in codes
-            }
+            sync_states: Dict[str, List[str]] = {}
+            for c in codes:
+                shifted_arr = np.full(n_days, "", dtype=object)
+                shifted_arr[vi_common] = np.roll(state_arrs[c][vi_common], k)
+                sync_states[c] = shifted_arr.tolist()
             for r in rules_test:
                 sleeves_s = {
                     c: simulate_portfolio(

@@ -223,9 +223,48 @@ def test_verifier_db_anchor_masks_split_suspect_and_uses_tiered_thresholds(tmp_p
 def test_verifier_builtin_self_test_flag() -> None:
     report = run_self_tests()
     assert report["passed"] is True
-    assert len(report["cases"]) == 16
+    assert len(report["cases"]) == 18
     assert all(c["caught"] for c in report["cases"])
     assert verify_main(["--self-test"]) == 0
+
+
+def test_verifier_code_version_and_duplicate_c1_rejection() -> None:
+    """R2-P1-2 & R2-P2-3: verifier rejects bad/all-zero/mismatched code_version and duplicate C1 rows."""
+    full = make_synthetic_full(n_days=240, seed=77)
+    res, data = run_backtest(full, code_version="abc1234", db_fingerprint={"size_bytes": 1, "mtime_ns": 2})
+    html = render_backtest_html(res)
+    r_bytes = serialize_json_bytes(res)
+    d_bytes = serialize_json_bytes(data)
+
+    ok_rec = verify_payloads(r_bytes, d_bytes, html, market_db=None, expected_code_version="abc1234")
+    assert ok_rec["passed"] is True
+    assert ok_rec.get("code_version") == "abc1234"
+
+    bad_mismatch = verify_payloads(r_bytes, d_bytes, html, market_db=None, expected_code_version="def5678")
+    assert not bad_mismatch["passed"]
+
+    for bad_cv in ("unknown", "0000000", "00000000-dirty", "not_hex"):
+        r_bad = copy.deepcopy(res)
+        r_bad["meta"]["code_version"] = bad_cv
+        rec_bad = verify_payloads(serialize_json_bytes(r_bad), d_bytes, render_backtest_html(r_bad))
+        assert not rec_bad["passed"]
+
+    # Duplicate C1 row inserted at index 0 (wrapped directly into HTML script tag)
+    r_dup = copy.deepcopy(res)
+    fake_c1 = copy.deepcopy(r_dup["track1"]["confirmatory_tests"][0])
+    fake_c1["beta"] = -0.20
+    fake_c1["verdict"] = "支持"
+    r_dup["track1"]["confirmatory_tests"].insert(0, fake_c1)
+    ej_dup = json.dumps(r_dup, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+    html_dup = f'<!DOCTYPE html><html><body><script id="bt-result-json" type="application/json">{ej_dup}</script></body></html>'
+    rec_dup = verify_payloads(serialize_json_bytes(r_dup), d_bytes, html_dup)
+    assert not rec_dup["passed"]
+
+    # Duplicate C1 ID at index 1 while keeping length 8 (must also be rejected!)
+    r_dup8 = copy.deepcopy(res)
+    r_dup8["track1"]["confirmatory_tests"][1]["id"] = "C1"
+    rec_dup8 = verify_payloads(serialize_json_bytes(r_dup8), d_bytes, render_backtest_html(r_dup8))
+    assert not rec_dup8["passed"]
 
 
 def test_verifier_rejects_constant_sox_and_one_day_spy_mask(tmp_path: Path) -> None:

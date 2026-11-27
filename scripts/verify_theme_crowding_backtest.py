@@ -14,6 +14,7 @@ Uses:
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 import hashlib
 import json
@@ -151,6 +152,14 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         for ck in ("one_liner", "confidence_and_evidence", "action_for_boss", "invalidation_conditions", "prior_vs_posterior"):
             if ck not in verdicts["decision_card"]:
                 _fail("schema_required_key", f"Missing verdicts.decision_card.{ck}")
+        pvp = verdicts["decision_card"].get("prior_vs_posterior")
+        if pvp is not None:
+            if not isinstance(pvp, list) or not all(isinstance(x, dict) and isinstance(x.get("prior_id"), str) for x in pvp):
+                _fail("schema_required_key", "verdicts.decision_card.prior_vs_posterior must be list of dicts with prior_id")
+            else:
+                p_ids = [x["prior_id"] for x in pvp]
+                if len(p_ids) != len(set(p_ids)):
+                    _fail("schema_required_key", f"Duplicate prior_id in prior_vs_posterior: {p_ids}")
 
     t1 = res["track1"]
     for key in ("confirmatory_tests", "left_tail_tests", "state_tables", "episodes", "lamp_ledger"):
@@ -164,11 +173,14 @@ def _check_required_schema(res: Any, data: Any) -> List[dict]:
         el = t1["episodes"].get("enter_lamp")
         if not isinstance(el, dict) or "20" not in el or "60" not in el:
             _fail("schema_required_key", "Missing track1.episodes.enter_lamp['20'/'60']")
-    if isinstance(t1.get("confirmatory_tests"), list):
-        c_ids = [x.get("id") for x in t1["confirmatory_tests"] if isinstance(x, dict)]
-        if set(c_ids) != {f"C{k}" for k in range(1, 9)}:
+    ct = t1.get("confirmatory_tests")
+    if not isinstance(ct, list) or len(ct) != 8 or not all(isinstance(x, dict) for x in ct):
+        _fail("schema_required_key", "confirmatory_tests must be a list of 8 dicts")
+    else:
+        c_ids = [x.get("id") for x in ct]
+        if c_ids != [f"C{k}" for k in range(1, 9)]:
             _fail("schema_required_key", f"confirmatory_tests IDs mismatch: {c_ids}")
-        for item in t1["confirmatory_tests"]:
+        for item in ct:
             for ik in ("beta", "se", "t_stat", "p_val", "p_bh", "p_placebo_2s", "beta_common", "p_placebo_sync_2s", "ci90_lo", "ci90_hi", "mde80", "delta_neg", "verdict"):
                 if ik not in item:
                     _fail("schema_required_key", f"Missing {item.get('id')}.{ik}")
@@ -962,10 +974,10 @@ def _het_strategy_placebo(
     starts = {c: int(pit5_data[c]["first_i"]) for c in pit5_codes}
     state_arrs = {c: np.asarray(pit5_data[c]["states"], dtype=object) for c in pit5_codes}
 
+    obs_d_sh_ex = float(obs_ex_m["sharpe"] - bh_m["sharpe"])
+    obs_d_md_hf = float(obs_hf_m["max_dd"] - bh_m["max_dd"])
     p_sh, p_md = None, None
     if n_min - g >= g:
-        obs_d_sh_ex = obs_ex_m["sharpe"] - bh_m["sharpe"]
-        obs_d_md_hf = obs_hf_m["max_dd"] - bh_m["max_dd"]
         ex_d_sharpes: List[float] = []
         hf_d_mdds: List[float] = []
         for k in range(g, n_min - g + 1):
@@ -991,31 +1003,41 @@ def _het_strategy_placebo(
         p_sh = float((1 + int(np.sum(np.asarray(ex_d_sharpes) >= obs_d_sh_ex - 1e-15))) / (1 + k_cnt))
         p_md = float((1 + int(np.sum(np.asarray(hf_d_mdds) >= obs_d_md_hf - 1e-15))) / (1 + k_cnt))
 
-    # Synchronous common-window placebo
-    common_start = max(starts.values())
-    n_common = n_days - common_start
+    # Synchronous common-window placebo over exact common valid intersection
+    common_mask = np.logical_and.reduce([np.asarray(pit5_data[c]["valid"], dtype=bool) for c in pit5_codes])
+    vi_common = np.flatnonzero(common_mask)
+    n_common = int(len(vi_common))
+    common_start = int(vi_common[0]) if n_common > 0 else 0
+    obs_ds_sync: Optional[float] = None
+    obs_dm_sync: Optional[float] = None
     p_sh_sync, p_md_sync = None, None
     if n_common - g >= g and n_days - common_start >= 2:
+        obs_sync_sts = {
+            c: [pit5_data[c]["states"][idx] if common_mask[idx] else "" for idx in range(n_days)]
+            for c in pit5_codes
+        }
         bh_sync = _het_composite_metrics(
-            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "BH", "t1open", 10.0, 0.04) for c in pit5_codes},
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "BH", "t1open", 10.0, 0.04) for c in pit5_codes},
             pit5_codes, n_days, 0.04,
         )
         ex_sync = _het_composite_metrics(
-            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
             pit5_codes, n_days, 0.04,
         )
         hf_sync = _het_composite_metrics(
-            {c: _het_piecewise_single_strategy(rets[c], ons[c], pit5_data[c]["states"], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
+            {c: _het_piecewise_single_strategy(rets[c], ons[c], obs_sync_sts[c], common_start, "HALF_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
             pit5_codes, n_days, 0.04,
         )
-        obs_ds_sync = ex_sync["sharpe"] - bh_sync["sharpe"]
-        obs_dm_sync = hf_sync["max_dd"] - bh_sync["max_dd"]
-        prefix = [""] * common_start
-        slices = {c: state_arrs[c][common_start:] for c in pit5_codes}
+        obs_ds_sync = float(ex_sync["sharpe"] - bh_sync["sharpe"])
+        obs_dm_sync = float(hf_sync["max_dd"] - bh_sync["max_dd"])
         ds_list: List[float] = []
         dm_list: List[float] = []
         for k in range(g, n_common - g + 1):
-            sync_sts = {c: prefix + np.roll(slices[c], k).tolist() for c in pit5_codes}
+            sync_sts: Dict[str, List[str]] = {}
+            for c in pit5_codes:
+                shifted_arr = np.full(n_days, "", dtype=object)
+                shifted_arr[vi_common] = np.roll(state_arrs[c][vi_common], k)
+                sync_sts[c] = shifted_arr.tolist()
             ex_s = _het_composite_metrics(
                 {c: _het_piecewise_single_strategy(rets[c], ons[c], sync_sts[c], common_start, "EXIT_LAMP", "t1open", 10.0, 0.04) for c in pit5_codes},
                 pit5_codes, n_days, 0.04,
@@ -1031,8 +1053,18 @@ def _het_strategy_placebo(
         p_md_sync = float((1 + int(np.sum(np.asarray(dm_list) >= obs_dm_sync - 1e-15))) / (1 + kc))
 
     return {
-        "EXIT_LAMP": {"p_sharpe_hi": p_sh, "p_sharpe_hi_sync": p_sh_sync},
-        "HALF_LAMP": {"p_mdd_hi": p_md, "p_mdd_hi_sync": p_md_sync},
+        "EXIT_LAMP": {
+            "delta_sharpe": obs_d_sh_ex,
+            "delta_sharpe_sync": obs_ds_sync,
+            "p_sharpe_hi": p_sh,
+            "p_sharpe_hi_sync": p_sh_sync,
+        },
+        "HALF_LAMP": {
+            "delta_max_dd": obs_d_md_hf,
+            "delta_max_dd_sync": obs_dm_sync,
+            "p_mdd_hi": p_md,
+            "p_mdd_hi_sync": p_md_sync,
+        },
     }
 
 
@@ -1129,7 +1161,8 @@ def _het_cross_rotation(
             if pend_w is not None:
                 inv = (np.abs(s_vec) > 1e-15) | (np.abs(pend_w) > 1e-15)
                 if entry == "tclose":
-                    if np.all(raw_ok | (~inv)):
+                    raw_ok_t = np.ones(n_assets, dtype=bool) if t == 0 else np.isfinite(ret_mat[:, t])
+                    if np.all(raw_ok_t | (~inv)):
                         s_vec, c_val = _do_trade(s_vec, c_val, pend_w)
                         pend_w = None
                     s_vec = s_vec * (1.0 + r_i)
@@ -1499,6 +1532,7 @@ def verify_payloads(
     data_bytes: bytes,
     html_text: str,
     market_db: Optional[Path] = None,
+    expected_code_version: Optional[str] = None,
 ) -> dict:
     """Run all heterogeneous verification checks against raw JSON bytes, HTML, and optional DB."""
     failures: List[dict] = []
@@ -1528,6 +1562,17 @@ def verify_payloads(
     failures.extend(schema_fails)
     if schema_fails:
         return {"passed": False, "status": "FAIL", "failures": failures, "db_anchor": {"status": "SKIPPED"}}
+
+    cv = res["meta"].get("code_version")
+    cv_hex = cv.split("-", 1)[0] if isinstance(cv, str) else ""
+    if (
+        not isinstance(cv, str)
+        or not re.fullmatch(r"[0-9a-f]{7,40}(-dirty)?", cv)
+        or set(cv_hex) == {"0"}
+    ):
+        _fail("code_version", f"Invalid meta.code_version: {cv!r}")
+    elif expected_code_version is not None and cv != expected_code_version:
+        _fail("code_version", f"meta.code_version {cv!r} != expected {expected_code_version!r}")
 
     actual_sha = hashlib.sha256(data_bytes).hexdigest()
     if actual_sha != res["meta"]["data_sha256"]:
@@ -1620,10 +1665,14 @@ def verify_payloads(
                 continue
             for h in HORIZONS_STATE:
                 rows_list = rep_st_tables[pname][str(h)]
-                rep_rows = {r["group_key"]: r for r in rows_list}
-                if len(rows_list) != 12 or set(rep_rows.keys()) != {g[0] for g in state_group_defs}:
-                    _fail("state_table_completeness", f"{pname} H={h} group keys mismatch")
+                if not isinstance(rows_list, list) or len(rows_list) != 12 or not all(isinstance(r, dict) for r in rows_list):
+                    _fail("state_table_completeness", f"{pname} H={h} must be list of 12 dicts")
                     continue
+                row_keys = [r.get("group_key") for r in rows_list]
+                if len(set(row_keys)) != 12 or set(row_keys) != {g[0] for g in state_group_defs}:
+                    _fail("state_table_completeness", f"{pname} H={h} group keys mismatch: {row_keys}")
+                    continue
+                rep_rows = {r["group_key"]: r for r in rows_list}
                 for g_key, pred in state_group_defs:
                     ex_vals: List[float] = []
                     md_vals: List[float] = []
@@ -1778,12 +1827,17 @@ def verify_payloads(
     )
     rep_pl = res["track2"]["strategy_placebo"]
     for sk, pk in (
+        ("EXIT_LAMP", "delta_sharpe"),
+        ("EXIT_LAMP", "delta_sharpe_sync"),
         ("EXIT_LAMP", "p_sharpe_hi"),
         ("EXIT_LAMP", "p_sharpe_hi_sync"),
+        ("HALF_LAMP", "delta_max_dd"),
+        ("HALF_LAMP", "delta_max_dd_sync"),
         ("HALF_LAMP", "p_mdd_hi"),
         ("HALF_LAMP", "p_mdd_hi_sync"),
     ):
-        if not _opt_num_close(rep_pl[sk].get(pk), pl_het[sk].get(pk), 1e-7):
+        tol_pl = 1e-9 if pk.startswith("delta_") else 1e-7
+        if not _opt_num_close(rep_pl[sk].get(pk), pl_het[sk].get(pk), tol_pl):
             _fail("strategy_placebo", f"{sk}.{pk}: result={rep_pl[sk].get(pk)} != het={pl_het[sk].get(pk)}")
 
     bh_m = pit5_primary_het_m["BH"]
@@ -1897,6 +1951,7 @@ def verify_payloads(
         "failures": failures,
         "db_anchor": db_anchor,
         "data_sha256": actual_sha,
+        "code_version": cv,
     }
 
 
@@ -1949,29 +2004,92 @@ def _verify_db_anchor(db_path: Path, data: Mapping[str, Any], failures: List[dic
     if not math.isfinite(spy_max_diff) or spy_max_diff > 1e-12:
         failures.append({"check": "db_spy_ret", "detail": f"SPY return max diff {spy_max_diff} > 1e-12"})
 
-    # Direct read-only query for SPY open/close overnight verification (mask parity + >= 80% coverage)
+    # Direct read-only query for causal SPY open/close overnight verification (zero EOD close[i] leakage)
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        spy_ser = pb._series["SPY"]
-        spy_sus = _sym_suspects("SPY")
-        pb_close_map = dict(zip(spy_ser.dates, spy_ser.closes))
-        rows = conn.execute("SELECT date, open, close FROM daily_price WHERE symbol='SPY' AND close > 0").fetchall()
-        raw_map = {d: (o, c) for d, o, c in rows}
+        rows = conn.execute("SELECT date, open, close FROM daily_price WHERE symbol='SPY'").fetchall()
+        spy_splits: List[Tuple[int, str, float]] = []
+        if cal:
+            for sd, num, den in conn.execute(
+                "SELECT date, numerator, denominator FROM fmp_stock_splits WHERE symbol='SPY' ORDER BY date"
+            ).fetchall():
+                if num is None or den is None:
+                    continue
+                f_num, f_den = float(num), float(den)
+                if not (math.isfinite(f_num) and math.isfinite(f_den) and f_num > 0 and f_den > 0):
+                    continue
+                f = f_num / f_den
+                if f == 1.0 or max(f, 1.0 / f) < 1.05:
+                    continue
+                if cal[0] <= sd <= cal[-1]:
+                    spy_splits.append((bisect.bisect_left(cal, sd), sd, f))
+
+        spy_ro = np.full(len(cal), np.nan, dtype=float)
+        spy_rc = np.full(len(cal), np.nan, dtype=float)
+        for d, o, c in rows:
+            idx = cal_idx.get(d)
+            if idx is None:
+                continue
+            if o is not None and math.isfinite(float(o)) and float(o) > 0:
+                spy_ro[idx] = float(o)
+            if c is not None and math.isfinite(float(c)) and float(c) > 0:
+                spy_rc[idx] = float(c)
+
+        spy_rc_ok = np.zeros(len(cal), dtype=bool)
+        consumed_at: Dict[int, int] = {}
+        for k in range(len(cal)):
+            rc_k = float(spy_rc[k])
+            if not (math.isfinite(rc_k) and rc_k > 0.0):
+                continue
+            ok_k = True
+            if k >= 1:
+                rc_prev = float(spy_rc[k - 1])
+                if math.isfinite(rc_prev) and rc_prev > 0.0:
+                    rc_ratio = rc_k / rc_prev
+                    matched_idx: Optional[int] = None
+                    for sp_idx, (split_pos, _sd, f) in enumerate(spy_splits):
+                        if sp_idx in consumed_at:
+                            continue
+                        if abs(k - split_pos) <= 5:
+                            if (
+                                abs(math.log(rc_ratio)) >= abs(math.log(f)) / 2.0
+                                and abs(rc_ratio * f - 1.0) <= 0.25
+                            ):
+                                matched_idx = sp_idx
+                                break
+                    if matched_idx is not None:
+                        consumed_at[matched_idx] = k
+                    elif rc_ratio < 0.55 or rc_ratio > 1.80:
+                        ok_k = False
+            spy_rc_ok[k] = ok_k
+
         spy_on_data = np.array([np.nan if x is None else float(x) for x in data["spy_on"]], dtype=float)
         spy_exp_on = np.full(len(cal), np.nan, dtype=float)
         for i in range(1, len(cal)):
-            d1, d0 = cal[i], cal[i - 1]
-            if d1 in spy_sus or d0 in spy_sus:
+            if not spy_rc_ok[i - 1]:
                 continue
-            if d1 not in raw_map or d1 not in pb_close_map or d0 not in pb_close_map:
+            ro_i = float(spy_ro[i])
+            rc_prev = float(spy_rc[i - 1])
+            if not (math.isfinite(ro_i) and ro_i > 0.0 and math.isfinite(rc_prev) and rc_prev > 0.0):
                 continue
-            o1, c1 = raw_map[d1]
-            if o1 is None or not math.isfinite(float(o1)) or float(o1) <= 0:
-                continue
-            adj_o1 = float(o1) * (pb_close_map[d1] / float(c1))
-            val_on = adj_o1 / pb_close_map[d0] - 1.0
-            if math.isfinite(val_on) and val_on > -0.99:
-                spy_exp_on[i] = val_on
+            raw_ratio = ro_i / rc_prev
+            f_eff = 1.0
+            for sp_idx, (split_pos, _sd, f) in enumerate(spy_splits):
+                prev_jump = consumed_at.get(sp_idx)
+                if prev_jump is not None and prev_jump < i:
+                    continue
+                if abs(i - split_pos) <= 5:
+                    if (
+                        abs(math.log(raw_ratio)) >= abs(math.log(f)) / 2.0
+                        and abs(raw_ratio * f - 1.0) <= 0.25
+                    ):
+                        f_eff = f
+                        break
+            adj_open_ratio = raw_ratio * f_eff
+            if 0.55 <= adj_open_ratio <= 1.80:
+                val_on = adj_open_ratio - 1.0
+                if math.isfinite(val_on) and val_on > -0.99:
+                    spy_exp_on[i] = val_on
         mask_exp_on = np.isfinite(spy_exp_on)
         mask_data_on = np.isfinite(spy_on_data)
         both_on = mask_exp_on & mask_data_on
@@ -2262,6 +2380,7 @@ def _build_self_test_fixture() -> Tuple[dict, dict, str]:
             "strict_pit_disclosures": True,
             "as_of": cal[-1],
             "n_days": n_days,
+            "code_version": "cafebabe",
             "data_sha256": data_sha,
             "pools": {k: list(v) for k, v in POOLS.items()},
             "hygiene": {},
@@ -2399,6 +2518,21 @@ def run_self_tests() -> dict:
     r16["track1"]["state_tables"]["ALL_7"]["10"][0]["mean_excess"] += 0.01
     cases.append(("tamper_16_all7_h10_state_table", _ser(r16), d_bytes, _wrap_html(r16)))
 
+    # 17. Duplicate C1 row inserted at index 0 (synced to HTML)
+    r17 = copy.deepcopy(res)
+    dup_c1 = copy.deepcopy(r17["track1"]["confirmatory_tests"][0])
+    dup_c1["beta"] = -0.20
+    dup_c1["verdict"] = "支持"
+    r17["track1"]["confirmatory_tests"].insert(0, dup_c1)
+    cases.append(("tamper_17_duplicate_c1", _ser(r17), d_bytes, _wrap_html(r17)))
+
+    # 18. Tampered strategy_placebo EXIT_LAMP.delta_sharpe_sync (synced to HTML)
+    r18 = copy.deepcopy(res)
+    ds_cur = r18["track2"]["strategy_placebo"]["EXIT_LAMP"]["delta_sharpe_sync"]
+    assert ds_cur is not None
+    r18["track2"]["strategy_placebo"]["EXIT_LAMP"]["delta_sharpe_sync"] = float(ds_cur) + 1e-5
+    cases.append(("tamper_18_delta_sharpe_sync", _ser(r18), d_bytes, _wrap_html(r18)))
+
     case_results = []
     all_caught = True
     for cname, rb, db, ht in cases:
@@ -2421,7 +2555,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--data", type=Path, default=None, help="Path to *_data.json")
     parser.add_argument("--html", type=Path, default=None, help="Path to *.html report")
     parser.add_argument("--market-db", type=Path, default=None, help="Optional read-only market.db for external anchoring")
-    parser.add_argument("--self-test", action="store_true", help="Run 8-case built-in tamper negative test suite")
+    parser.add_argument("--expected-code-version", type=str, default=None, help="Expected meta.code_version hex SHA")
+    parser.add_argument("--self-test", action="store_true", help="Run 18-case built-in tamper negative test suite")
     args = parser.parse_args(argv)
 
     has_bundle = any(x is not None for x in (args.result, args.data, args.html))
@@ -2440,7 +2575,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         except OSError as exc:
             print(json.dumps({"passed": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 6
-        receipt = verify_payloads(r_bytes, d_bytes, h_text, market_db=args.market_db)
+        receipt = verify_payloads(
+            r_bytes,
+            d_bytes,
+            h_text,
+            market_db=args.market_db,
+            expected_code_version=args.expected_code_version,
+        )
         print(json.dumps({"verify_receipt": receipt}, ensure_ascii=False, indent=2))
         if not receipt["passed"]:
             exit_code = 6

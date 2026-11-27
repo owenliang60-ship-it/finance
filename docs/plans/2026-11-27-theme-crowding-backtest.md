@@ -301,5 +301,8 @@
 4. **Codex R1 -> R2 对抗审计闭环加固（不触碰看板展示口径 `compute_crowding_payload`）**：
    - **严格披露边界与 `T-1` 冻结权重（`engine.py` `strict_pit_disclosures=True`）**：`PIT_CORE_5` 在首份季报披露前返回空持仓而不反推 `k=0`；每日以 `T-1` 已公告成员与 `T-1` 市值冻结权重 `w_prev`，`b_on` 要求 100% `elig_prev` 开盘价有效（缺口记为延迟开盘成交，绝不用盘后 `ret[i]` 事后重加权）。
    - **双重同步安慰剂（`bt_stats.py` / `bt_strategies.py`）**：保留预注册单篮有效区间平移 `p_placebo_2s` 与 `p_sharpe_hi` / `p_mdd_hi`，同时新增严格公共日历交集轴同步平移检验（`p_placebo_sync_2s`、`p_sharpe_hi_sync`、`p_mdd_hi_sync`），完整保留跨篮同日共振。
-   - **脉冲基线对照与策略/微扰/校验器严谨化**：脉冲回撤改按主池全有效期均值回撤作原假设对照；Track 3 微扰在全 8 项检验上做 BH-FDR（`m=8`）；多资产模拟器在停牌缺收盘日挂起待交易目标 `pending_w`；独立校验器拦截 `"NaN"` 字符串、`bool`、`1e999` 溢出，覆核全 192 行状态表、`cross_rotation`、`perturbations`、`ablation` 与 `SPY` 掩码对齐（自检扩充至 14 类负例）。
+   - **脉冲基线对照与策略/微扰/校验器严谨化**：脉冲回撤改按主池全有效期均值回撤作原假设对照；Track 3 微扰在全 8 项检验上做 BH-FDR（`m=8`）；多资产模拟器在停牌缺收盘日挂起待交易目标 `pending_w`；独立校验器拦截 `"NaN"` 字符串、`bool`、`1e999` 溢出，覆核全 192 行状态表、`cross_rotation`、`perturbations`、`ablation` 与 `SPY` 掩码对齐（自检扩充至 16 类负例）。
+5. **Codex R2 -> R3 闭环收口（不触碰看板展示口径 `compute_crowding_payload`）**：
+   - **当日收盘零前视因果隔夜收益与资格门控（`R2-P1-1`）**：`strict_pit_disclosures=True` 下 `on_ret_matrix[sym][i]` 与 `elig_prev` 完全基于 `raw_close[0..i-1]`、`raw_open[i]`、`fmp_stock_splits` 与前向累积复权 `causal_mcap_matrix[0..i-1]`，叠加开盘时 `[0.55, 1.80]` 拆股疑跳过滤，`HON 2026-06-23` 类单日错价不再受当日收盘 `close[i]` 影响；校验器 `_verify_db_anchor` `SPY` 隔夜复算同步切换为同一因果规则。
+   - **重复行拦截、同步交集对齐与 `tclose` 当日可交易门（`R2-P1-2`, `R2-P2-1`, `R2-P2-2`, `R2-P2-3`, `R2-P3-1`）**：校验器强检验 `confirmatory_tests` 严格顺序去重、192 格状态表与 `prior_vs_posterior` 键唯一性，强制校验非全零十六进制 `code_version` 及 `strategy_placebo` `delta_sharpe`/`delta_max_dd`（单篮与同步双口径），自检扩充至 18 类负例；`strategy_placebo_test` 同步平移精确对齐逐日 `valid` 交集并掩蔽缺日状态；`tclose` 多资产模拟与校验器改查当日 `t` 收盘可交易性；CLI 回滚二次失败时保留 `.bak` 并告警。
 

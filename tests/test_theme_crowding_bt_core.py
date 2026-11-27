@@ -476,3 +476,81 @@ def test_panel_placebo_sync_and_baseline_mdd_episode_and_suspended_quote_deferra
     assert sim_def["n_trades"] == 1
     assert sim_def["trade_log"][0]["exec_idx"] == 3
 
+
+def test_strategy_placebo_sync_uses_exact_valid_intersection_and_tclose_uses_day_t_tradability() -> None:
+    """R2-P2-1 & R2-P2-2: sync placebo rolls across exact common valid days; tclose checks ret[:, t]."""
+    from backtest.theme_crowding.bt_stats import panel_placebo_sync_test
+    from backtest.theme_crowding.bt_strategies import strategy_placebo_test
+
+    n = 120
+    baskets = {}
+    y_map = {}
+    for idx, c in enumerate(["B1", "B2"]):
+        first_i = 10 if idx == 0 else 20
+        valid = np.zeros(n, dtype=bool)
+        valid[first_i:] = True
+        if idx == 0:
+            valid[60] = False  # interior invalid day
+        sts = [""] * n
+        for d_i in range(first_i, n):
+            if valid[d_i]:
+                sts[d_i] = "WARM" if (d_i % 15 in (0, 1)) else "NEUTRAL"
+        ret = np.full(n, 0.001, dtype=float)
+        ret[0] = np.nan
+        on = np.full(n, 0.0, dtype=float)
+        on[0] = np.nan
+        baskets[c] = {"valid": valid, "states": sts, "first_i": first_i, "b_ret": ret, "b_on": on}
+        y_map[c] = np.where(valid, 0.01, np.nan)
+
+    p_sync = panel_placebo_sync_test(baskets, "hot_vs_rest", y_map, horizon=20, guard=25)
+    # 120 - 20 = 100 calendar span minus interior invalid idx=60 -> 99 common valid days!
+    assert p_sync["n_common_days"] == 99
+
+    sleeves = {
+        rule: equal_sleeve_composite(
+            {
+                c: simulate_portfolio(
+                    baskets[c]["b_ret"][None, :], baskets[c]["b_on"][None, :],
+                    build_strategy_targets(rule, baskets[c]["states"], baskets[c]["first_i"]),
+                    baskets[c]["first_i"], "t1open", 10.0, 0.04,
+                )
+                for c in baskets
+            },
+            cash_rate_annual=0.04,
+        )
+        for rule in ("BH", "EXIT_LAMP", "HALF_LAMP")
+    }
+    s_sync = strategy_placebo_test(baskets, sleeves, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, guard=25, rules=("EXIT_LAMP", "HALF_LAMP"))
+    assert s_sync["EXIT_LAMP"]["n_shifts_sync"] == p_sync["k_placebo_sync"]
+
+    # R2-P2-2: tclose checks ret[:, t], NOT ret[:, t + 1]
+    ret_tc = np.array(
+        [
+            [np.nan, 0.01, np.nan, 0.02, 0.01],
+            [np.nan, 0.01, 0.02, 0.01, 0.01],
+        ],
+        dtype=float,
+    )
+    on_tc = np.where(np.isfinite(ret_tc), 0.0, np.nan)
+    targets_tc = [[0.0, 1.0], [1.0, 0.0], None, None, None]
+    sim_tc = simulate_portfolio(
+        ret_tc, on_tc, targets_tc, start_idx=1, entry="tclose", cost_bps=0.0, cash_rate_annual=0.0,
+        init_mode="cash", always_rebalance=True,
+    )
+    # Day t=1 close is tradable (ret_tc[:, 1] both finite), even though ret_tc[0, 2] is NaN -> executes at t=1!
+    assert sim_tc["n_trades"] == 1
+    assert sim_tc["trade_log"][0]["idx"] == 1
+    assert sim_tc["trade_log"][0]["exec_idx"] == 2
+
+    # Conversely, when ret_tc[0, 1] itself is NaN, tclose MUST defer from t=1 until t=2!
+    ret_tc_bad_t = ret_tc.copy()
+    ret_tc_bad_t[0, 1] = np.nan
+    ret_tc_bad_t[0, 2] = 0.02
+    sim_tc_def = simulate_portfolio(
+        ret_tc_bad_t, on_tc, targets_tc, start_idx=1, entry="tclose", cost_bps=0.0, cash_rate_annual=0.0,
+        init_mode="cash", always_rebalance=True,
+    )
+    assert sim_tc_def["n_trades"] == 1
+    assert sim_tc_def["trade_log"][0]["idx"] == 2
+    assert sim_tc_def["trade_log"][0]["exec_idx"] == 3
+

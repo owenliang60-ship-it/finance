@@ -165,6 +165,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     staged: List[Tuple[Path, Path]] = []
     backups: List[Tuple[Path, Path]] = []
     replaced: List[Tuple[Path, Optional[Path]]] = []
+    rollback_failed = False
+    failed_backups: List[Path] = []
     try:
         _, full = compute_crowding_full(args.market_db, strict_pit_disclosures=True)
         wal_post_compute = _has_nonzero_wal(args.market_db)
@@ -182,7 +184,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         result_bytes = serialize_json_bytes(result)
         prelim_html = render_backtest_html(result)
 
-        ver = verify_payloads(result_bytes, data_bytes, prelim_html, market_db=args.market_db)
+        ver = verify_payloads(
+            result_bytes,
+            data_bytes,
+            prelim_html,
+            market_db=args.market_db,
+            expected_code_version=code_ver,
+        )
         wal_post_ver = _has_nonzero_wal(args.market_db)
         if wal_post_ver is not None:
             raise RuntimeError(f"Detected non-zero -wal sidecar after verifier DB anchor: {wal_post_ver}")
@@ -229,15 +237,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                     os.replace(bak_p, final_p)
                 else:
                     final_p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_failed = True
+                if bak_p is not None and bak_p.exists():
+                    failed_backups.append(bak_p)
+                print(
+                    f"CRITICAL: rollback failed for {final_p} (backup preserved at {bak_p}): {rb_exc}",
+                    file=sys.stderr,
+                )
+        if rollback_failed:
+            for _, bak_p in backups:
+                if bak_p.exists() and bak_p not in failed_backups:
+                    failed_backups.append(bak_p)
+            if failed_backups:
+                print(
+                    "Preserved .bak backup files after rollback failure: "
+                    + ", ".join(str(p) for p in failed_backups),
+                    file=sys.stderr,
+                )
         for tmp_p, _ in staged:
             tmp_p.unlink(missing_ok=True)
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 6
     finally:
-        for _, bak_p in backups:
-            bak_p.unlink(missing_ok=True)
+        if not rollback_failed:
+            for _, bak_p in backups:
+                bak_p.unlink(missing_ok=True)
 
     print(
         f"OK as_of={result['meta']['as_of']} code_version={code_ver} "

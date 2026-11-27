@@ -343,3 +343,74 @@ def test_compute_crowding_full_strict_pit_disclosures_and_frozen_t1_weights(tmp_
     assert legacy_full["baskets"]["IGV"]["has_pre2026_pit_holdings"] is False
     assert strict_full["baskets"]["IGV"]["has_pre2026_pit_holdings"] is False
 
+
+def test_strict_pit_on_ret_invariant_to_same_day_eod_close(tmp_path: Path) -> None:
+    """R2-P1-1: Under strict_pit_disclosures=True, day-i b_on[i] & elig_prev must be invariant to day-i EOD close."""
+    base_db = tmp_path / "base_invariance.db"
+    meta = _build_synthetic_market_db(base_db, n_days=740)
+    dates = meta["dates"]
+    spike_idx = 80
+    norm_idx = 75
+
+    def _run_variant(tag: str, spike_close_mode: str, norm_close_mode: str) -> tuple[dict, Path]:
+        import shutil
+
+        db_p = tmp_path / f"var_{tag}.db"
+        shutil.copy2(base_db, db_p)
+        conn = sqlite3.connect(db_p)
+        prev_wbd_c = conn.execute(
+            "SELECT close FROM daily_price WHERE symbol='WBD' AND date=?",
+            (dates[spike_idx - 1],),
+        ).fetchone()[0]
+        # Fix open[spike_idx] at +100% overnight jump (> 1.80) regardless of close[spike_idx]
+        if spike_close_mode == "spiked":
+            sc_val = prev_wbd_c * 2.02
+        elif spike_close_mode == "normal":
+            sc_val = prev_wbd_c
+        else:
+            sc_val = 0.0
+        conn.execute(
+            "UPDATE daily_price SET open=?, close=? WHERE symbol='WBD' AND date=?",
+            (prev_wbd_c * 2.0, sc_val, dates[spike_idx]),
+        )
+
+        # At norm_idx, fix open[norm_idx] at +2.5% while changing close[norm_idx] to normal / bad-jump / NULL
+        prev_norm_c = conn.execute(
+            "SELECT close FROM daily_price WHERE symbol='WBD' AND date=?",
+            (dates[norm_idx - 1],),
+        ).fetchone()[0]
+        if norm_close_mode == "normal":
+            nc_val: float | None = prev_norm_c * 1.02
+        elif norm_close_mode == "bad_jump":
+            nc_val = prev_norm_c * 2.5
+        else:
+            nc_val = None
+        conn.execute(
+            "UPDATE daily_price SET open=?, close=? WHERE symbol='WBD' AND date=?",
+            (prev_norm_c * 1.025, nc_val, dates[norm_idx]),
+        )
+        conn.commit()
+        conn.close()
+        _, full = compute_crowding_full(db_p, strict_pit_disclosures=True)
+        return full, db_p
+
+    f_a, _ = _run_variant("a", "spiked", "normal")
+    f_b, db_b = _run_variant("b", "normal", "bad_jump")
+    f_c, _ = _run_variant("c", "zero", "null")
+
+    # Legacy mode on normal close[spike_idx] lets the +100% open leak through; strict mode blocks it everywhere
+    _, legacy_b = compute_crowding_full(db_b, strict_pit_disclosures=False)
+    assert np.isfinite(legacy_b["baskets"]["XLF"]["b_on"][spike_idx])
+
+    for f in (f_a, f_b, f_c):
+        assert np.isnan(f["baskets"]["XLF"]["b_on"][spike_idx])
+        assert np.isnan(f["baskets"]["QQQ"]["b_on"][spike_idx])
+        assert np.isfinite(f["baskets"]["XLF"]["b_on"][norm_idx])
+        assert abs(float(f["baskets"]["XLF"]["b_on"][norm_idx]) - 0.025) < 1e-12
+    assert float(f_a["baskets"]["QQQ"]["b_on"][norm_idx]) == pytest.approx(
+        float(f_b["baskets"]["QQQ"]["b_on"][norm_idx]), abs=1e-15
+    )
+    assert float(f_a["baskets"]["QQQ"]["b_on"][norm_idx]) == pytest.approx(
+        float(f_c["baskets"]["QQQ"]["b_on"][norm_idx]), abs=1e-15
+    )
+

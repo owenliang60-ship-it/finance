@@ -484,3 +484,45 @@ def test_bt_cli_guards_exit_codes_and_atomic_outputs(tmp_path: Path, monkeypatch
     assert bt_cli_main(["--market-db", str(db_link), "--out-html", str(h2), "--out-result", str(r2), "--out-data", str(d2)]) == 6
     assert not h2.exists() and not r2.exists() and not d2.exists()
     assert list(out_dir.glob(".*")) == []
+
+
+def test_bt_cli_preserves_bak_if_rollback_restore_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """R2-P3-1: If rollback restore itself throws OSError, .bak files MUST be preserved on disk and logged."""
+    fake_db = tmp_path / "market.db"
+    fake_db.write_bytes(b"sqlite-db")
+    (tmp_path / "market.db-wal").write_bytes(b"")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    h1, r1, d1 = out_dir / "rep.html", out_dir / "res.json", out_dir / "data.json"
+    for p in (h1, r1, d1):
+        p.write_bytes(b"original-content")
+
+    syn_full = make_synthetic_full(n_days=380, seed=2027)
+    monkeypatch.setattr("scripts.theme_crowding_backtest.compute_crowding_full", lambda _p, **_kw: ({}, syn_full))
+    monkeypatch.setattr(
+        "scripts.verify_theme_crowding_backtest._verify_db_anchor",
+        lambda _db, _data, _f: {"status": "VERIFIED", "spy_ret_max_diff": 0.0, "spy_on_max_diff": 0.0, "etf_correlations": {"QQQ_vs_QQQ": 0.99, "SOX_vs_SOXX": 0.93}, "etf_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}, "pre_registered_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.97}, "amended_structural_thresholds": {"QQQ_vs_QQQ": 0.97, "SOX_vs_SOXX": 0.90}, "passed_pre_registered": False, "passed_amended": True},
+    )
+
+    import os as _os
+    real_replace = _os.replace
+    state = {"n": 0}
+
+    def _double_fail_replace(src: Path | str, dst: Path | str) -> None:
+        if ".bak" in str(src):
+            raise OSError("Simulated restore OSError")
+        state["n"] += 1
+        if state["n"] == 2:
+            raise OSError("Simulated commit #2 OSError")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("scripts.theme_crowding_backtest.os.replace", _double_fail_replace)
+    rc = bt_cli_main([
+        "--market-db", str(fake_db), "--out-html", str(h1), "--out-result", str(r1), "--out-data", str(d1),
+        "--code-version", "cafebabe",
+    ])
+    assert rc == 6
+    baks = list(out_dir.glob("*.bak"))
+    assert len(baks) == 3
+    err_out = capsys.readouterr().err
+    assert ".bak" in err_out
