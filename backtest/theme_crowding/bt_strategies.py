@@ -160,6 +160,167 @@ def simulate_portfolio(
     c = float(cost_bps) * 1e-4
     r_cash = (1.0 + float(cash_rate_annual)) ** (1.0 / 252.0) - 1.0
 
+    if n_assets == 1:
+        ret_list = [x if math.isfinite(x) else 0.0 for x in ret_arr[0].tolist()]
+        on_list = on_arr[0].tolist()
+        s_val = 1.0 if init_mode == "invested" else 0.0
+        c_val = 0.0 if init_mode == "invested" else 1.0
+        active_w = 1.0 if init_mode == "invested" else 0.0
+        equity_l = [math.nan] * n_days
+        risky_l = [math.nan] * n_days
+        turn_l = [0.0] * n_days
+        cost_l = [0.0] * n_days
+        equity_l[start_idx] = 1.0
+        risky_l[start_idx] = s_val
+        trade_log: List[dict] = []
+        n_open_fallback = 0
+
+        for t in range(start_idx, n_days - 1):
+            i = t + 1
+            w_raw = targets[t]
+            need_trade = False
+            w_req = active_w
+            if w_raw is not None:
+                w_req = float(w_raw[0])
+                need_trade = True if always_rebalance else (abs(w_req - active_w) > 1e-12)
+            r_i = ret_list[i]
+
+            if entry == "tclose":
+                if need_trade:
+                    e_before = s_val + c_val
+                    s_new = w_req * e_before
+                    vol = abs(s_new - s_val)
+                    fee = c * vol
+                    s_val = s_new
+                    c_val = e_before - s_new - fee
+                    active_w = w_req
+                    if vol > 1e-15 and e_before > 0.0:
+                        turn_l[i] = vol / e_before
+                        cost_l[i] = fee / e_before
+                        trade_log.append(
+                            {
+                                "idx": int(t),
+                                "exec_idx": int(i),
+                                "equity_before": e_before,
+                                "equity_after": s_val + c_val,
+                                "turnover_dollars": vol,
+                                "fee": fee,
+                            }
+                        )
+                s_val *= 1.0 + r_i
+                c_val *= 1.0 + r_cash
+            elif entry == "t1open":
+                if need_trade:
+                    involved = (abs(s_val) > 1e-15) or (abs(w_req) > 1e-15)
+                    on_v = float(on_list[i]) if involved else 0.0
+                    all_on_ok = (not involved) or (math.isfinite(on_v) and on_v > -0.99)
+                    if all_on_ok:
+                        s_open = s_val * (1.0 + on_v) if involved else s_val
+                        e_open = s_open + c_val
+                        s_new = w_req * e_open
+                        vol = abs(s_new - s_open)
+                        fee = c * vol
+                        c_post = e_open - s_new - fee
+                        active_w = w_req
+                        if vol > 1e-15 and e_open > 0.0:
+                            turn_l[i] = vol / e_open
+                            cost_l[i] = fee / e_open
+                            trade_log.append(
+                                {
+                                    "idx": int(t),
+                                    "exec_idx": int(i),
+                                    "equity_before": e_open,
+                                    "equity_after": s_new + c_post,
+                                    "turnover_dollars": vol,
+                                    "fee": fee,
+                                }
+                            )
+                        r_intra = ((1.0 + r_i) / (1.0 + on_v) - 1.0) if involved else 0.0
+                        s_val = s_new * (1.0 + r_intra)
+                        c_val = c_post * (1.0 + r_cash)
+                    else:
+                        n_open_fallback += 1
+                        s_val *= 1.0 + r_i
+                        c_val *= 1.0 + r_cash
+                        e_before = s_val + c_val
+                        s_new = w_req * e_before
+                        vol = abs(s_new - s_val)
+                        fee = c * vol
+                        s_val = s_new
+                        c_val = e_before - s_new - fee
+                        active_w = w_req
+                        if vol > 1e-15 and e_before > 0.0:
+                            turn_l[i] = vol / e_before
+                            cost_l[i] = fee / e_before
+                            trade_log.append(
+                                {
+                                    "idx": int(t),
+                                    "exec_idx": int(i),
+                                    "equity_before": e_before,
+                                    "equity_after": s_val + c_val,
+                                    "turnover_dollars": vol,
+                                    "fee": fee,
+                                }
+                            )
+                else:
+                    s_val *= 1.0 + r_i
+                    c_val *= 1.0 + r_cash
+            else:  # t1close
+                s_val *= 1.0 + r_i
+                c_val *= 1.0 + r_cash
+                if need_trade:
+                    e_before = s_val + c_val
+                    s_new = w_req * e_before
+                    vol = abs(s_new - s_val)
+                    fee = c * vol
+                    s_val = s_new
+                    c_val = e_before - s_new - fee
+                    active_w = w_req
+                    if vol > 1e-15 and e_before > 0.0:
+                        turn_l[i] = vol / e_before
+                        cost_l[i] = fee / e_before
+                        trade_log.append(
+                            {
+                                "idx": int(t),
+                                "exec_idx": int(i),
+                                "equity_before": e_before,
+                                "equity_after": s_val + c_val,
+                                "turnover_dollars": vol,
+                                "fee": fee,
+                            }
+                        )
+
+            eq_i = s_val + c_val
+            equity_l[i] = eq_i
+            risky_l[i] = s_val / eq_i if eq_i > 0.0 else 0.0
+
+        equity = np.asarray(equity_l, dtype=float)
+        risky_w = np.asarray(risky_l, dtype=float)
+        step_turnover = np.asarray(turn_l, dtype=float)
+        step_cost = np.asarray(cost_l, dtype=float)
+        metrics = compute_equity_metrics(
+            equity=equity,
+            start_idx=start_idx,
+            cash_rate_annual=cash_rate_annual,
+            risky_w=risky_w,
+            step_turnover=step_turnover,
+            step_cost=step_cost,
+            n_trades=len(trade_log),
+            n_open_fallback=n_open_fallback,
+        )
+        return {
+            "start_idx": int(start_idx),
+            "equity": equity,
+            "risky_w": risky_w,
+            "step_turnover": step_turnover,
+            "step_cost": step_cost,
+            "total_cost": metrics["total_cost"],
+            "n_trades": len(trade_log),
+            "n_open_fallback": n_open_fallback,
+            "trade_log": trade_log,
+            "metrics": metrics,
+        }
+
     if init_mode == "invested":
         if n_assets != 1:
             raise ValueError("invested init_mode requires single asset")
@@ -313,17 +474,35 @@ def equal_sleeve_composite(
     n_trades_tot = sum(int(sleeve_results[c]["n_trades"]) for c in codes)
     n_fb_tot = sum(int(sleeve_results[c]["n_open_fallback"]) for c in codes)
 
-    for i in range(comp_start + 1, n_days):
-        active = [c for c in codes if i > starts[c]]
-        rets = [
-            float(sleeve_results[c]["equity"][i] / sleeve_results[c]["equity"][i - 1] - 1.0)
-            for c in active
-        ]
-        r_mean = float(np.mean(rets))
-        comp_eq[i] = comp_eq[i - 1] * (1.0 + r_mean)
-        comp_risky_w[i] = float(np.mean([float(sleeve_results[c]["risky_w"][i]) for c in active]))
-        comp_turn[i] = float(np.mean([float(sleeve_results[c]["step_turnover"][i]) for c in active]))
-        comp_cost[i] = float(np.mean([float(sleeve_results[c]["step_cost"][i]) for c in active]))
+    n_sleeves = len(codes)
+    active_mat = np.zeros((n_sleeves, n_days), dtype=bool)
+    ret_mat = np.zeros((n_sleeves, n_days), dtype=float)
+    rw_mat = np.zeros((n_sleeves, n_days), dtype=float)
+    tn_mat = np.zeros((n_sleeves, n_days), dtype=float)
+    cs_mat = np.zeros((n_sleeves, n_days), dtype=float)
+    for idx_c, c in enumerate(codes):
+        st = starts[c]
+        sr = sleeve_results[c]
+        eq_c = sr["equity"]
+        if st + 1 < n_days:
+            active_mat[idx_c, st + 1 :] = True
+            ret_mat[idx_c, st + 1 :] = eq_c[st + 1 :] / eq_c[st:-1] - 1.0
+            rw_mat[idx_c, st + 1 :] = sr["risky_w"][st + 1 :]
+            tn_mat[idx_c, st + 1 :] = sr["step_turnover"][st + 1 :]
+            cs_mat[idx_c, st + 1 :] = sr["step_cost"][st + 1 :]
+
+    cnt_active = np.sum(active_mat[:, comp_start + 1 :], axis=0)
+    r_mean_arr = np.sum(np.where(active_mat[:, comp_start + 1 :], ret_mat[:, comp_start + 1 :], 0.0), axis=0) / cnt_active
+    comp_eq[comp_start + 1 :] = np.cumprod(1.0 + r_mean_arr)
+    comp_risky_w[comp_start + 1 :] = (
+        np.sum(np.where(active_mat[:, comp_start + 1 :], rw_mat[:, comp_start + 1 :], 0.0), axis=0) / cnt_active
+    )
+    comp_turn[comp_start + 1 :] = (
+        np.sum(np.where(active_mat[:, comp_start + 1 :], tn_mat[:, comp_start + 1 :], 0.0), axis=0) / cnt_active
+    )
+    comp_cost[comp_start + 1 :] = (
+        np.sum(np.where(active_mat[:, comp_start + 1 :], cs_mat[:, comp_start + 1 :], 0.0), axis=0) / cnt_active
+    )
 
     metrics = compute_equity_metrics(
         equity=comp_eq,
@@ -458,6 +637,7 @@ def strategy_placebo_test(
     cost_bps: float = 10.0,
     cash_rate_annual: float = 0.04,
     guard: int = 25,
+    rules: Optional[Sequence[str]] = None,
 ) -> Dict[str, dict]:
     """Run synchronous circular-shift placebo test for equal-sleeve composite strategies."""
     codes = list(baskets.keys())
@@ -466,7 +646,7 @@ def strategy_placebo_test(
     ks = shift_k_list(n_min, horizon=20, guard=guard)
 
     bh_m = obs_comp_by_rule["BH"]["metrics"]
-    rules_test = [r for r in SINGLE_STRATEGIES if r != "BH"]
+    rules_test = list(rules) if rules is not None else [r for r in SINGLE_STRATEGIES if r != "BH"]
 
     obs_deltas: Dict[str, dict] = {}
     perm_deltas: Dict[str, Dict[str, List[float]]] = {
