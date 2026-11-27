@@ -561,9 +561,18 @@ def compute_dd_gate(dd_val: float) -> float:
 
 
 def run_hysteresis_states(
-    crowd_ema: np.ndarray, dd_gate: np.ndarray, d_vol: np.ndarray, start_idx: int
+    crowd_ema: np.ndarray,
+    dd_gate: np.ndarray,
+    d_vol: np.ndarray,
+    start_idx: int,
+    warm_in: float = HYST_WARM_IN,
+    warm_out: float = HYST_WARM_OUT,
+    crowd_in: float = HYST_CROWD_IN,
+    crowd_out: float = HYST_CROWD_OUT,
+    vol_hi: float = 7.0,
+    vol_lo: float = 4.0,
 ) -> Tuple[List[str], List[str], List[int]]:
-    """Run deterministic 8.0/7.5 & 9.0/8.5 hysteresis lamp + non-contradictory low-score semantic tags."""
+    """Run deterministic hysteresis lamp + non-contradictory low-score semantic tags."""
     n = len(crowd_ema)
     codes = [""] * n
     labels = [""] * n
@@ -576,19 +585,19 @@ def run_hysteresis_states(
             continue
         prev_hot = hot_level > 0
         if hot_level == 2:
-            if c < HYST_WARM_OUT:
+            if c < warm_out:
                 hot_level = 0
-            elif c < HYST_CROWD_OUT:
+            elif c < crowd_out:
                 hot_level = 1
         elif hot_level == 1:
-            if c >= HYST_CROWD_IN:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c < HYST_WARM_OUT:
+            elif c < warm_out:
                 hot_level = 0
         else:
-            if c >= HYST_CROWD_IN:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c >= HYST_WARM_IN:
+            elif c >= warm_in:
                 hot_level = 1
 
         if not prev_hot and hot_level > 0:
@@ -596,22 +605,22 @@ def run_hysteresis_states(
 
         if hot_level == 2:
             codes[i] = "CROWDED"
-            labels[i] = "拥挤红灯 (≥9.0，退<8.5灭)"
+            labels[i] = f"拥挤红灯 (≥{crowd_in:.1f}，退<{crowd_out:.1f}灭)"
         elif hot_level == 1:
             codes[i] = "WARM"
-            labels[i] = "偏热黄灯 (≥8.0，退<7.5灭)"
+            labels[i] = f"偏热黄灯 (≥{warm_in:.1f}，退<{warm_out:.1f}灭)"
         elif c >= 5.0:
             codes[i] = "NEUTRAL"
             labels[i] = "常态中性"
         else:
             vol_v = d_vol[i]
-            if not np.isnan(vol_v) and vol_v >= 7.0:
+            if not np.isnan(vol_v) and vol_v >= vol_hi:
                 codes[i] = "PULLBACK_HIGHVOL"
                 if not np.isnan(dd_gate[i]) and dd_gate[i] == 0.0:
                     labels[i] = "放量回调换手 (非冷清)"
                 else:
                     labels[i] = "放量分歧低分 (非缩量)"
-            elif not np.isnan(vol_v) and vol_v <= 4.0:
+            elif not np.isnan(vol_v) and vol_v <= vol_lo:
                 codes[i] = "COLD"
                 labels[i] = "缩量冷清低位"
             else:
@@ -627,8 +636,8 @@ def _connect_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def compute_crowding_payload(db_path: Path) -> dict:
-    """Compute full V2.2 crowding payload for all 7 US equity theme baskets (strictly read-only)."""
+def compute_crowding_full(db_path: Path) -> Tuple[dict, dict]:
+    """Compute V2.2 crowding payload and full-precision float64 arrays for backtesting (strictly read-only)."""
     if not db_path.is_file():
         raise FileNotFoundError(f"market.db not found: {db_path}")
 
@@ -724,14 +733,38 @@ def compute_crowding_payload(db_path: Path) -> dict:
 
         sym_marks = ",".join("?" for _ in all_syms)
         dv_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
-        for sym, d, c, v in conn.execute(
-            f"SELECT symbol, date, close, volume FROM daily_price "
-            f"WHERE symbol IN ({sym_marks}) AND close > 0 AND volume >= 0",
+        adj_open_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        n_bad_open_rows = 0
+        for sym, d, o, c, v in conn.execute(
+            f"SELECT symbol, date, open, close, volume FROM daily_price "
+            f"WHERE symbol IN ({sym_marks}) AND close > 0",
             tuple(all_syms),
         ).fetchall():
             idx = cal_idx.get(d)
-            if idx is not None and v is not None and d not in suspect_dates.get(sym, set()):
+            if idx is None or d in suspect_dates.get(sym, set()):
+                continue
+            if v is not None and math.isfinite(float(v)) and float(v) >= 0:
                 dv_matrix[sym][idx] = float(c) * float(v)
+            ac_val = adj_close_matrix[sym][idx]
+            if o is not None and math.isfinite(float(o)) and float(o) > 0 and not np.isnan(ac_val):
+                adj_open_matrix[sym][idx] = float(o) * (ac_val / float(c))
+            else:
+                n_bad_open_rows += 1
+
+        on_ret_matrix: Dict[str, np.ndarray] = {}
+        for sym in all_syms:
+            ao = adj_open_matrix[sym]
+            ac = adj_close_matrix[sym]
+            on_r = np.full(n_days, np.nan)
+            sd_set = suspect_dates.get(sym, set())
+            for i in range(1, n_days):
+                if calendar[i] in sd_set or calendar[i - 1] in sd_set:
+                    continue
+                if not np.isnan(ao[i]) and ao[i] > 0 and not np.isnan(ac[i - 1]) and ac[i - 1] > 0:
+                    val = float(ao[i] / ac[i - 1] - 1.0)
+                    if math.isfinite(val) and val > -0.99:
+                        on_r[i] = val
+            on_ret_matrix[sym] = on_r
 
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
         for sym, d, mc in conn.execute(
@@ -787,6 +820,7 @@ def compute_crowding_payload(db_path: Path) -> dict:
                         arr[i] = last_valid_mc * (ac[i] / ac[last_valid_idx])
 
         spy_ret = ret_matrix["SPY"]
+        spy_on = on_ret_matrix["SPY"]
         fx_table = load_fx_table(conn)
         ttm_events = load_pit_ttm_fundamentals(conn, sorted(all_syms), fx_table, calendar[-1])
     finally:
@@ -828,6 +862,7 @@ def compute_crowding_payload(db_path: Path) -> dict:
         "baskets": {},
         "equal_basket_regime_summary": [],
     }
+    full_baskets: Dict[str, dict] = {}
 
     buckets_def = [
         ("< 5.0 (低分区)", lambda x: x < 5.0),
@@ -862,6 +897,7 @@ def compute_crowding_payload(db_path: Path) -> dict:
             return mem, dvx
 
         b_ret = np.full(n_days, np.nan)
+        b_on = np.full(n_days, np.nan)
         b_dv_1d = np.zeros(n_days, dtype=float)
         turnover_1d = np.full(n_days, np.nan)
         tot_mcap_series = np.full(n_days, np.nan)
@@ -886,6 +922,15 @@ def compute_crowding_payload(db_path: Path) -> dict:
                     if tot_mc_prev > 0 and cov_mc_prev >= 0.70 * tot_mc_prev:
                         w = mcaps_prev[valid_both] / cov_mc_prev
                         b_ret[i] = float(np.sum(w * rets[valid_both]))
+                        if not np.isnan(b_ret[i]):
+                            on_rets = np.array([on_ret_matrix[s][i] for s in members_prev], dtype=float)
+                            valid_on = (~np.isnan(on_rets)) & (~np.isnan(rets)) & has_mc
+                            cov_mc_on = float(np.sum(mcaps_prev[valid_on])) if np.any(valid_on) else 0.0
+                            if cov_mc_on >= 0.70 * tot_mc_prev:
+                                w_on = mcaps_prev[valid_on] / cov_mc_on
+                                cand_on = float(np.sum(w_on * on_rets[valid_on]))
+                                if math.isfinite(cand_on) and cand_on > -0.99:
+                                    b_on[i] = cand_on
 
             dv_all_i = sorted(set(members_i) | set(dv_extra_i))
             b_dv_1d[i] = sum(
@@ -1208,6 +1253,46 @@ def compute_crowding_payload(db_path: Path) -> dict:
             "constituents_total_count": len(const_rows),
             "series": series_rows,
         }
+        full_baskets[code] = {
+            "id": code,
+            "name": b["name"],
+            "kind": b["kind"],
+            "has_pre2026_pit_holdings": b["has_pre2026_pit_holdings"],
+            "weekly_pit_start": b["weekly_pit_start"],
+            "first_i": int(first_i),
+            "last_i": int(last_i),
+            "valid": joint_valid.copy(),
+            "b_ret": b_ret,
+            "b_on": b_on,
+            "b_nav": b_nav,
+            "crowd": crowd,
+            "crowd_raw": crowd_raw,
+            "crowd_v1": crowd_v1,
+            "d_ret": d_ret,
+            "d_vol": d_vol,
+            "d_val": d_val,
+            "dd60": dd60,
+            "dd_gate": dd_gate,
+            "states": state_codes,
+            "state_labels": state_labels,
+            "hyst_entries": hyst_entries,
+            "sub_raw": {
+                "mom": s_mom_raw,
+                "exvol": s_exvol_raw,
+                "exvol_ug": s_exvol_ug,
+                "dvshare": s_dvshare_raw,
+                "turn": s_turn_raw,
+                "val": s_val_raw,
+                "val500": p_sp_500_inv / 10.0,
+            },
+            "sub_ema": {
+                "mom": s_mom,
+                "exvol": s_exvol,
+                "dvshare": s_dvshare,
+                "turn": s_turn,
+                "val": s_val,
+            },
+        }
 
     summary_table = []
     for code, b in results["baskets"].items():
@@ -1245,4 +1330,25 @@ def compute_crowding_payload(db_path: Path) -> dict:
             }
         )
     results["equal_basket_regime_summary"] = summary_table
-    return results
+    full_data = {
+        "version": results["version"],
+        "as_of": calendar[-1],
+        "calendar_start": calendar[0],
+        "calendar": list(calendar),
+        "n_days": n_days,
+        "spy_ret": spy_ret,
+        "spy_on": spy_on,
+        "spy_nav": spy_nav,
+        "hygiene": {
+            "sanitized_mcap_anomalies": n_mcap_dropped,
+            "n_suspect_price_dates": sum(len(v) for v in suspect_dates.values()),
+            "n_bad_open_rows": n_bad_open_rows,
+        },
+        "baskets": full_baskets,
+    }
+    return results, full_data
+
+
+def compute_crowding_payload(db_path: Path) -> dict:
+    """Compute full V2.2 crowding payload for all 7 US equity theme baskets (strictly read-only)."""
+    return compute_crowding_full(db_path)[0]

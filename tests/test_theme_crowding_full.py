@@ -1,0 +1,291 @@
+"""Tests for Task 1: compute_crowding_full, adjusted overnight returns, and parameterized hysteresis."""
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from backtest.theme_crowding import (
+    compute_crowding_full,
+    compute_crowding_payload,
+    ema_joint_valid,
+    run_hysteresis_states,
+)
+
+
+def _trading_dates(n: int, start: date = date(2023, 1, 2)) -> list[str]:
+    out: list[str] = []
+    cur = start
+    while len(out) < n:
+        if cur.weekday() < 5:
+            out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def _build_synthetic_market_db(db_path: Path, n_days: int = 740) -> dict:
+    """Create a minimal valid SQLite market.db covering all 7 baskets and edge cases."""
+    dates = _trading_dates(n_days)
+    split_idx = 600
+    dirty_open_idx = 650
+
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE daily_price (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, open REAL, high REAL, low REAL,
+            close REAL, volume REAL, change REAL, change_pct REAL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE income_quarterly (
+            date TEXT NOT NULL, symbol TEXT NOT NULL, reported_currency TEXT, cik TEXT,
+            filing_date TEXT, accepted_date TEXT, fiscal_year TEXT, period TEXT,
+            revenue REAL, net_income REAL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE historical_market_cap (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, market_cap REAL NOT NULL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE fmp_earnings (
+            symbol TEXT NOT NULL, announce_date TEXT NOT NULL, fiscal_date TEXT,
+            PRIMARY KEY (symbol, announce_date)
+        );
+        CREATE TABLE fmp_etf_holdings_snapshot (
+            basket TEXT NOT NULL, snapshot_date TEXT NOT NULL, raw_row_index INTEGER NOT NULL,
+            raw_asset TEXT, symbol TEXT, name TEXT, weight_pct REAL, market_value REAL,
+            updated_at TEXT, included INTEGER NOT NULL, filter_reason TEXT, covered_by TEXT,
+            PRIMARY KEY (basket, snapshot_date, raw_row_index)
+        );
+        CREATE TABLE security_master (
+            symbol TEXT PRIMARY KEY, cik TEXT, company_name TEXT, exchange TEXT,
+            is_etf INTEGER NOT NULL DEFAULT 0, is_fund INTEGER NOT NULL DEFAULT 0,
+            is_adr INTEGER NOT NULL DEFAULT 0, share_class_of TEXT,
+            eligible INTEGER NOT NULL, reason TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE fundamental_vintage (
+            symbol TEXT NOT NULL, statement TEXT NOT NULL, fiscal_date TEXT NOT NULL,
+            observed_at TEXT NOT NULL, filing_date TEXT, accepted_date TEXT,
+            content_hash TEXT NOT NULL, vintage_quality TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY (symbol, statement, fiscal_date, observed_at)
+        );
+        CREATE TABLE fundamental_current_archive (
+            archive_id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, archived_at TEXT NOT NULL,
+            source_table TEXT NOT NULL, symbol TEXT NOT NULL, original_date TEXT NOT NULL,
+            reason TEXT NOT NULL, context TEXT NOT NULL, payload TEXT NOT NULL
+        );
+        CREATE TABLE fmp_fund_disclosure_holdings (
+            basket_symbol TEXT NOT NULL, holding_date TEXT NOT NULL, source_kind TEXT NOT NULL,
+            raw_row_index INTEGER NOT NULL, rebalance_close_date TEXT NOT NULL,
+            composition_effective_date TEXT NOT NULL, composition_available_date TEXT NOT NULL,
+            raw_symbol TEXT, symbol TEXT, included INTEGER NOT NULL, filter_reason TEXT,
+            PRIMARY KEY (basket_symbol, holding_date, source_kind, raw_row_index)
+        );
+        CREATE TABLE fx_daily (
+            currency TEXT NOT NULL, date TEXT NOT NULL, usd_per_unit REAL NOT NULL,
+            source_symbol TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (currency, date)
+        );
+        CREATE TABLE fmp_stock_splits (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, numerator REAL NOT NULL,
+            denominator REAL NOT NULL, split_type TEXT NOT NULL, source TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            PRIMARY KEY (symbol, date)
+        );
+        """
+    )
+
+    core_syms = [
+        "SPY", "QQQ", "SOXX",
+        "MU", "WDC", "STX", "SNDK",
+        "ASML", "AMAT", "LRCX", "KLAC", "TER",
+        "MSFT", "AMZN", "GOOGL", "GOOG", "META", "ORCL",
+        "WBD",
+    ]
+    filler_syms = [f"F{k:03d}" for k in range(510)]
+
+    sec_rows = []
+    for s in core_syms:
+        is_etf = 1 if s in {"SPY", "QQQ", "SOXX"} else 0
+        sec_rows.append((s, s, "NASDAQ", is_etf, 0, 0, None, 1, "ok", "2026-01-01"))
+    for s in filler_syms:
+        sec_rows.append((s, s, "NYSE", 0, 0, 0, None, 1, "ok", "2026-01-01"))
+    conn.executemany(
+        "INSERT INTO security_master(symbol, company_name, exchange, is_etf, is_fund, is_adr, share_class_of, eligible, reason, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        sec_rows,
+    )
+
+    # Price series: MSFT has a 2:1 split at split_idx; WBD has dirty open=0.0 at dirty_open_idx
+    dp_rows = []
+    mc_rows = []
+    for idx, d in enumerate(dates):
+        drift = 1.0 + 0.0004 * idx + 0.03 * np.sin(idx / 18.0)
+        for s in core_syms:
+            base = 100.0 * drift * (1.0 + 0.01 * (hash(s) % 7))
+            close_p = float(base)
+            open_p = float(base * (1.0 + 0.002 * np.cos(idx / 7.0)))
+            if s == "MSFT":
+                # Raw close drops by 2x at split_idx; pre-split prices are 2x post-split
+                if idx < split_idx:
+                    close_p = 200.0 * drift
+                    open_p = 199.5 * drift
+                elif idx == split_idx:
+                    close_p = 100.0 * drift
+                    open_p = 101.0 * (100.0 * (1.0 + 0.0004 * (idx - 1) + 0.03 * np.sin((idx - 1) / 18.0))) / 100.0
+                else:
+                    close_p = 100.0 * drift
+                    open_p = 100.2 * drift
+            if s == "WBD" and idx == dirty_open_idx:
+                open_p = 0.0
+            vol = 1e6 + 2e5 * (1.0 + np.sin(idx / 11.0))
+            dp_rows.append((s, d, open_p, close_p * 1.01, close_p * 0.99, close_p, vol, 0.0, 0.0))
+            if s not in {"SPY", "QQQ", "SOXX"}:
+                if s == "WBD":
+                    mcap = 10e9  # small weight vs MSFT 2000e9 in QQQ, sole member in XLF
+                elif s == "MSFT":
+                    mcap = 2000e9 * drift
+                else:
+                    mcap = 100e9 * drift
+                mc_rows.append((s, d, float(mcap)))
+
+        # Filler stocks for market_dv >= 500 symbols/day
+        for s in filler_syms:
+            dp_rows.append((s, d, 10.0, 10.2, 9.8, 10.0, 1e5, 0.0, 0.0))
+
+    conn.executemany("INSERT INTO daily_price VALUES (?,?,?,?,?,?,?,?,?)", dp_rows)
+    conn.executemany("INSERT INTO historical_market_cap VALUES (?,?,?)", mc_rows)
+    conn.execute(
+        "INSERT INTO fmp_stock_splits VALUES (?,?,?,?,?,?,?)",
+        ("MSFT", dates[split_idx], 2.0, 1.0, "split", "fmp", "2026-01-01"),
+    )
+
+    # Quarterly financials spaced 91 days apart covering 2022 through end of calendar
+    q_dates = []
+    qd = date(2021, 3, 31)
+    end_d = date.fromisoformat(dates[-1])
+    while qd <= end_d:
+        q_dates.append(qd)
+        qd += timedelta(days=91)
+    inc_rows = []
+    for s in core_syms:
+        if s in {"SPY", "QQQ", "SOXX"}:
+            continue
+        for qd in q_dates:
+            f_str = qd.isoformat()
+            acc_str = (qd + timedelta(days=25)).isoformat()
+            rev = 50e9 if s == "MSFT" else 5e9
+            ni = 15e9 if s == "MSFT" else 1e9
+            inc_rows.append((f_str, s, "USD", "000", acc_str, acc_str, str(qd.year), "Q1", rev, ni))
+    conn.executemany("INSERT INTO income_quarterly VALUES (?,?,?,?,?,?,?,?,?,?)", inc_rows)
+
+    # ETF holdings snapshots & disclosures
+    snap_rows = [
+        ("SOX", "2026-07-13", 0, "MU", "MU", "Micron", 50.0, 1e9, "2026-07-13", 1, "ok", None),
+        ("SOX", "2026-07-13", 1, "ASML", "ASML", "ASML", 50.0, 1e9, "2026-07-13", 1, "ok", None),
+        ("IGV", "2026-07-13", 0, "MSFT", "MSFT", "Microsoft", 100.0, 1e9, "2026-07-13", 1, "ok", None),
+        ("XLF", "2026-07-13", 0, "WBD", "WBD", "WBD", 100.0, 1e9, "2026-07-13", 1, "ok", None),
+        ("QQQ", "2026-07-13", 0, "MSFT", "MSFT", "Microsoft", 95.0, 1e9, "2026-07-13", 1, "ok", None),
+        ("QQQ", "2026-07-13", 1, "WBD", "WBD", "WBD", 5.0, 1e9, "2026-07-13", 1, "ok", None),
+    ]
+    conn.executemany("INSERT INTO fmp_etf_holdings_snapshot VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", snap_rows)
+
+    fdh_rows = [
+        ("SOXX", "2021-11-01", "disclosure", 0, "2021-10-31", "2021-11-01", "2021-11-15", "MU", "MU", 1, "ok"),
+        ("SOXX", "2021-11-01", "disclosure", 1, "2021-10-31", "2021-11-01", "2021-11-15", "ASML", "ASML", 1, "ok"),
+        ("QQQ", "2021-05-01", "disclosure", 0, "2021-04-30", "2021-05-01", "2021-05-15", "MSFT", "MSFT", 1, "ok"),
+        ("QQQ", "2021-05-01", "disclosure", 1, "2021-04-30", "2021-05-01", "2021-05-15", "WBD", "WBD", 1, "ok"),
+    ]
+    conn.executemany("INSERT INTO fmp_fund_disclosure_holdings VALUES (?,?,?,?,?,?,?,?,?,?,?)", fdh_rows)
+    conn.commit()
+    conn.close()
+
+    return {
+        "dates": dates,
+        "split_idx": split_idx,
+        "dirty_open_idx": dirty_open_idx,
+    }
+
+
+def test_run_hysteresis_states_custom_thresholds_and_default_compatibility() -> None:
+    crowd = np.array([6.0, 7.6, 8.2, 8.6, 7.4, 4.1, 4.2, 4.3])
+    dd_gate = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    d_vol = np.array([5.0, 5.0, 5.0, 5.0, 5.0, 6.6, 4.3, 5.5])
+
+    # Default thresholds: 7.6 stays NEUTRAL, 8.2 enters WARM, 8.6 stays WARM (<9.0), 7.4 exits to NEUTRAL
+    codes_def, labels_def, entries_def = run_hysteresis_states(crowd, dd_gate, d_vol, start_idx=0)
+    assert entries_def == [2]
+    assert codes_def[:5] == ["NEUTRAL", "NEUTRAL", "WARM", "WARM", "NEUTRAL"]
+    assert labels_def[2] == "偏热黄灯 (≥8.0，退<7.5灭)"
+    assert codes_def[5:] == ["LOW_MILD", "LOW_MILD", "LOW_MILD"]
+
+    # Custom shifted thresholds: warm_in=7.5/warm_out=7.0, crowd_in=8.5/crowd_out=8.0, vol_hi=6.5, vol_lo=4.5
+    codes_cus, _, entries_cus = run_hysteresis_states(
+        crowd, dd_gate, d_vol, start_idx=0,
+        warm_in=7.5, warm_out=7.0, crowd_in=8.5, crowd_out=8.0, vol_hi=6.5, vol_lo=4.5,
+    )
+    assert entries_cus == [1]
+    assert codes_cus[:5] == ["NEUTRAL", "WARM", "WARM", "CROWDED", "WARM"]
+    assert codes_cus[5:] == ["PULLBACK_HIGHVOL", "COLD", "LOW_MILD"]
+
+
+def test_compute_crowding_full_contract_and_dirty_open_guard(tmp_path: Path) -> None:
+    db_path = tmp_path / "syn_market.db"
+    meta = _build_synthetic_market_db(db_path, n_days=740)
+    split_idx = meta["split_idx"]
+    dirty_open_idx = meta["dirty_open_idx"]
+
+    payload, full = compute_crowding_full(db_path)
+    payload_only = compute_crowding_payload(db_path)
+
+    assert payload["as_of"] == payload_only["as_of"]
+    assert payload["baskets"] == payload_only["baskets"]
+    assert len(full["calendar"]) == payload["n_trading_days"]
+    assert full["spy_on"].shape == (payload["n_trading_days"],)
+    assert full["spy_ret"].shape == (payload["n_trading_days"],)
+
+    # Split-adjusted overnight return on IGV (100% MSFT): at split_idx, MSFT had raw close 200->100, open=101*(prev_drift) -> ~ +1% not -50%
+    igv_on = full["baskets"]["IGV"]["b_on"]
+    assert np.isfinite(igv_on[split_idx])
+    assert -0.05 < igv_on[split_idx] < 0.05
+
+    # Dirty open=0.0 on WBD at dirty_open_idx:
+    # - XLF (100% WBD) must mask b_on[dirty_open_idx] to NaN rather than -1.0
+    xlf_on = full["baskets"]["XLF"]["b_on"]
+    assert np.isnan(xlf_on[dirty_open_idx])
+    # - QQQ (MSFT ~99.5% + WBD ~0.5%) keeps valid b_on matching MSFT overnight return, unaffected by WBD open=0.0
+    qqq_on = full["baskets"]["QQQ"]["b_on"]
+    assert np.isfinite(qqq_on[dirty_open_idx])
+    assert abs(qqq_on[dirty_open_idx] - igv_on[dirty_open_idx]) < 1e-6
+
+    for code, bf in full["baskets"].items():
+        pb = payload["baskets"][code]
+        valid = bf["valid"]
+        crowd = bf["crowd"]
+        b_ret = bf["b_ret"]
+        b_on = bf["b_on"]
+
+        # 1. Series 'c' matches round(crowd[i], 2) on every valid day
+        valid_idxs = np.flatnonzero(valid)
+        assert len(valid_idxs) == len(pb["series"])
+        for idx_i, row in zip(valid_idxs, pb["series"]):
+            assert full["calendar"][idx_i] == row["d"]
+            assert round(float(crowd[idx_i]), 2) == row["c"]
+
+        # 2. Whenever b_on is finite, b_ret must also be finite and b_on > -0.99
+        on_ok = np.isfinite(b_on)
+        assert np.all(np.isfinite(b_ret[on_ok]))
+        assert np.all(b_on[on_ok] > -0.99)
+
+        # 3. Five sub_raw series recombined through EMA3 match crowd within 1e-11
+        sub = bf["sub_raw"]
+        raw_re = (
+            0.5 * (sub["mom"] + sub["exvol"])
+            + 0.5 * (sub["dvshare"] + sub["turn"])
+            + sub["val"]
+        ) / 3.0
+        ema_re = ema_joint_valid(raw_re, ~np.isnan(raw_re), span=3)
+        assert np.nanmax(np.abs(ema_re[valid] - crowd[valid])) < 1e-11
