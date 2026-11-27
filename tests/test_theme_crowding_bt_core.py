@@ -14,6 +14,15 @@ from backtest.theme_crowding.bt_stats import (
     shift_k_list,
     shift_labels,
 )
+from backtest.theme_crowding.bt_strategies import (
+    SINGLE_STRATEGIES,
+    XS_STRATEGIES,
+    build_strategy_targets,
+    compute_equity_metrics,
+    equal_sleeve_composite,
+    run_cross_basket_rotation,
+    simulate_portfolio,
+)
 
 
 def test_forward_metrics_hand_calc_identities_and_causality() -> None:
@@ -253,3 +262,156 @@ def test_episode_study_deoverlap_clustering_and_insufficient_clusters() -> None:
     assert res_ok["note"] == "ok"
     assert res_ok["t_stat"] is not None and res_ok["p_val"] is not None
     assert res_ok["p_val"] < 0.001
+
+
+def test_simulate_portfolio_bh_cash_step_identities_and_cost_monotonicity() -> None:
+    n = 40
+    ret = np.full(n, 0.01, dtype=float)
+    ret[0] = np.nan
+    ret[10:15] = -0.02
+    on = np.full(n, 0.002, dtype=float)
+    on[0] = np.nan
+
+    b_nav = np.ones(n, dtype=float)
+    for i in range(1, n):
+        b_nav[i] = b_nav[i - 1] * (1.0 + ret[i])
+
+    states = ["NEUTRAL"] * n
+    states[8:16] = ["WARM"] * 8
+    states[18:22] = ["PULLBACK_HIGHVOL"] * 4
+    states[24:28] = ["COLD"] * 4
+
+    # 1. BH matches b_nav / b_nav[start] across all 3 entries with zero cost & zero turnover
+    bh_targets = build_strategy_targets("BH", states, start_idx=5)
+    for entry in ("tclose", "t1open", "t1close"):
+        sim = simulate_portfolio(
+            ret[None, :], on[None, :], bh_targets, start_idx=5, entry=entry,
+            cost_bps=25.0, cash_rate_annual=0.04, init_mode="invested",
+        )
+        assert np.allclose(sim["equity"][5:], b_nav[5:] / b_nav[5], atol=1e-14)
+        assert sim["total_cost"] == pytest.approx(0.0, abs=1e-15)
+        assert sim["n_trades"] == 0
+
+    # 2. Pure cash compounds exactly at daily cash rate
+    cash_targets = [[0.0]] * n
+    sim_cash = simulate_portfolio(
+        ret[None, :], on[None, :], cash_targets, start_idx=5, entry="t1open",
+        cost_bps=10.0, cash_rate_annual=0.04, init_mode="cash",
+    )
+    r_cash = (1.04) ** (1.0 / 252.0) - 1.0
+    expected_cash = (1.0 + r_cash) ** (n - 1 - 5)
+    assert sim_cash["equity"][-1] == pytest.approx(expected_cash, rel=1e-12)
+    assert sim_cash["metrics"]["sharpe"] == pytest.approx(0.0, abs=1e-12)
+
+    # 3. on == 0 => t1open == tclose; on == ret and cash_rate == 0 => t1open == t1close
+    exit_targets = build_strategy_targets("EXIT_LAMP", states, start_idx=5)
+    zero_on = np.zeros(n, dtype=float)
+    zero_on[0] = np.nan
+    s_tc = simulate_portfolio(ret[None, :], zero_on[None, :], exit_targets, 5, "tclose", 10.0, 0.04)
+    s_to = simulate_portfolio(ret[None, :], zero_on[None, :], exit_targets, 5, "t1open", 10.0, 0.04)
+    assert np.allclose(s_tc["equity"][5:], s_to["equity"][5:], atol=1e-13)
+
+    s_to_eq = simulate_portfolio(ret[None, :], ret[None, :], exit_targets, 5, "t1open", 10.0, 0.0)
+    s_t1c_eq = simulate_portfolio(ret[None, :], ret[None, :], exit_targets, 5, "t1close", 10.0, 0.0)
+    assert np.allclose(s_to_eq["equity"][5:], s_t1c_eq["equity"][5:], atol=1e-13)
+
+    # 4. Pre/post trade fee identity & single-episode HALF_LAMP == (M_bh + 1) / 2
+    half_targets = build_strategy_targets("HALF_LAMP", states, start_idx=5)
+    s_half_0 = simulate_portfolio(ret[None, :], on[None, :], half_targets, 5, "tclose", 0.0, 0.0)
+    # Hot episode runs t=8..15 (trades at tclose before bar 9..16 -> active segment i=8..16)
+    m_bh_seg = b_nav[16] / b_nav[8]
+    assert s_half_0["equity"][16] / s_half_0["equity"][8] == pytest.approx((m_bh_seg + 1.0) / 2.0, rel=1e-12)
+    # With costs: E_after == E_before - fee on every trade step
+    s_half_cost = simulate_portfolio(ret[None, :], on[None, :], half_targets, 5, "t1open", 25.0, 0.04)
+    assert s_half_cost["n_trades"] == 2
+    for tr in s_half_cost["trade_log"]:
+        assert tr["equity_after"] == pytest.approx(tr["equity_before"] - tr["fee"], abs=1e-14)
+
+    # 5. Cost monotonicity
+    equities_end = [
+        simulate_portfolio(ret[None, :], on[None, :], exit_targets, 5, "t1open", bps, 0.04)["equity"][-1]
+        for bps in (0.0, 5.0, 10.0, 25.0, 50.0)
+    ]
+    assert all(equities_end[k] >= equities_end[k + 1] - 1e-15 for k in range(len(equities_end) - 1))
+
+    # 6. Causality: mutating ret/on/states from index 25 onward does not change equity[:25]
+    ret_mut = ret.copy()
+    on_mut = on.copy()
+    states_mut = list(states)
+    ret_mut[25:] = -0.25
+    on_mut[25:] = -0.10
+    states_mut[25:] = ["CROWDED"] * (n - 25)
+    t_mut = build_strategy_targets("TRIM_WAIT_LOW", states_mut, start_idx=5)
+    t_orig = build_strategy_targets("TRIM_WAIT_LOW", states, start_idx=5)
+    s_orig = simulate_portfolio(ret[None, :], on[None, :], t_orig, 5, "t1open", 10.0, 0.04)
+    s_mut = simulate_portfolio(ret_mut[None, :], on_mut[None, :], t_mut, 5, "t1open", 10.0, 0.04)
+    assert np.allclose(s_orig["equity"][5:25], s_mut["equity"][5:25], atol=1e-15)
+
+
+def test_trim_wait_low_path_dependence_and_composite_and_xs_rotation() -> None:
+    states = [
+        "NEUTRAL",           # 0 -> 1.0
+        "WARM",              # 1 -> 0.5
+        "NEUTRAL",           # 2 -> stays 0.5
+        "PULLBACK_HIGHVOL",  # 3 -> stays 0.5 (does NOT buy falling knife)
+        "LOW_MILD",          # 4 -> restores 1.0
+        "CROWDED",           # 5 -> 0.5
+        "COLD",              # 6 -> restores 1.0
+    ]
+    targets = build_strategy_targets("TRIM_WAIT_LOW", states, start_idx=0)
+    assert [w[0] for w in targets] == [1.0, 0.5, 0.5, 0.5, 1.0, 0.5, 1.0]
+
+    # Cross-basket rotation: 4 baskets valid from idx 140; mom126 ties broken alphabetically;
+    # XS_MOM_NOLAMP keeps cash when fewer than K=2 eligible non-lamp baskets exist
+    n = 190
+    cal = [f"d{i:03d}" for i in range(n)]
+    baskets = {}
+    for code, r_daily in [("ZETA", 0.002), ("ALPHA", 0.002), ("BETA", 0.001), ("GAMMA", 0.0005)]:
+        ret = np.full(n, r_daily, dtype=float)
+        ret[0] = np.nan
+        on = np.full(n, 0.0, dtype=float)
+        on[0] = np.nan
+        nav = np.ones(n, dtype=float)
+        for i in range(1, n):
+            nav[i] = nav[i - 1] * (1.0 + ret[i])
+        st = ["NEUTRAL"] * n
+        valid = np.zeros(n, dtype=bool)
+        valid[140:] = True
+        st[:140] = [""] * 140
+        if code in {"ZETA", "ALPHA", "BETA"}:
+            # At xs_start=140, ZETA/ALPHA/BETA are WARM -> only GAMMA eligible for XS_MOM_NOLAMP!
+            st[140:161] = ["WARM"] * 21
+        baskets[code] = {
+            "id": code,
+            "first_i": 140,
+            "valid": valid,
+            "b_ret": ret,
+            "b_on": on,
+            "b_nav": nav,
+            "crowd": np.full(n, 5.0 if code != "ALPHA" else 3.0),
+            "states": st,
+        }
+
+    xs = run_cross_basket_rotation(
+        baskets, calendar=cal, top_k=2, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04,
+    )
+    assert set(xs.keys()) == set(XS_STRATEGIES)
+    # On rebalance day t=140:
+    # - XS_MOM has tie between ALPHA and ZETA (+0.002 daily) -> alphabetical selects ALPHA & ZETA
+    first_reb_mom = xs["XS_MOM"]["rebalance_log"][0]
+    assert first_reb_mom["selected"] == ["ALPHA", "ZETA"]
+    # - XS_MOM_NOLAMP has only GAMMA eligible (< K=2) -> allocates 0.5 to GAMMA and 0.5 cash
+    first_reb_nl = xs["XS_MOM_NOLAMP"]["rebalance_log"][0]
+    assert first_reb_nl["selected"] == ["GAMMA"]
+    assert first_reb_nl["cash_weight"] == pytest.approx(0.5)
+    # Non-rebalance days (141..160) produce zero trades!
+    assert all(tr["idx"] in (140, 161, 182) for tr in xs["XS_MOM"]["trade_log"])
+
+    # Equal sleeve composite test
+    comp = equal_sleeve_composite(
+        {c: simulate_portfolio(bf["b_ret"][None, :], bf["b_on"][None, :], build_strategy_targets("BH", bf["states"], bf["first_i"]), bf["first_i"], "t1open", 10.0, 0.04) for c, bf in baskets.items()},
+        cash_rate_annual=0.04,
+    )
+    assert comp["start_idx"] == 140
+    assert np.isfinite(comp["equity"][140:]).all()
+    assert comp["metrics"]["cagr"] > 0.10
