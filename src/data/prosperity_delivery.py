@@ -142,7 +142,7 @@ def md_escape(text: str) -> str:
 def web_caption(*, as_of: str, strict: int, full: int, pool_count: Optional[int], size_bytes: int) -> str:
     """Plain-text caption (send_document sends no parse_mode). pool_count None = pool not trusted."""
     pool = '未知' if pool_count is None else str(pool_count)
-    caption = f'景气榜 {as_of} · F1 STRICT {strict} / FULL {full} · 入池 {pool}'
+    caption = f'景气榜 {as_of} · {POOL_SCHEME_ID} STRICT {strict} / FULL {full} · 入池 {pool}'
     if size_bytes > WEB_BUDGET_BYTES:
         caption += f'\n⚠ 网页 {size_bytes / 1e6:.1f} MB，超出 12 MB 预算'
     return caption[:CAPTION_LIMIT]
@@ -468,7 +468,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     record['baseline'] = True
                     if latest_freeze is not None:      # never silent (code review #5)
                         notice = (f'*景气体检报告基线：冻结 {md_escape(latest_freeze)}*\n'
-                                  '本次只记起点、不发送；之后出现更新的季末冻结时自动发送 F1 体检报告')
+                                  f'本次只记起点、不发送；之后出现更新的季末冻结时自动发送 {md_escape(POOL_SCHEME_ID)} 体检报告')
                         if not send_message(notice, channel='private'):
                             raise RuntimeError('send_message returned False')
                         baseline = latest_freeze
@@ -482,10 +482,10 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     report_dir = out / 'health'
                     _run_cli(run, 'prosperity_health.py',
                              ['--db', snap, '--market-db', msnap, '--code-version', code_version,
-                              '--out', report_dir, '--schemes', 'F1'], HEALTH_TIMEOUT_SECONDS)
-                    attachment = out / f'prosperity-health-F1-{latest_freeze.replace("-", "")}.html'
-                    shutil.copyfile(report_dir / 'F1.html', attachment)
-                    if not send_document(str(attachment), caption=f'F1 体检报告 · 冻结 {latest_freeze}',
+                              '--out', report_dir, '--schemes', POOL_SCHEME_ID], HEALTH_TIMEOUT_SECONDS)
+                    attachment = out / f'prosperity-health-{POOL_SCHEME_ID}-{latest_freeze.replace("-", "")}.html'
+                    shutil.copyfile(report_dir / f'{POOL_SCHEME_ID}.html', attachment)
+                    if not send_document(str(attachment), caption=f'{POOL_SCHEME_ID} 体检报告 · 冻结 {latest_freeze}',
                                          channel='private', timeout=UPLOAD_TIMEOUT_SECONDS):
                         raise RuntimeError('send_document returned False')
                     record['sent_at'] = _stamp(now)

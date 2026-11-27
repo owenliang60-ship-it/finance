@@ -53,7 +53,7 @@ def test_md_escape():
 
 def test_web_caption_budget_warning():
     ok = d.web_caption(as_of='2026-11-14', strict=55, full=194, pool_count=36, size_bytes=12_000_000)
-    assert ok.startswith('景气榜 2026-11-14') and 'STRICT 55' in ok and 'FULL 194' in ok and '入池 36' in ok
+    assert ok.startswith('景气榜 2026-11-14 · F2 ') and 'STRICT 55' in ok and 'FULL 194' in ok and '入池 36' in ok
     assert '⚠' not in ok
     big = d.web_caption(as_of='2026-11-14', strict=55, full=194, pool_count=36, size_bytes=12_000_001)
     assert '⚠ 网页 12.0 MB，超出 12 MB 预算' in big
@@ -102,14 +102,14 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from src.data.prosperity_pool import LiquidityResult, build_pool, publish_prosperity_pool
+from src.data.prosperity_pool import LiquidityResult, POOL_SCHEME_ID, build_pool, publish_prosperity_pool
 from src.data.prosperity_store import ProsperityStore
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 from tests.prosperity_fixtures import seed_market, storage_batch, weekdays
 
 VERSION = 'test-v1'
 WEEK = '2026-10-03'
-F1 = scheme_hash(SCHEMES['F1'])
+F1 = scheme_hash(SCHEMES[POOL_SCHEME_ID])
 NOW = datetime(2026, 10, 3, 9, 30, tzinfo=timezone.utc)
 M16 = ('momentum_text', 'combo_text')        # sent after the M13 items, in this order
 
@@ -166,7 +166,7 @@ class FakeRun:
             return subprocess.CompletedProcess(cmd, self.web_rc, '', 'web stderr')
         out.mkdir(parents=True, exist_ok=True)
         if self.health_rc == 0:
-            (out / 'F1.html').write_text('<html>health</html>')
+            (out / 'F2.html').write_text('<html>health</html>')
         return subprocess.CompletedProcess(cmd, self.health_rc, '', 'health stderr')
 
     def scripts(self):
@@ -217,13 +217,14 @@ def test_first_delivery_sends_web_and_text_and_records_baseline(env):
     assert out.status == 'delivered' and out.sent == ('web', 'pool_text', 'health_baseline', *M16)
     assert run.scripts() == ['prosperity_web.py', 'momentum_board.py']
     assert '体检报告基线：冻结 2026-10-03' in send.msgs[1]                  # review #5: never silent
+    assert '自动发送 F2 体检报告' in send.msgs[1]
     cmd, kw = run.calls[0]
     assert cmd[0] == sys.executable and kw['timeout'] == 600
     assert cmd[cmd.index('--code-version') + 1] == VERSION and cmd[cmd.index('--pool') + 1] == str(env['pool'])
     assert Path(cmd[cmd.index('--db') + 1]) != env['db']                 # a snapshot, never the live db
     name, caption, timeout = send.docs[0]
     assert name == 'prosperity-web-20261003.html' and timeout == 300
-    assert caption == f'景气榜 2026-10-03 · F1 STRICT 2 / FULL 7 · 入池 {len(env["members"])}'
+    assert caption == f'景气榜 2026-10-03 · F2 STRICT 3 / FULL 6 · 入池 {len(env["members"])}'
     assert '无上周对比' in send.msgs[0]
     ledger = d.read_ledger(env['dir'], WEEK)
     assert set(ledger['items']) == {'web', 'pool_text', 'health', *M16}
@@ -269,10 +270,10 @@ def test_health_sent_when_freeze_is_newer_than_last(env):
     assert out.status == 'delivered' and out.sent == ('web', 'pool_text', 'health', *M16)
     assert run.scripts() == ['prosperity_web.py', 'prosperity_health.py', 'momentum_board.py']
     cmd, kw = run.calls[1]
-    assert kw['timeout'] == 1800 and cmd[cmd.index('--schemes') + 1] == 'F1'
+    assert kw['timeout'] == 1800 and cmd[cmd.index('--schemes') + 1] == 'F2'
     assert cmd[cmd.index('--code-version') + 1] == VERSION
     assert Path(cmd[cmd.index('--market-db') + 1]) != env['market']
-    assert send.docs[1][:2] == ('prosperity-health-F1-20261003.html', 'F1 体检报告 · 冻结 2026-10-03')
+    assert send.docs[1][:2] == ('prosperity-health-F2-20261003.html', 'F2 体检报告 · 冻结 2026-10-03')
     assert f'新进（1）: {d.md_escape(env["members"][0])}' in send.msgs[0] and '移出（1）: GONE' in send.msgs[0]
     health = d.read_ledger(env['dir'], WEEK)['items']['health']
     assert health['freeze_as_of'] == WEEK and health['code_version'] == VERSION and 'sent_at' in health

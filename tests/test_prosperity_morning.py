@@ -6,12 +6,12 @@ from datetime import datetime, timezone
 import pytest
 
 from src.data import prosperity_morning as pm
-from src.data.prosperity_pool import publish_prosperity_pool
+from src.data.prosperity_pool import POOL_SCHEME_ID, publish_prosperity_pool
 from src.data.prosperity_store import ProsperityStore
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 from tests.test_prosperity_web import boards, pool_for
 
-F1 = scheme_hash(SCHEMES['F1'])
+F1 = scheme_hash(SCHEMES[POOL_SCHEME_ID])
 
 NOW = datetime(2026, 10, 3, 9, 30, tzinfo=timezone.utc)
 
@@ -40,6 +40,7 @@ def load(env, **kw):
 # --- B1: reading and binding ------------------------------------------------------------------
 
 def test_valid_pool_is_available_with_all_members(env):
+    assert POOL_SCHEME_ID == 'F2'
     out = load(env)
     assert out['available'] is True and out['reason'] is None
     assert sorted(m['symbol'] for m in out['members']) == env['members'] and len(env['members']) == 4

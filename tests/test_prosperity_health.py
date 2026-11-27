@@ -265,9 +265,10 @@ def test_expectation_factors_are_unknown_with_period_count():
     nz = {'surprise': {'raw': None, 'z': None, 'weight': None, 'contribution': None}}
     old = view([row('A', 1, breakdown=z), row('B', 2, breakdown=nz)], as_of='2026-05-30')
     new = view([row('A', 1, breakdown=nz), row('B', 2, breakdown=nz)], as_of='2026-08-29')
-    assert short_history([old, new], SCHEMES['F1']) == [
-        {'factor': 'surprise', 'periods': 1, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'},
-        {'factor': 'revision', 'periods': 0, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'}]
+    for sid in ('F1', 'F2'):
+        assert short_history([old, new], SCHEMES[sid]) == [
+            {'factor': 'surprise', 'periods': 1, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'},
+            {'factor': 'revision', 'periods': 0, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'}]
     assert short_history([old, new], SCHEMES['F0']) == []
 
 
@@ -635,8 +636,9 @@ def test_appendix_legend_explains_ignored():
 # --- P2-15: chapter 3 control — prosperity pool rule replayed on each frozen board ------------
 
 def _f1_weekly(as_of='2026-10-31'):
+    from src.data.prosperity_pool import POOL_SCHEME_ID
     from tests.prosperity_fixtures import storage_batch
-    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == 'F1')
+    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == POOL_SCHEME_ID)
 
 
 def _first_tier(stored):
@@ -719,8 +721,8 @@ def test_pool_control_stays_out_of_the_bh_family():
     top_days = {f'R{i:02d}': 45 + i for i in range(45)}
     b = book(closes)
     reps = {sid: scheme_report(views, [], b, funds, liquidity={v.as_of: top_days for v in views})
-            for sid in ('F1', 'F1-rank', 'F1-exfin', 'F0')}
-    assert apply_bh(reps)['family'] == 24
+            for sid in ('F2', 'F1', 'F1-rank', 'F1-exfin', 'F0')}
+    assert apply_bh(reps)['family'] == 30
     for rep in reps.values():
         for h in ('1', '2', '3'):
             assert 'p_bh' not in rep['chapters']['对照组']['horizons'][h]['pool']['excess']

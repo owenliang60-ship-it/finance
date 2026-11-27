@@ -40,8 +40,8 @@ def test_writes_four_fixed_format_reports_and_keeps_databases_unchanged(dbs, tmp
     assert run(dbs, out) == 0
     assert [sha(p) for p in dbs] == before
     summary = json.loads((out / 'summary.json').read_text())
-    assert list(summary['schemes']) == ['F1', 'F1-rank', 'F1-exfin', 'F0']
-    assert summary['bh_family'] == {'family': 24, 'estimated': 0}      # 2 periods < 5: no p values
+    assert list(summary['schemes']) == ['F2', 'F1', 'F1-rank', 'F1-exfin', 'F0']
+    assert summary['bh_family'] == {'family': 30, 'estimated': 0}      # 2 periods < 5: no p values
     for scheme in summary['schemes']:
         html = (out / f'{scheme}.html').read_text()
         positions = [html.index(f'{k}. {title}') for k, title in enumerate(CHAPTERS, 1)]
@@ -50,7 +50,7 @@ def test_writes_four_fixed_format_reports_and_keeps_databases_unchanged(dbs, tmp
             assert note in html
         assert '<script src' not in html and '<link' not in html and 'url(' not in html
         assert len(html.encode()) <= 5 * 1024 * 1024
-    assert summary['schemes']['F1']['header']['periods'] == 2
+    assert summary['schemes']['F2']['header']['periods'] == 2
 
 
 def test_input_and_argument_errors_write_nothing(dbs, tmp_path):
@@ -65,12 +65,12 @@ def test_input_and_argument_errors_write_nothing(dbs, tmp_path):
 
 
 def test_scheme_subset_keeps_the_full_bh_family(dbs, tmp_path):
-    """Review #4: --schemes F1 must not shrink the BH family; all four schemes are always tested."""
+    """Review #4: --schemes F2 must not shrink the BH family; all five schemes are always tested."""
     out = tmp_path / 'one'
-    assert run(dbs, out, '--schemes', 'F1') == 0
+    assert run(dbs, out, '--schemes', 'F2') == 0
     summary = json.loads((out / 'summary.json').read_text())
-    assert list(summary['schemes']) == ['F1'] and summary['bh_family']['family'] == 24
-    assert (out / 'F1.html').exists() and not (out / 'F0.html').exists()
+    assert list(summary['schemes']) == ['F2'] and summary['bh_family']['family'] == 30
+    assert (out / 'F2.html').exists() and not (out / 'F0.html').exists()
 
 
 def test_input_hashes_are_taken_before_reading(dbs, tmp_path, monkeypatch):

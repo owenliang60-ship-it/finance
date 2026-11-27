@@ -188,7 +188,7 @@ NOW = datetime(2026, 10, 31, 9, 30, tzinfo=timezone.utc)
 
 def f1_board(as_of='2026-10-31'):
     from tests.prosperity_fixtures import storage_batch
-    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == 'F1')
+    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == 'F2')
 
 
 def liq(board, illiquid=(), *, as_of=None, window=None, daily_min=None, days_override=None):
@@ -218,6 +218,7 @@ def first_tier(board):
 def test_criteria_payload_and_pool_selection_boundary():
     from src.data.prosperity_pool import POOL_SCHEMA_VERSION, build_pool, criteria_payload, validate_prosperity_pool
     assert POOL_SCHEMA_VERSION == 1
+    assert criteria_payload()['scheme_id'] == 'F2'
     assert criteria_payload()['liquidity'] == {
         'metric': 'top_dollar_volume_days', 'calendar': 'SPY',
         'trading_days': 90, 'min_top_days': 31, 'top': 100,
@@ -279,9 +280,11 @@ def test_zero_eligible_is_a_valid_empty_pool():
 def test_build_rejects_non_f1_board():
     from tests.prosperity_fixtures import storage_batch
     from src.data.prosperity_pool import build_pool
-    board = next(b for b in storage_batch(count=20, as_of='2026-10-31') if b.board.scheme_id == 'F0')
-    with pytest.raises(ValueError, match='pool_source_invalid'):
-        build_pool(board, liq(board), generated_at='2026-10-31T09:10:00Z')
+    batch = storage_batch(count=20, as_of='2026-10-31')
+    for sid in ('F1', 'F0'):
+        board = next(b for b in batch if b.board.scheme_id == sid)
+        with pytest.raises(ValueError, match='pool_source_invalid'):
+            build_pool(board, liq(board), generated_at='2026-10-31T09:10:00Z')
 
 
 @pytest.mark.parametrize('kwargs', [
