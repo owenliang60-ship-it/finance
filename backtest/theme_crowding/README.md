@@ -96,7 +96,30 @@ tests/
 
 ---
 
-## 6. 已知边界与后续扩展点
+## 6. 全量历史回测与独立复算校验
+
+对 V2.2 指标执行预注册三轨回测（Track 1 面板 HAC + 同步平移安慰剂 + 去重脉冲研究；Track 2 6 条零调参策略 + 跨篮轮动；Track 3 机制消融 + 双门限微扰），并配套异构独立复算校验器：
+
+```bash
+# 1. 运行全量只读回测并输出独立浅色 HTML 报告、result JSON 与全精度 data JSON
+.venv/bin/python scripts/theme_crowding_backtest.py \
+  --market-db data/market.db \
+  --out-html notes/2026-11-27_美股主题拥挤度回测报告.html \
+  --out-result notes/2026-11-27_美股主题拥挤度回测_result.json \
+  --out-data notes/2026-11-27_美股主题拥挤度回测_data.json
+
+# 2. 运行异构独立复算校验器（严禁导入 bt_* 模块；含 8 类篡改负例自检）
+.venv/bin/python scripts/verify_theme_crowding_backtest.py \
+  --result notes/2026-11-27_美股主题拥挤度回测_result.json \
+  --data notes/2026-11-27_美股主题拥挤度回测_data.json \
+  --html notes/2026-11-27_美股主题拥挤度回测报告.html \
+  --market-db data/market.db \
+  --self-test
+```
+
+---
+
+## 7. 已知边界与后续扩展点
 
 1. **代理回放边界**：`IGV` 与 `XLF` 在 `2026-07-13` 前库内无历史季报持仓，采用首期周快照名单回放，历史前瞻统计带有成分留存偏差，看板已显式标注分界。
 2. **财报版本起点**：`fundamental_vintage` 自 `2026-08-22` 起采集，更早日期使用 `income_quarterly` 当前表数值。
