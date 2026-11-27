@@ -339,4 +339,4 @@ def test_in_memory_sqlite_ddl_rehearsal(baskets_doc: dict, overrides_doc: dict) 
 def test_prosperity_code_version_preserved() -> None:
     for rel in CODE_VERSION_SOURCES:
         assert not rel.startswith("config/theme_baskets")
-    assert code_version(REPO_ROOT) == "4c9da30bd5001102"
+    assert code_version(REPO_ROOT) == "f5dd3b89af9d7315"

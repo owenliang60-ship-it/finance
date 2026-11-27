@@ -111,23 +111,24 @@ def _markdown(s: Dict[str, Any]) -> str:
                      f"{x['badge_counts'].get('pe_redflag', 0)} | {x['badge_counts'].get('ntm_loss', 0)} | "
                      f"{top['sector']} {top['share']} |")
     lines += ["", "## 观察原因", ""] + [f"- {sid}: {x['observe_reasons']}" for sid, x in s["schemes"].items()]
-    lines += ["", "## 因子覆盖（原始 / F1 方案口径）", "", "| 因子 | 原始 | F1 | 主要缺失原因（原始） |", "|---|---|---|---|"]
-    f1 = s["schemes"].get("F1", {}).get("factor_coverage", {})
+    lead = "F2" if "F2" in s["schemes"] else next(iter(s["schemes"]), "F2")
+    lines += ["", f"## 因子覆盖（原始 / {lead} 方案口径）", "", f"| 因子 | 原始 | {lead} | 主要缺失原因（原始） |", "|---|---|---|---|"]
+    lead_cov = s["schemes"].get(lead, {}).get("factor_coverage", {})
     for f in SCORING_FACTORS:
         reasons = dict(list(s["raw_missing_reason_counts"].get(f, {}).items())[:3])
-        lines.append(f"| {f} | {s['raw_factor_coverage'][f]} | {f1.get(f, '—')} | {reasons} |")
-    if "F1" in s["schemes"]:
-        lines += ["", f"## F1 前 {TOP_N}", "", "| # | 代码 | 行业 | 评级 | 分数 | 徽章 |", "|---|---|---|---|---|---|"]
-        for t in s["schemes"]["F1"]["top"]:
+        lines.append(f"| {f} | {s['raw_factor_coverage'][f]} | {lead_cov.get(f, '—')} | {reasons} |")
+    if lead in s["schemes"]:
+        lines += ["", f"## {lead} 前 {TOP_N}", "", "| # | 代码 | 行业 | 评级 | 分数 | 徽章 |", "|---|---|---|---|---|---|"]
+        for t in s["schemes"][lead]["top"]:
             lines.append(f"| {t['rank']} | {t['symbol']} | {t['sector']} | {t['grade']} | {t['score']} | "
                          f"{', '.join(t['badges'])} |")
-    lines += ["", "## 点名样本", "", "| 代码 | 上市天数 | F1 状态/评级/分数 | F1 降级 | F1 徽章 | 标签 |",
+    lines += ["", "## 点名样本", "", f"| 代码 | 上市天数 | {lead} 状态/评级/分数 | {lead} 降级 | {lead} 徽章 | 标签 |",
               "|---|---|---|---|---|---|"]
     for sym, c in sorted(s["named_cases"].items()):
-        f1c = c["schemes"].get("F1", {})
-        score = None if f1c.get("score") is None else round(f1c["score"], 1)
-        lines.append(f"| {sym} | {c['listing_days']} | {f1c.get('status')}/{f1c.get('grade')}/{score} | "
-                     f"{', '.join(f1c.get('demotions', []))} | {', '.join(f1c.get('badges', []))} | "
+        lead_case = c["schemes"].get(lead, {})
+        score = None if lead_case.get("score") is None else round(lead_case["score"], 1)
+        lines.append(f"| {sym} | {c['listing_days']} | {lead_case.get('status')}/{lead_case.get('grade')}/{score} | "
+                     f"{', '.join(lead_case.get('demotions', []))} | {', '.join(lead_case.get('badges', []))} | "
                      f"{', '.join(c['labels'])} |")
     return "\n".join(lines) + "\n"
 

@@ -118,7 +118,7 @@ def test_remove_refuses_retained_versions(tmp_path):
         manifest = verify_archive(export_version(db, version, tmp_path / f'archive-{version}'))
         with pytest.raises(ValueError, match='retained_version'):
             remove_version(db, manifest, backup_dir=tmp_path / 'backups', current='v3')
-        assert version_counts(db, version)['board'] == 4
+        assert version_counts(db, version)['board'] == 5
 
 
 def test_remove_deletes_only_archived_version_and_keeps_others_intact(tmp_path):
@@ -134,7 +134,7 @@ def test_remove_deletes_only_archived_version_and_keeps_others_intact(tmp_path):
     with sqlite3.connect(db) as conn:
         assert conn.execute('PRAGMA quick_check').fetchall() == [('ok',)]
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
-        assert conn.execute('SELECT count(*) FROM scheme').fetchone()[0] == 4
+        assert conn.execute('SELECT count(*) FROM scheme').fetchone()[0] == 5
     assert db.stat().st_size < size
     state = Path(str(db) + '.state')
     assert sorted(p.name for p in state.rglob('*.json')) == ['v2.json', 'v2.json', 'v3.json', 'v3.json']
@@ -153,7 +153,7 @@ def test_remove_rejects_when_cloud_rows_differ_from_archive(tmp_path):
                      "WHERE code_version='v1'")
     with pytest.raises(ValueError, match='manifest_does_not_match_database'):
         remove_version(db, manifest, backup_dir=tmp_path / 'backups', current='v3')
-    assert version_counts(db, 'v1')['board'] == 8
+    assert version_counts(db, 'v1')['board'] == 10
 
 
 def test_remove_holds_job_lock(tmp_path):
@@ -166,7 +166,7 @@ def test_remove_holds_job_lock(tmp_path):
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):
             remove_version(db, manifest, backup_dir=tmp_path / 'backups', current='v3', lock_path=lock)
-    assert version_counts(db, 'v1')['board'] == 8
+    assert version_counts(db, 'v1')['board'] == 10
 
 
 def test_space_hint_lists_archivable_versions_without_removing(tmp_path):
@@ -174,7 +174,7 @@ def test_space_hint_lists_archivable_versions_without_removing(tmp_path):
     db = seeded(tmp_path)
     hint = archivable_hint(db, current='v3')
     assert 'v1' in hint and 'v2' not in hint.split('可归档')[1] and 'MB' in hint
-    assert version_counts(db, 'v1')['board'] == 8
+    assert version_counts(db, 'v1')['board'] == 10
 
 
 def test_no_cron_or_weekly_path_calls_remove():

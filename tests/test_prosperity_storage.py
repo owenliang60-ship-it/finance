@@ -16,7 +16,8 @@ def test_archive_retains_inputs_but_omits_statement_numbers():
     assert all(not {'revenue', 'gross_profit', 'net_income', 'free_cash_flow'} & q.keys()
                for q in stock['quarters'])
     assert stock['archive']['eps_window'][0][4] is not None
-    assert len(batch) == 4
+    assert len(batch) == 5
+    assert batch[0].board.scheme_id == 'F1' and batch[-1].board.scheme_id == 'F2'
     assert all(validate_board(b) is None for b in batch)
 
 
