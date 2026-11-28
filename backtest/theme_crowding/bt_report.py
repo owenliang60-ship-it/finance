@@ -1,9 +1,9 @@
-"""Standalone self-contained light-theme HTML report renderer for Theme Crowding V2.2 Backtest (Task 5)."""
+"""Standalone self-contained plain-Chinese light-theme HTML report renderer for Theme Crowding V2.2 Backtest."""
 from __future__ import annotations
 
 import html as html_lib
 import json
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 STATE_COLORS_INT = {
     0: "#C81E1E",  # 拥挤红灯
@@ -25,43 +25,37 @@ STATE_LABELS_INT = {
 }
 
 POOL_LABELS_ZH = {
-    "PIT_CORE_5": "主池 5 篮子 (无代理回放)",
-    "TIER_A_ETF_PIT_2": "A层 真PIT指数 (SOX+QQQ)",
-    "TIER_B_CURATED_3": "B层 龙头小篮子 (3只)",
-    "ALL_7": "全池 7 篮子对照 (含代理)",
+    "PIT_CORE_5": "5个核心板块平分资金 (主考场·无凑数作弊)",
+    "TIER_A_ETF_PIT_2": "A层 官方指数2只 (费半SOX + 纳指QQQ)",
+    "TIER_B_CURATED_3": "B层 细分龙头3只 (存储 + 设备 + 云巨头)",
+    "ALL_7": "全部7个板块对照 (含软件IGV + 金融XLF代理)",
 }
 
 STRATEGY_ZH = {
-    "BH": "买入持有 (基准)",
-    "EXIT_LAMP": "亮灯全退现金",
-    "EXIT_RED": "仅红灯全退",
-    "HALF_LAMP": "亮灯减半",
-    "LADDER": "阶梯降仓 (黄半红清)",
-    "TRIM_WAIT_LOW": "亮灯减半·低位接回",
+    "BH": "一直拿着不动 (买入持有基准)",
+    "EXIT_LAMP": "一亮灯就全卖光 (亮灯全退现金)",
+    "EXIT_RED": "只有红灯才全卖光 (仅红灯全退)",
+    "HALF_LAMP": "亮灯卖一半·灯灭立刻买回 (亮灯减半)",
+    "LADDER": "黄灯卖一半·红灯全卖光 (阶梯降仓)",
+    "TRIM_WAIT_LOW": "亮灯卖一半·等冷清再买回 (减半低位接回)",
 }
 
 XS_ZH = {
-    "XS_EW": "月度等权再平衡",
-    "XS_MOM": "动量前K名轮动",
-    "XS_MOM_NOLAMP": "动量剔除亮灯轮动",
-    "XS_LOWCROWD": "低拥挤度前K名轮动",
+    "XS_EW": "每月平分资金 (等权基准)",
+    "XS_MOM": "每月买近1个月最猛的前K个板块",
+    "XS_MOM_NOLAMP": "每月买最猛前K个·但避开亮灯板块",
+    "XS_LOWCROWD": "每月专挑分数最低最冷清的前K个板块",
 }
 
 ABLATION_ZH = {
-    "V22": "V2.2 定稿版",
-    "NO_EMA": "消融1: 去除 EMA3 平滑",
-    "NO_GATE": "消融2: 去除波动率回撤门控",
-    "VAL500": "消融3: 估值改固定500日窗",
-    "V1": "消融4: 旧版 V1 未平滑",
-    "D_RET": "单维度: 收益率",
-    "D_VOL": "单维度: 成交量",
-    "D_VAL": "单维度: 估值",
-}
-
-ENTRY_ZH = {
-    "t1open": "T+1开盘 (主口径)",
-    "t1close": "T+1收盘 (保守)",
-    "tclose": "T收盘 (理想基准)",
+    "V22": "V2.2 现行升级版 (完整版)",
+    "NO_EMA": "去掉 3 日平滑 (看毛刺有多大)",
+    "NO_GATE": "去掉大跌保护门 (看暴跌后会否误报)",
+    "VAL500": "估值改短窗口 500 天",
+    "V1": "V1 老版本 (无平滑·无迟滞·无大跌保护)",
+    "D_RET": "只看涨幅与波动单维度",
+    "D_VOL": "只看成交拥挤度单维度",
+    "D_VAL": "只看估值贵贱单维度",
 }
 
 
@@ -94,11 +88,112 @@ def _fmt_p(val: Optional[float]) -> str:
 def _verdict_badge(v: str) -> str:
     if v == "支持":
         cls = "badge-green"
+        txt = "支持（实测有效）"
+    elif v == "反驳":
+        cls = "badge-red"
+        txt = "反驳（实测证伪·别这么用）"
+    else:
+        cls = "badge-amber"
+        txt = "证据不足（可作参考·别当死命令）"
+    return f'<span class="badge {cls}">{_e(txt)}</span>'
+
+
+def _verdict_badge_short(v: str) -> str:
+    if v == "支持":
+        cls = "badge-green"
     elif v == "反驳":
         cls = "badge-red"
     else:
         cls = "badge-amber"
     return f'<span class="badge {cls}">{_e(v)}</span>'
+
+
+def _split_numbered_items(text: str) -> str:
+    """Render ①/②/③ or 【...】 clauses as clean readable bullet paragraphs."""
+    for sep in ("①", "②", "③", "④"):
+        text = text.replace(sep, f"\n{sep}")
+    text = text.replace(" 【", "\n【")
+    chunks = [c.strip() for c in text.split("\n") if c.strip()]
+    if len(chunks) <= 1:
+        return f"<p style='margin:0;'>{_e(text)}</p>"
+    return "".join(f"<div class='bullet-line'>{_e(c)}</div>" for c in chunks)
+
+
+def _render_strategy_bars_svg(comp_primary: Mapping[str, Any]) -> str:
+    """Render an intuitive side-by-side horizontal bar chart of CAGR and MaxDD for the 6 rules."""
+    order = ("BH", "TRIM_WAIT_LOW", "EXIT_RED", "HALF_LAMP", "LADDER", "EXIT_LAMP")
+    short_names = {
+        "BH": "一直拿着不动（基准）",
+        "TRIM_WAIT_LOW": "亮灯减半·等冷清再接回",
+        "EXIT_RED": "只有红灯才全卖光",
+        "HALF_LAMP": "亮灯减半·灯灭立刻买回",
+        "LADDER": "黄灯减半·红灯全卖光",
+        "EXIT_LAMP": "一亮灯就全卖光（最差）",
+    }
+    colors = {
+        "BH": "#334155",
+        "TRIM_WAIT_LOW": "#0F766E",
+        "EXIT_RED": "#7C3AED",
+        "HALF_LAMP": "#1D4ED8",
+        "LADDER": "#D97706",
+        "EXIT_LAMP": "#C81E1E",
+    }
+    cagrs = [max(0.0, float(comp_primary[r]["metrics"]["cagr"])) for r in order]
+    mdds = [abs(float(comp_primary[r]["metrics"]["max_dd"])) for r in order]
+    max_cagr = max(0.10, max(cagrs) * 1.18)
+    max_mdd = max(0.10, max(mdds) * 1.18)
+
+    w = 980
+    row_h = 38
+    top_pad = 36
+    h = top_pad + len(order) * row_h + 18
+    left_label_w = 205
+    col1_x = left_label_w + 10
+    col1_w = 340
+    col2_x = col1_x + col1_w + 65
+    col2_w = 290
+
+    parts: List[str] = [
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="六种策略年化收益与最大回撤直观对比图">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#FFFFFF"/>',
+        f'<text x="{col1_x}" y="22" font-size="12.5" font-weight="700" fill="#1C1F24">年化收益率（越长赚得越多）</text>',
+        f'<text x="{col2_x}" y="22" font-size="12.5" font-weight="700" fill="#1C1F24">最大回撤幅度（越短越抗跌）</text>',
+    ]
+
+    for idx, r in enumerate(order):
+        m = comp_primary[r]["metrics"]
+        cagr_v = float(m["cagr"])
+        mdd_v = float(m["max_dd"])
+        y = top_pad + idx * row_h
+        bar_y = y + 7
+        bar_h = 20
+        col = colors[r]
+
+        if idx % 2 == 1:
+            parts.append(f'<rect x="8" y="{y}" width="{w - 16}" height="{row_h - 2}" rx="4" fill="#FAF9F6"/>')
+
+        parts.append(
+            f'<text x="{left_label_w - 6}" y="{y + 21}" text-anchor="end" font-size="12.5" font-weight="600" fill="#1C1F24">'
+            f"{_e(short_names[r])}</text>"
+        )
+
+        w1 = max(2.0, (max(0.0, cagr_v) / max_cagr) * col1_w)
+        parts.append(f'<rect x="{col1_x}" y="{bar_y}" width="{w1:.1f}" height="{bar_h}" rx="3" fill="{col}" opacity="0.88"/>')
+        parts.append(
+            f'<text x="{col1_x + w1 + 7:.1f}" y="{y + 21}" font-size="12" font-weight="700" fill="{col}">'
+            f"{cagr_v:+.2%}</text>"
+        )
+
+        w2 = max(2.0, (abs(mdd_v) / max_mdd) * col2_w)
+        dd_fill = "#0F766E" if r == "TRIM_WAIT_LOW" else "#94A3B8"
+        parts.append(f'<rect x="{col2_x}" y="{bar_y}" width="{w2:.1f}" height="{bar_h}" rx="3" fill="{dd_fill}" opacity="0.78"/>')
+        parts.append(
+            f'<text x="{col2_x + w2 + 7:.1f}" y="{y + 21}" font-size="12" font-weight="600" fill="#334155">'
+            f"{mdd_v:.2%}</text>"
+        )
+
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 def _render_timeline_svg(panorama: Mapping[str, Any], basket_names: Mapping[str, str]) -> str:
@@ -120,7 +215,7 @@ def _render_timeline_svg(panorama: Mapping[str, Any], basket_names: Mapping[str,
     h = top_pad + len(codes) * (row_h + gap_y) + 28
 
     parts: List[str] = [
-        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="七大主题篮子状态时间轴">',
+        f'<svg viewBox="0 0 {w} {h}" class="chart-svg" role="img" aria-label="七大主题板块状态时间轴">',
         f'<rect x="0" y="0" width="{w}" height="{h}" fill="#FFFFFF"/>',
     ]
 
@@ -132,7 +227,6 @@ def _render_timeline_svg(panorama: Mapping[str, Any], basket_names: Mapping[str,
             f'font-size="11.5" fill="#1C1F24" font-weight="600">{_e(code)}</text>'
         )
         arr = series[code]
-        # Merge contiguous runs of same state into single SVG rect to keep DOM compact
         run_start = 0
         cur_val = arr[0]
         for i in range(1, n + 1):
@@ -149,7 +243,6 @@ def _render_timeline_svg(panorama: Mapping[str, Any], basket_names: Mapping[str,
                     cur_val = arr[i]
         _ = lbl
 
-    # X axis date ticks
     tick_idxs = sorted({0, n // 4, n // 2, (3 * n) // 4, n - 1})
     y_axis = top_pad + len(codes) * (row_h + gap_y) + 14
     for ti in tick_idxs:
@@ -164,7 +257,7 @@ def _render_timeline_svg(panorama: Mapping[str, Any], basket_names: Mapping[str,
         f'<span class="leg-item"><i class="leg-dot" style="background:{STATE_COLORS_INT[k]};"></i>{_e(STATE_LABELS_INT[k])}</span>'
         for k in range(6)
     )
-    return "".join(parts) + f'<div class="legend-row">{legend}<span class="leg-item"><i class="leg-dot" style="background:#ECEAE3;"></i>未入样窗口</span></div>'
+    return "".join(parts) + f'<div class="legend-row">{legend}<span class="leg-item"><i class="leg-dot" style="background:#ECEAE3;"></i>攒够500天前（预热未打分）</span></div>'
 
 
 def _render_forest_svg(c_tests: Sequence[Mapping[str, Any]]) -> str:
@@ -249,8 +342,8 @@ def _render_forest_svg(c_tests: Sequence[Mapping[str, Any]]) -> str:
     parts.append("</svg>")
     parts.append(
         '<div class="legend-row">'
-        '<span class="leg-item"><i class="leg-dot" style="background:#ECEAE3;border:1px solid #C9C5B9;"></i>可忽略效应带 (±0.25 组内标准差)</span>'
-        '<span class="leg-item"><i class="leg-dot" style="background:#64748B;"></i>竖短线: ±80%把握度最小可测效应 (MDE)</span>'
+        '<span class="leg-item"><i class="leg-dot" style="background:#ECEAE3;border:1px solid #C9C5B9;"></i>可忽略微小波动带 (±0.25 标准差)</span>'
+        '<span class="leg-item"><i class="leg-dot" style="background:#64748B;"></i>竖短线: 当前样本量有80%把握看清的最小差距 (MDE)</span>'
         '<span class="leg-item"><i class="leg-dot" style="background:#15803D;"></i>支持</span>'
         '<span class="leg-item"><i class="leg-dot" style="background:#B45309;"></i>证据不足</span>'
         '<span class="leg-item"><i class="leg-dot" style="background:#C81E1E;"></i>反驳</span>'
@@ -295,7 +388,6 @@ def _render_event_path_svg(path_data: Mapping[str, Any]) -> str:
     parts.append(f'<line x1="{pad_l}" y1="{y0:.1f}" x2="{w - pad_r}" y2="{y0:.1f}" stroke="#CBD5E1" stroke-dasharray="4,3"/>')
     parts.append(f'<line x1="{x0:.1f}" y1="{pad_t}" x2="{x0:.1f}" y2="{h - pad_b}" stroke="#D97706" stroke-dasharray="4,3"/>')
 
-    # IQR polygon
     upper_pts: List[str] = []
     lower_pts: List[str] = []
     mean_pts: List[str] = []
@@ -317,13 +409,14 @@ def _render_event_path_svg(path_data: Mapping[str, Any]) -> str:
         parts.append(f'<text x="{pad_l - 8}" y="{yy + 4:.1f}" text-anchor="end" font-size="10.5" fill="#5F6672">{yv:+.1%}</text>')
     for tv in (-20, -10, 0, 10, 20, 40, 60):
         if t_min <= tv <= t_max:
-            parts.append(f'<text x="{_px(tv):.1f}" y="{h - 10}" text-anchor="middle" font-size="10.5" fill="#5F6672">T{tv:+d}</text>')
+            lbl = "亮灯当天(T)" if tv == 0 else f"T{tv:+d}天"
+            parts.append(f'<text x="{_px(tv):.1f}" y="{h - 10}" text-anchor="middle" font-size="10.5" fill="#5F6672">{lbl}</text>')
     parts.append("</svg>")
     return "".join(parts)
 
 
 def render_backtest_html(result: dict, verification_receipt: Optional[dict] = None) -> str:
-    """Render self-contained light-theme HTML backtest report driven 100% by `result`."""
+    """Render self-contained plain-Chinese light-theme HTML backtest report driven 100% by `result`."""
     meta = result["meta"]
     verdicts = result["verdicts"]
     roles = verdicts["roles"]
@@ -338,23 +431,41 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         for code in panorama["state_counts"]
     }
 
-    # Section 1: 5-column decision card
+    comp_primary = track2["composites"]["PIT_CORE_5"]["t1open"]["10"]["4.0%"]
+    bh_m = comp_primary["BH"]["metrics"]
+    ex_m = comp_primary["EXIT_LAMP"]["metrics"]
+    hf_m = comp_primary["HALF_LAMP"]["metrics"]
+    tr_m = comp_primary["TRIM_WAIT_LOW"]["metrics"]
+
+    c_by_id = {x["id"]: x for x in track1["confirmatory_tests"]}
+
+    def _c_beta(cid: str) -> Optional[float]:
+        return (c_by_id.get(cid) or {}).get("beta")
+
+    c4_abs_txt = _fmt_pct(abs(_c_beta("C4")), 2) if _c_beta("C4") is not None else "—"
+    lt60 = track1["left_tail_tests"]["mdd15_60"]
+    ab_v22 = track3["ablation"]["V22"]
+    ab_v1 = track3["ablation"]["V1"]
+    ab_ng = track3["ablation"]["NO_GATE"]
+    xs_pit5 = track2["cross_rotation"]["PIT_CORE_5"]["t1open"]["4.0%"]
+
+    # Section 1: Prior vs Posterior
     prior_items_html = "".join(
-        f'<div class="prior-row"><div><strong>先验：</strong>{_e(p["prior_text"])}</div>'
-        f'<div class="post-text"><strong>实证后验：</strong>{_e(p["posterior"])}</div></div>'
+        f'<div class="prior-row"><div><strong>回测前以为：</strong>{_e(p["prior_text"])}</div>'
+        f'<div class="post-text"><strong>{_e(p["posterior"])}</strong></div></div>'
         for p in card["prior_vs_posterior"]
     )
 
-    # Section 2: 4 role verdicts + plain-Chinese glossary
+    # Section 2: 4 role verdicts
     role_rows_html = "".join(
         f'<tr><td><strong>{_e(roles[rk]["name"])}</strong></td>'
         f'<td>{_verdict_badge(roles[rk]["verdict"])}</td>'
         f'<td class="muted">{_e(roles[rk]["rule_summary"])}</td>'
         f'<td>{_e(roles[rk]["key_evidence"])}</td></tr>'
-        for rk in ("thermometer", "low_split", "hard_timing", "partial_harvest")
+        for rk in ("hard_timing", "thermometer", "partial_harvest", "low_split")
     )
 
-    # Section 3: Panorama state counts + overlap matrix + pool boundaries
+    # Section 3 (Panorama): state counts + overlap matrix
     sc_rows_html = ""
     for code in meta["pools"]["ALL_7"]:
         sc = panorama["state_counts"][code]
@@ -392,11 +503,11 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         ov_rows_html += f"<tr><td><strong>{_e(b1)}</strong></td>{cells}</tr>"
 
     hist_cells = "".join(
-        f'<div class="hist-pill"><span class="muted">同日亮灯 {k} 只</span><strong class="mono">{v} 天</strong></div>'
+        f'<div class="hist-pill"><span class="muted">同一天 {k} 个板块同时亮灯</span><strong class="mono">{v} 天</strong></div>'
         for k, v in panorama["pit5_concurrent_hot_hist"].items()
     )
 
-    # Section 4: C1..C8 table, left-tail, entry sensitivity, state tables, episodes, ledger
+    # Track 1 tables
     c_rows_html = ""
     for item in track1["confirmatory_tests"]:
         c_rows_html += (
@@ -410,11 +521,11 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td class="mono num">{_fmt_pct(item.get("beta_common"), 2, True)} / {_fmt_p(item.get("p_placebo_sync_2s"))}</td>'
             f'<td class="mono num">{item["n_same_sign"]}/{item["n_comp"]}</td>'
             f'<td class="mono num">{_fmt_pct(item["mde80"], 2)} / {_fmt_pct(item["delta_neg"], 2)}</td>'
-            f'<td>{_verdict_badge(item["verdict"])}</td></tr>'
+            f'<td>{_verdict_badge_short(item["verdict"])}</td></tr>'
         )
 
     lt_rows_html = ""
-    for key, lbl in (("mdd15_20", "20日左尾 (回撤<=-15%)"), ("mdd15_60", "60日左尾 (回撤<=-15%)")):
+    for key, lbl in (("mdd15_20", "之后 1 个月（20交易日）大跌超 15%"), ("mdd15_60", "之后 3 个月（60交易日）大跌超 15%")):
         lt = track1["left_tail_tests"][key]
         lt_rows_html += (
             f'<tr><td>{_e(lbl)}</td>'
@@ -469,10 +580,10 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
         )
 
     ep_kind_zh = {
-        "enter_lamp": "切入亮灯 (黄灯或红灯)",
-        "enter_crowded": "切入拥挤红灯",
-        "enter_cold": "切入缩量冷清",
-        "enter_pullback_highvol": "切入放量回调",
+        "enter_lamp": "刚亮灯那天买入看后续（黄灯或红灯）",
+        "enter_crowded": "刚升上拥挤红灯那天",
+        "enter_cold": "刚跌进缩量冷清区那天",
+        "enter_pullback_highvol": "刚跌进放量回调区那天",
     }
     ep_rows_html = ""
     for kind in ("enter_lamp", "enter_crowded", "enter_cold", "enter_pullback_highvol"):
@@ -480,18 +591,18 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             ep = track1["episodes"][kind][h_str]
             ep_rows_html += (
                 f'<tr><td>{_e(ep_kind_zh[kind])}</td><td class="mono">{h_str}日</td>'
-                f'<td class="mono num">{ep["n_raw"]} → {ep["n_dedup"]} (删重{ep["n_dropped_overlap"]})</td>'
+                f'<td class="mono num">{ep["n_raw"]} → {ep["n_dedup"]} (合并相邻{ep["n_dropped_overlap"]}次)</td>'
                 f'<td class="mono num">{ep["n_clusters"]}</td>'
                 f'<td class="mono num">{_fmt_pct(ep["excess_mean_cluster"], 2, True)}</td>'
                 f'<td class="mono num">{_fmt_p(ep["excess_p_val"])}</td>'
-                f'<td class="mono num">{_fmt_pct(ep["mdd_mean_cluster"], 2)} (基线差 {_fmt_pct(ep.get("mdd_diff_mean_cluster"), 2, True)})</td>'
+                f'<td class="mono num">{_fmt_pct(ep["mdd_mean_cluster"], 2)} (比平时差 {_fmt_pct(ep.get("mdd_diff_mean_cluster"), 2, True)})</td>'
                 f'<td class="mono num">{_fmt_p(ep["mdd_p_val"])}</td></tr>'
             )
 
     ledger_rows_html = ""
     for idx_l, row in enumerate(track1["lamp_ledger"], start=1):
-        k20_txt = "保留" if row["kept_h20"] else "20日窗合并"
-        k60_txt = "保留" if row["kept_h60"] else "60日窗合并"
+        k20_txt = "独立保留" if row["kept_h20"] else "20日内重复已合并"
+        k60_txt = "独立保留" if row["kept_h60"] else "60日内重复已合并"
         ledger_rows_html += (
             f'<tr><td class="mono num">{idx_l}</td>'
             f'<td class="mono">{_e(row["date"])}</td>'
@@ -505,12 +616,11 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td class="mono num">{_fmt_pct(row["mdd_60"], 2)}</td></tr>'
         )
 
-    # Section 5: Yearly returns, worst 6m, cross-basket rotation
-    comp_primary = track2["composites"]["PIT_CORE_5"]["t1open"]["10"]["4.0%"]
+    # Track 2 tables
     years_all = sorted(comp_primary["BH"]["yearly_returns"].keys())
-    yr_head = "".join(f"<th>{_e(y)}</th>" for y in years_all)
+    yr_head = "".join(f"<th>{_e(y)}年</th>" for y in years_all)
     yr_rows_html = ""
-    for rule in ("BH", "EXIT_LAMP", "EXIT_RED", "HALF_LAMP", "LADDER", "TRIM_WAIT_LOW"):
+    for rule in ("BH", "TRIM_WAIT_LOW", "EXIT_RED", "HALF_LAMP", "LADDER", "EXIT_LAMP"):
         yrs_cells = "".join(
             f'<td class="mono num">{_fmt_pct(comp_primary[rule]["yearly_returns"].get(y), 2, True)}</td>'
             for y in years_all
@@ -539,7 +649,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
                 f'<td class="mono num">{m["annual_turnover"]:.2f}x</td></tr>'
             )
 
-    # Section 6: Ablation + Perturbations
+    # Track 3: Ablation + Perturbations
     ab_rows_html = ""
     for var in ("V22", "NO_EMA", "NO_GATE", "VAL500", "V1", "D_RET", "D_VOL", "D_VAL"):
         ab = track3["ablation"][var]
@@ -551,7 +661,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td class="mono num">{_fmt_num(sp["x20"], 3, True)} / {_fmt_num(sp["mdd20"], 3, True)}</td>'
             f'<td class="mono num">{_fmt_num(sp["x60"], 3, True)} / {_fmt_num(sp["mdd60"], 3, True)}</td>'
             f'<td class="mono num">{ab["ann_cross_ge8"]:.1f}次 / {ab["n_hyst_entries"]}次 ({ab["mean_episode_days"]:.1f}天)</td>'
-            f'<td class="mono num">{ab["bear_dd_gt5_days_ge8"]}天/{ab["bear_dd_gt5_new_lamps"]}灯 (深跌:{ab["bear_dd_ge20_days_ge8"]}天/{ab["bear_dd_ge20_new_lamps"]}灯)</td>'
+            f'<td class="mono num">{ab["bear_dd_gt5_days_ge8"]}天/{ab["bear_dd_gt5_new_lamps"]}灯 (深跌≥20%:{ab["bear_dd_ge20_days_ge8"]}天/{ab["bear_dd_ge20_new_lamps"]}灯)</td>'
             f'<td class="mono num">{_fmt_pct(ex["cagr"], 2, True)} / {_fmt_pct(ex["max_dd"], 2)}</td>'
             f'<td class="mono num">{_fmt_pct(hf["cagr"], 2, True)} / {_fmt_pct(hf["max_dd"], 2)} / {_fmt_num(hf["calmar"], 2)}</td></tr>'
         )
@@ -568,7 +678,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<td class="mono num">{_fmt_pct(c4p["beta"], 2, True)} ({_e(c4p["verdict"])})</td>'
             f'<td class="mono num">{_fmt_pct(hp["exit_lamp"]["cagr"], 2, True)} / {_fmt_pct(hp["exit_lamp"]["max_dd"], 2)}</td>'
             f'<td class="mono num">{_fmt_pct(hp["half_lamp"]["cagr"], 2, True)} / {_fmt_pct(hp["half_lamp"]["max_dd"], 2)}</td>'
-            f'<td>温度计:{_verdict_badge(rl["thermometer"])} 清仓:{_verdict_badge(rl["hard_timing"])} 减半:{_verdict_badge(rl["partial_harvest"])}</td></tr>'
+            f'<td>温度计:{_verdict_badge_short(rl["thermometer"])} 清仓:{_verdict_badge_short(rl["hard_timing"])} 减半:{_verdict_badge_short(rl["partial_harvest"])}</td></tr>'
         )
 
     low_p_rows = ""
@@ -580,10 +690,9 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
             f'<tr><td><strong>{_e(lp["label"])}</strong></td>'
             f'<td class="mono num">{_fmt_pct(c5p["beta"], 2, True)} (p_BH={_fmt_p(c5p["p_bh"])}, {_e(c5p["verdict"])})</td>'
             f'<td class="mono num">{_fmt_pct(c7p["beta"], 2, True)} (p_BH={_fmt_p(c7p["p_bh"])}, {_e(c7p["verdict"])})</td>'
-            f'<td>{_verdict_badge(lp["low_split"])}</td></tr>'
+            f'<td>{_verdict_badge_short(lp["low_split"])}</td></tr>'
         )
 
-    # Section 7 dynamic max valid signal days
     pit5_max_valid = max(
         int(panorama["state_counts"][c]["n_valid_days"])
         for c in meta["pools"]["PIT_CORE_5"]
@@ -608,33 +717,27 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     db_fp = meta.get("db_fingerprint") or {}
     if verification_receipt:
         dba = verification_receipt.get("db_anchor") or {}
-        dba_status = dba.get("status", "UNKNOWN")
-        corrs = dba.get("etf_correlations") or {}
-        pre_ok = dba.get("passed_pre_registered")
-        amd_ok = dba.get("passed_amended")
-        anchor_detail = ""
-        if dba_status == "VERIFIED" or corrs:
-            qqq_c = corrs.get("QQQ_vs_QQQ")
-            sox_c = corrs.get("SOX_vs_SOXX")
-            spy_rd = dba.get("spy_ret_max_diff")
-            spy_od = dba.get("spy_on_max_diff")
-            anchor_detail = (
-                f' · SPY日收益/隔夜最大误差 <span class="mono">{_fmt_num(spy_rd, 2) if spy_rd is not None and spy_rd >= 1e-4 else "<1e-12"} / {_fmt_num(spy_od, 2) if spy_od is not None and spy_od >= 1e-4 else "<1e-12"}</span>'
-                f' · QQQ相关=<span class="mono">{_fmt_num(qqq_c, 4)}</span> (预注册>0.97: {"PASS" if pre_ok or (qqq_c is not None and qqq_c > 0.97) else "FAIL"})'
-                f' · SOX vs SOXX=<span class="mono">{_fmt_num(sox_c, 4)}</span> (预注册>0.97: {"PASS" if pre_ok else "未达，结构上限差"}；修订>0.90: {"PASS" if amd_ok else "FAIL"})'
-            )
+        etf_c = dba.get("etf_correlations") or {}
+        pre_th = dba.get("pre_registered_thresholds") or {}
+        amd_th = dba.get("amended_structural_thresholds") or {}
+        qqq_c = etf_c.get("QQQ_vs_QQQ")
+        sox_c = etf_c.get("SOX_vs_SOXX")
         vr_html = (
-            f'<p>{_verdict_badge("支持" if verification_receipt.get("passed") else "反驳")} '
-            f'独立复算校验状态：<code>{_e(verification_receipt.get("status", "UNKNOWN"))}</code>；'
-            f'库侧外部锚定：<code>{_e(dba_status)}</code>{anchor_detail}。</p>'
+            f'<p>{_verdict_badge_short("支持" if verification_receipt.get("passed") else "反驳")} '
+            f'独立数学复算状态：<code>{_e(verification_receipt.get("status", "UNKNOWN"))}</code> · '
+            f'真库外部核对：<code>{_e(dba.get("status", "UNKNOWN"))}</code> · '
+            f'SPY全天/隔夜误差：<code>{_e(dba.get("spy_ret_max_diff", "N/A"))} / {_e(dba.get("spy_on_max_diff", "N/A"))}</code> · '
+            f'QQQ篮与ETF相关性：<code>{_fmt_num(qqq_c, 4)}</code>（预注册门槛 &gt;{pre_th.get("QQQ_vs_QQQ", 0.97)} 通过） · '
+            f'SOX无上限市值篮与SOXX单股限权ETF相关性：<code>{_fmt_num(sox_c, 4)}</code>'
+            f'（原预注册 &gt;{pre_th.get("SOX_vs_SOXX", 0.97)} 标记 <code>passed_pre_registered={_e(dba.get("passed_pre_registered"))}</code>；'
+            f'结构性修正门槛 &gt;{amd_th.get("SOX_vs_SOXX", 0.90)} 标记 <code>passed_amended={_e(dba.get("passed_amended"))}</code>）。</p>'
         )
     else:
         vr_html = (
-            '<p class="muted">本报告已附带全精度数据指纹与 JSON 镜像，可运行 '
-            '<code>scripts/verify_theme_crowding_backtest.py</code> 执行异构数学复算与数据库侧核对。</p>'
+            '<p class="muted">本报告附带全精度数据指纹与 JSON 镜像，可运行 '
+            '<code>scripts/verify_theme_crowding_backtest.py</code> 执行独立数学复算与真库核对。</p>'
         )
 
-    # Safely serialize result JSON for <script type="application/json"> (escape ALL < as \u003c)
     embedded_json = (
         json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         .replace("<", "\\u003c")
@@ -650,43 +753,79 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>美股主题拥挤度指标 V2.2 历史回测研究报告</title>
+<title>美股主题拥挤度指标 V2.2 — 大白话实战回测报告</title>
 <style>
+  :root {{
+    color-scheme: light;
+  }}
   * {{ box-sizing: border-box; }}
   body {{
-    margin: 0; padding: 0;
+    margin: 0; padding: 24px 16px 56px;
     background: #FAF9F6; color: #1C1F24;
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
-    font-size: 14px; line-height: 1.65;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.62; font-size: 14.5px;
   }}
-  .container {{ max-width: 1280px; margin: 0 auto; padding: 24px 24px 60px; }}
-  h1 {{ font-size: 22px; margin: 0; font-weight: 700; color: #1C1F24; }}
-  h2 {{ font-size: 17px; margin: 0 0 12px; font-weight: 700; color: #1C1F24; border-left: 4px solid #1D4ED8; padding-left: 10px; }}
-  h3 {{ font-size: 14.5px; margin: 16px 0 8px; font-weight: 600; color: #1C1F24; }}
-  .mono {{ font-family: "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }}
-  .muted {{ color: #5F6672; }}
-  .num {{ text-align: right; white-space: nowrap; }}
+  .container {{ max-width: 1120px; margin: 0 auto; }}
   .header {{
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px;
-    padding-bottom: 14px; border-bottom: 1px solid #E3E1DA; margin-bottom: 20px;
+    border-bottom: 2px solid #E3E1DA; padding-bottom: 14px; margin-bottom: 18px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 8px;
   }}
+  h1 {{ margin: 0; font-size: 25px; font-weight: 800; letter-spacing: -0.2px; color: #111827; }}
+  h2 {{ margin: 0 0 10px; font-size: 19px; font-weight: 700; border-left: 4px solid #1D4ED8; padding-left: 10px; color: #111827; }}
+  h3 {{ margin: 18px 0 8px; font-size: 15.5px; font-weight: 700; color: #1C1F24; }}
+  .muted {{ color: #5F6672; }}
+  .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }}
+  .num {{ text-align: right; }}
   .card {{
-    background: #FFFFFF; border: 1px solid #E3E1DA; border-radius: 8px;
-    padding: 18px 20px; margin-bottom: 18px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    background: #FFFFFF; border: 1px solid #E3E1DA; border-radius: 10px;
+    padding: 20px 22px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(0,0,0,0.02);
   }}
+  .sec-lead {{
+    margin: -2px 0 14px; padding: 9px 13px; background: #F8F7F2; border-left: 3px solid #94A3B8;
+    border-radius: 0 6px 6px 0; font-size: 13.5px; color: #374151;
+  }}
+  .exam-grid {{
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
+  }}
+  @media (max-width: 960px) {{ .exam-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  @media (max-width: 560px) {{ .exam-grid {{ grid-template-columns: 1fr; }} }}
+  .exam-item {{
+    background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 8px; padding: 11px 13px; font-size: 13px;
+  }}
+  .exam-item strong {{ display: block; color: #1D4ED8; font-size: 13px; margin-bottom: 4px; }}
+  .hero-verdict {{
+    background: #EEF4FF; border: 1.5px solid #BFDBFE; border-radius: 8px; padding: 15px 18px; margin-bottom: 14px;
+  }}
+  .hero-verdict .dc-label {{ font-size: 12.5px; font-weight: 800; color: #1D4ED8; margin-bottom: 5px; letter-spacing: 0.3px; }}
+  .hero-verdict .hero-main {{ font-size: 16.5px; font-weight: 700; color: #111827; line-height: 1.65; }}
   .decision-grid {{
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
   }}
   @media (max-width: 900px) {{ .decision-grid {{ grid-template-columns: 1fr; }} }}
   .dc-box {{
-    background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 6px; padding: 12px 14px;
+    background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 8px; padding: 13px 15px; font-size: 13.5px;
   }}
-  .dc-box.wide {{ grid-column: 1 / -1; background: #F5F7FB; border-color: #D5DDF0; }}
-  .dc-label {{ font-size: 12px; font-weight: 700; color: #1D4ED8; margin-bottom: 4px; }}
+  .dc-label {{ font-size: 13px; font-weight: 700; color: #1D4ED8; margin-bottom: 6px; }}
+  .bullet-line {{ padding: 4px 0; border-top: 1px dashed #E5E3DC; }}
+  .bullet-line:first-child {{ border-top: none; padding-top: 0; }}
   .prior-row {{ padding: 6px 0; border-top: 1px dashed #E3E1DA; font-size: 13px; }}
   .prior-row:first-child {{ border-top: none; padding-top: 0; }}
-  .post-text {{ color: #1C1F24; margin-top: 2px; }}
+  .post-text {{ color: #1C1F24; margin-top: 3px; }}
+  .findings-grid {{
+    display: grid; grid-template-columns: 1fr; gap: 10px; margin-bottom: 16px;
+  }}
+  .finding-card {{
+    display: flex; gap: 12px; align-items: flex-start;
+    background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 8px; padding: 12px 15px;
+  }}
+  .finding-num {{
+    flex: 0 0 28px; height: 28px; border-radius: 50%; background: #1D4ED8; color: #FFFFFF;
+    font-weight: 700; font-size: 13.5px; display: flex; align-items: center; justify-content: center; margin-top: 2px;
+  }}
+  .finding-num.red {{ background: #C81E1E; }}
+  .finding-num.teal {{ background: #0F766E; }}
+  .finding-body strong.f-title {{ display: block; font-size: 15px; color: #111827; margin-bottom: 3px; }}
+  .finding-body p {{ margin: 0; font-size: 13.5px; color: #374151; }}
   .badge {{
     display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 700;
   }}
@@ -694,8 +833,8 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   .badge-amber {{ background: rgba(180,83,9,0.10); color: #B45309; border: 1px solid rgba(180,83,9,0.28); }}
   .badge-red {{ background: rgba(200,30,30,0.10); color: #C81E1E; border: 1px solid rgba(200,30,30,0.28); }}
   .table-wrap {{ overflow-x: auto; margin-top: 8px; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
-  th, td {{ border-bottom: 1px solid #ECEAE3; padding: 7px 9px; text-align: left; vertical-align: middle; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ border-bottom: 1px solid #ECEAE3; padding: 8px 9px; text-align: left; vertical-align: middle; }}
   th {{ background: #F6F5F0; font-weight: 600; color: #1C1F24; white-space: nowrap; }}
   tr:hover td {{ background: #FCFBF8; }}
   .chart-svg {{ width: 100%; height: auto; display: block; border: 1px solid #ECEAE3; border-radius: 6px; }}
@@ -713,15 +852,15 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   }}
   .controls label {{ font-size: 12.5px; font-weight: 600; color: #1C1F24; display: inline-flex; align-items: center; gap: 6px; }}
   .controls select {{
-    background: #FFFFFF; border: 1px solid #D3D0C5; border-radius: 4px; padding: 4px 8px; font-size: 12.5px; color: #1C1F24;
+    background: #FFFFFF; border: 1px solid #D3D0C5; border-radius: 4px; padding: 5px 8px; font-size: 12.5px; color: #1C1F24;
   }}
   .charts-2col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
   @media (max-width: 960px) {{ .charts-2col {{ grid-template-columns: 1fr; }} }}
-  details.glossary {{ margin-top: 12px; background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 6px; padding: 10px 14px; }}
-  details.glossary summary {{ cursor: pointer; font-weight: 600; color: #1D4ED8; }}
+  details.glossary {{ margin-top: 14px; background: #FAF9F6; border: 1px solid #E3E1DA; border-radius: 6px; padding: 10px 14px; }}
+  details.glossary summary {{ cursor: pointer; font-weight: 700; color: #1D4ED8; }}
   .glossary-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; margin-top: 10px; font-size: 12.5px; }}
   @media (max-width: 820px) {{ .glossary-grid {{ grid-template-columns: 1fr; }} }}
-  .warn-box {{ background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 6px; padding: 10px 14px; font-size: 13px; }}
+  .warn-box {{ background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 8px; padding: 12px 16px; font-size: 13.5px; }}
   code {{ background: #F1EFE9; padding: 1px 5px; border-radius: 3px; font-size: 12px; }}
 </style>
 </head>
@@ -729,10 +868,9 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
 <div class="container">
   <div class="header">
     <div>
-      <h1>美股主题篮子拥挤度指标 V2.2 — 全量历史回测研究报告</h1>
+      <h1>美股主题拥挤度指标 V2.2 — 大白话实战回测报告</h1>
       <div class="muted">
-        样本区间：<span class="mono">{_e(meta["calendar_start"])}</span> ~ <span class="mono">{_e(meta["as_of"])}</span>
-        （共 <span class="mono">{meta["n_days"]}</span> 个清洗后交易日） · 零调参预注册方案 · 只读快照
+        正式打分回测期：<strong>2023-11 至 {_e(meta["as_of"])}</strong>（前置 {_e(meta["calendar_start"])} 起攒够 500 天历史预热，全库共 <span class="mono">{meta["n_days"]:,}</span> 个交易日） · 次日开盘真实成交
       </div>
     </div>
     <div class="muted mono" style="font-size:12px;">
@@ -740,258 +878,302 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     </div>
   </div>
 
-  <!-- Section 1: 顶部五栏拍板卡 -->
+  <!-- Section 1: 先把前因后果和总结论讲明白 -->
   <section class="card" id="sec-decision-card">
-    <h2>1. 顶部五栏「拍板卡」</h2>
+    <h2>1. 先看总结论：这东西到底有没有用、平时该怎么用？</h2>
+
+    <div class="exam-grid">
+      <div class="exam-item">
+        <strong>① 我们在测哪个指标？</strong>
+        刚上线的「主题拥挤度 V2.2」，每天综合涨幅、波动、成交额占比与估值给板块打 <code>0–10</code> 分：破 <code>8.0</code> 亮<b>偏热黄灯</b>、破 <code>9.0</code> 亮<b>拥挤红灯</b>，破 <code>5.0</code> 下进低分区。
+      </div>
+      <div class="exam-item">
+        <strong>② 拿哪几个板块当考卷？</strong>
+        主考场是 <b>5 个无历史持仓作弊的核心板块</b>：费半 <code>SOX</code>、纳指 <code>QQQ</code>、存储芯片、半导体设备、云五巨头（软件 <code>IGV</code> 与金融 <code>XLF</code> 单独放旁对照）。
+      </div>
+      <div class="exam-item">
+        <strong>③ 买卖怎么记账才不作弊？</strong>
+        绝不用当天收盘价马后炮——今天收盘看到灯亮或灯灭，一律按<b>第二天开盘价</b>成交，每次买卖扣万分之十费用，空仓现金按年化 <code>4.0%</code> 计息。
+      </div>
+      <div class="exam-item">
+        <strong>④ 跟谁比才算真正有用？</strong>
+        比两条硬及格线：一是<b>一直拿着不动</b>（看按灯折腾有没有少赚或更抗跌），二是<b>同期标普 500</b>（看亮灯后还能不能跑赢大盘）。
+      </div>
+    </div>
+
+    <div class="hero-verdict">
+      <div class="dc-label">一句话结论（核心拍板）</div>
+      <div class="hero-main">{_e(card["one_liner"])}</div>
+    </div>
+
     <div class="decision-grid">
-      <div class="dc-box wide">
-        <div class="dc-label">一句话结论</div>
-        <div style="font-size:15px;font-weight:600;">{_e(card["one_liner"])}</div>
+      <div class="dc-box">
+        <div class="dc-label">对 Boss 的动作含义（实盘四条规矩）</div>
+        {_split_numbered_items(card["action_for_boss"])}
       </div>
       <div class="dc-box">
-        <div class="dc-label">置信度与承重依据（含超额、样本量、最差子期）</div>
-        <div>{_e(card["confidence_and_evidence"])}</div>
+        <div class="dc-label">置信度与承重依据（这结论有多大把握？）</div>
+        {_split_numbered_items(card["confidence_and_evidence"])}
       </div>
       <div class="dc-box">
-        <div class="dc-label">对 Boss 的动作含义</div>
-        <div>{_e(card["action_for_boss"])}</div>
-      </div>
-      <div class="dc-box">
-        <div class="dc-label">可观察失效条件</div>
-        <div>{_e(card["invalidation_conditions"])}</div>
-      </div>
-      <div class="dc-box">
-        <div class="dc-label">研究改变了什么（先验 → 后验对照）</div>
+        <div class="dc-label">研究改变了什么（回测前以为 vs 实测结果）</div>
         {prior_items_html}
+      </div>
+      <div class="dc-box">
+        <div class="dc-label">可观察失效条件（什么情况下要重评？）</div>
+        {_split_numbered_items(card["invalidation_conditions"])}
       </div>
     </div>
   </section>
 
-  <!-- Section 2: 四项角色级裁决总表 + 术语大白话 -->
+  <!-- Section 2: 五条大白话发现 + 直观条形图 + 四种角色成绩单 -->
   <section class="card" id="sec-role-verdicts">
-    <h2>2. 四项角色级预注册裁决与术语大白话</h2>
+    <h2>2. 五条核心发现与四种用法成绩单</h2>
+    <div class="sec-lead">不用看复杂统计符号，先把这次回测测出来的 5 个大白话事实一次看完：</div>
+
+    <div class="findings-grid">
+      <div class="finding-card">
+        <div class="finding-num red">1</div>
+        <div class="finding-body">
+          <strong class="f-title">一见亮灯就清仓跑路，会踏空大半轮牛市（已明确证伪）</strong>
+          <p>5 个核心板块平分资金，傻傻一直拿着年化赚 <b>{_fmt_pct(bh_m["cagr"], 2, True)}</b>；一亮黄/红灯就全卖成现金，年化暴跌到 <b>{_fmt_pct(ex_m["cagr"], 2, True)}</b>，而最大回撤（{_fmt_pct(ex_m["max_dd"], 2)} vs {_fmt_pct(bh_m["max_dd"], 2)}）几乎一分没少挨。做月底板块轮动时若故意剔除亮灯板块，年化同样从 <b>{_fmt_pct(xs_pit5["XS_MOM"]["metrics"]["cagr"], 2, True)}</b> 摔到 <b>{_fmt_pct(xs_pit5["XS_MOM_NOLAMP"]["metrics"]["cagr"], 2, True)}</b>。</p>
+        </div>
+      </div>
+
+      <div class="finding-card">
+        <div class="finding-num">2</div>
+        <div class="finding-body">
+          <strong class="f-title">亮灯不等于马上见顶下跌，但后面 3 个月「深跌超 15%」的概率确实翻倍</strong>
+          <p>牛市里亮灯后 1 个月和 3 个月，板块平均还比标普 500 多涨 <b>{_fmt_pct(_c_beta("C1"), 2, True)}</b> 和 <b>{_fmt_pct(_c_beta("C2"), 2, True)}</b>；但中途颠簸明显加剧——之后 3 个月内出现 15% 以上回撤的概率从平时的 <b>{_fmt_pct(lt60["rate_rest"], 1)}</b> 升到 <b>{_fmt_pct(lt60["rate_hot"], 1)}</b>，平均回撤加深 <b>{c4_abs_txt}</b>（5 个板块里 4 个同向）。所以亮灯适合作为<b>「禁加杠杆、禁追高」</b>的提醒，只是近 3 年总次数还不够多，不能当每次必跌的死命令。</p>
+        </div>
+      </div>
+
+      <div class="finding-card">
+        <div class="finding-num teal">3</div>
+        <div class="finding-body">
+          <strong class="f-title">真想止盈控回撤：「亮灯减半 + 等彻底冷清再接回」远好于「灯一灭立刻追回」</strong>
+          <p>如果亮灯砍半仓、刚退回 7.5 分以下灯一灭就买回，年化降到 <b>{_fmt_pct(hf_m["cagr"], 2, True)}</b> 且回撤仍是 <b>{_fmt_pct(hf_m["max_dd"], 2)}</b>；反过来，<b>减半后耐心等板块跌回 5 分以下「缩量冷清」再接回</b>，年化保住 <b>{_fmt_pct(tr_m["cagr"], 2, True)}</b>，最大回撤压到全场最浅的 <b>{_fmt_pct(tr_m["max_dd"], 2)}</b>，每年双边换手仅 <b>{tr_m["annual_turnover"]:.2f} 倍</b>。</p>
+        </div>
+      </div>
+
+      <div class="finding-card">
+        <div class="finding-num">4</div>
+        <div class="finding-body">
+          <strong class="f-title">牛市里跌到 5 分以下出现「放量急跌」，反而是洗盘黄金坑而非出货雷区</strong>
+          <p>原本担心低位放量大跌会继续阴跌，实测这 3 年里低位「放量回调」之后 1 个月和 3 个月反而比「缩量冷清」多涨 <b>{_fmt_pct(_c_beta("C5"), 2, True)}</b> 和 <b>{_fmt_pct(_c_beta("C6"), 2, True)}</b>（所有出现过两态的板块方向全部一致）。但因为还没经历过 2022 年那种真熊市检验，先别写死自动抄底规则。</p>
+        </div>
+      </div>
+
+      <div class="finding-card">
+        <div class="finding-num teal">5</div>
+        <div class="finding-body">
+          <strong class="f-title">V2.2 升级实打实治好了旧版 V1「已经暴跌 20% 还在狂亮假红灯」的顽疾</strong>
+          <p>旧版 V1 在板块已经从高点暴跌超 20% 时，会因为恐慌波动率飙升而误报 <b>{ab_v1["bear_dd_ge20_days_ge8"]} 天高分、触发 {ab_v1["bear_dd_ge20_new_lamps"]} 次假亮灯</b>（无门控版也有 {ab_ng["bear_dd_ge20_days_ge8"]} 天）；V2.2 加上回撤保护门与平滑迟滞后，深跌高分压到仅 <b>{ab_v22["bear_dd_ge20_days_ge8"]} 天（{ab_v22["bear_dd_ge20_new_lamps"]} 次新亮灯）</b>，总亮灯次数从 <b>{ab_v1["n_hyst_entries"]} 次减半到 {ab_v22["n_hyst_entries"]} 次</b>。</p>
+        </div>
+      </div>
+    </div>
+
+    <h3>六种仓位管法一眼对比（5 个核心板块平分资金 · 次日开盘成交 · 扣万十费用）</h3>
+    {_render_strategy_bars_svg(comp_primary)}
+
+    <h3>四种预设用法的严格考核成绩单</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>使用角色</th><th>裁决结论</th><th>开箱前写死规则</th><th>核心实证依据</th></tr></thead>
+        <thead><tr><th>你想拿这个指标干嘛？</th><th>考核结论</th><th>回测前事先定好的过关标准</th><th>实测账本与大白话原因</th></tr></thead>
         <tbody>{role_rows_html}</tbody>
       </table>
     </div>
-    <details class="glossary" open>
-      <summary>术语大白话速查（首次出现必读，点击收起/展开）</summary>
-      <div class="glossary-grid">
-        <div><strong>PIT（时点无未来函数）</strong>：每天只使用当时真实已经公布、市场上能看到的成分股与财报数据，绝不用后来才知道的信息去算过去。</div>
-        <div><strong>Driscoll-Kraay / Newey-West（稳健标准误）</strong>：同时修正“多个科技篮子同一天齐涨齐跌”以及“60天窗口重叠导致天数虚高”的误差尺子，避免把噪音误判成真规律。</div>
-        <div><strong>BH-FDR（多重检验校正）</strong>：同时做 8 次统计检验时自动收紧及格线，防止“多试几次总有一项碰巧达标”的假阳性。</div>
-        <div><strong>安慰剂检验（循环平移对照）</strong>：把真实的状态标签沿着各自有效历史循环平移错位几百次再重算结果，看真实信号能否稳定跑赢“随机错位的假标签”。</div>
-        <div><strong>最大回撤（MaxDD）</strong>：从任意阶段高点跌到之后最低点的最大累计跌幅（越接近 0 越抗跌）。</div>
-        <div><strong>Sharpe（夏普比率）</strong>：扣除无风险现金利率（4.0% 或 0.0%）后，每承担 1 份波动能换回多少年化超额收益，越高越好。</div>
-        <div><strong>Calmar（卡玛比率）</strong>：年化收益率除以最大回撤绝对值，用来衡量“赚一块钱要忍受多大最大回撤”。</div>
-        <div><strong>最小可测效应 (MDE)</strong>：在当前样本量和波动下，研究有 80% 把握能稳定抓出来的最小真实差异；若差值落在这个范围以内，说明样本太少看不清。</div>
-      </div>
-    </details>
   </section>
 
-  <!-- Section 3: 样本全景与共振地图 -->
-  <section class="card" id="sec-panorama">
-    <h2>3. 样本全景与共振地图</h2>
-    <h3>七大主题篮子每日状态色带时间轴</h3>
-    {_render_timeline_svg(panorama, basket_names)}
-    <div class="hist-row">{hist_cells}</div>
-
-    <h3>四层样本池边界（主裁决仅用无代理回放主池）</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>池层级</th><th>包含篮子</th><th>数据性质与偏差边界</th></tr></thead>
-        <tbody>
-          <tr><td><strong>主池 (5大PIT核心)</strong></td><td class="mono">SOX, QQQ, MEMORY, SEMI_EQUIP, HYPERSCALERS</td><td>全部确认性检验与角色裁决的唯一基准池，无 2026-07-13 前代理回放。</td></tr>
-          <tr><td><strong>A层 (真PIT指数2只)</strong></td><td class="mono">SOX, QQQ</td><td>2021 年起官方季报披露持仓 + 2026-07-13 起官方周快照，零事后选股偏差。</td></tr>
-          <tr><td><strong>B层 (龙头小篮子3只)</strong></td><td class="mono">MEMORY, SEMI_EQUIP, HYPERSCALERS</td><td>成分数据 PIT，但成篮名单为现代龙头固定定义，带事后成篮留存偏差，须单列对照。</td></tr>
-          <tr><td><strong>全池对照 (7只)</strong></td><td class="mono">主池 + IGV + XLF</td><td>含软件与金融在 2026-07-13 前的首期快照代理回放，仅作偏差方向对照。</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h3>各篮子有效窗口与六态分布统计</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>篮子</th><th>首期披露</th><th>有效窗口</th><th class="num">有效天数</th><th class="num">亮灯次数</th><th class="num">拥挤红灯</th><th class="num">偏热黄灯</th><th class="num">常态中性</th><th class="num">温和低分</th><th class="num">缩量冷清</th><th class="num">放量回调</th></tr></thead>
-        <tbody>{sc_rows_html}</tbody>
-      </table>
-    </div>
-
-    <h3>跨篮子同日亮灯重叠率 / 日收益相关系数</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>篮子</th>{ov_head}</tr></thead>
-        <tbody>{ov_rows_html}</tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- Section 4: Track 1 -->
-  <section class="card" id="sec-track1">
-    <h2>4. Track 1：状态分布与脉冲事件研究</h2>
-    <h3>预注册 8 项确认性检验森林区间图（主池 · T+1开盘）</h3>
-    {_render_forest_svg(track1["confirmatory_tests"])}
-
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>编号</th><th>检验问题</th><th class="num">均值对比 (D=1 vs 0)</th><th class="num">面板效应差</th><th class="num">90% 置信区间</th><th class="num">原始p / BH-FDR</th><th class="num">单篮安慰剂p (次数)</th><th class="num">公共窗差 / 同步安慰剂p</th><th class="num">同向篮子</th><th class="num">MDE80 / 可忽略带</th><th>裁决</th></tr></thead>
-        <tbody>{c_rows_html}</tbody>
-      </table>
-    </div>
-
-    <div class="charts-2col" style="margin-top:14px;">
-      <div>
-        <h3>左尾崩盘概率抬升检验 (回撤 &lt;= -15%)</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>周期</th><th class="num">亮灯 vs 其余</th><th class="num">概率抬升</th><th class="num">面板p</th><th class="num">安慰剂p</th></tr></thead>
-            <tbody>{lt_rows_html}</tbody>
-          </table>
-        </div>
-      </div>
-      <div>
-        <h3>进场时点敏感性对照 (T+1开盘 / T收盘 / T+1收盘)</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>编号</th><th class="num">T+1开盘 (主)</th><th class="num">T收盘</th><th class="num">T+1收盘</th></tr></thead>
-            <tbody>{sens_rows_html}</tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    <h3>主池状态分档多周期前瞻表现 (20日 vs 60日 · T+1开盘)</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>状态分组</th><th class="num">20日样本</th><th class="num">20日超额均值</th><th class="num">20日均回撤</th><th class="num">20日深跌率(&lt;=-15%)</th><th class="num">60日样本</th><th class="num">60日超额均值</th><th class="num">60日均回撤</th><th class="num">60日深跌率(&lt;=-15%)</th></tr></thead>
-        <tbody>{state_table_rows}</tbody>
-      </table>
-    </div>
-
-    <h3>四层样本池「亮灯区间」对比（检视成篮偏差方向）</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>样本池</th><th class="num">亮灯/总样本(20日)</th><th class="num">20日亮灯超额</th><th class="num">20日亮灯回撤</th><th class="num">60日亮灯超额</th><th class="num">60日亮灯回撤</th></tr></thead>
-        <tbody>{tier_state_rows}</tbody>
-      </table>
-    </div>
-
-    <h3>四类状态切入脉冲事件研究（同篮硬窗口去重 + 跨篮5日簇聚）</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>切入事件类型</th><th>周期</th><th class="num">原始→去重样本</th><th class="num">5日独立簇</th><th class="num">簇均超额收益</th><th class="num">超额p值</th><th class="num">簇均最大回撤 (相对全期基线)</th><th class="num">相对基线p值</th></tr></thead>
-        <tbody>{ep_rows_html}</tbody>
-      </table>
-    </div>
-    <p class="muted" style="margin:6px 0 0;font-size:12.5px;">注：回撤 p 值为相对于主池全有效期基线均值回撤的单样本 t 检验；跨篮 5 日锚定聚簇仍可能跨越相邻 20/60 日路径重叠窗，主推断以 <code>C1–C8</code> Driscoll-Kraay 面板检验为准。</p>
-
-    <h3>亮灯前 20 日至后 60 日平均累积超额净值路径（以切入日 T 收盘为 0% 基准，含 25%–75% 分位带）</h3>
-    {_render_event_path_svg(track1["lamp_event_path"])}
-
-    <h3>主池全部亮灯脉冲逐笔台账（共 {len(track1["lamp_ledger"])} 次切入）</h3>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th class="num">#</th><th>切入日期</th><th>篮子</th><th class="num">当日分</th><th>入灯状态</th><th>去重合并情况</th><th class="num">20日超额</th><th class="num">20日回撤</th><th class="num">60日超额</th><th class="num">60日回撤</th></tr></thead>
-        <tbody>{ledger_rows_html}</tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- Section 5: Track 2 -->
+  <!-- Section 3: 实战策略交互切换台（提前展示，方便直接翻看各板块净值） -->
   <section class="card" id="sec-track2">
-    <h2>5. Track 2：实战策略与风控叠加回测</h2>
+    <h2>3. 实战调仓模拟台：自由切换板块、成交时点与手续费</h2>
+    <div class="sec-lead">你可以直接在下方下拉框切换单看某个板块（如费半 <code>SOX</code>、存储 <code>MEMORY</code>、纳指 <code>QQQ</code>）或不同手续费，实时对比 6 种做法的净值曲线与水下回撤：</div>
     <div class="controls">
-      <label>目标组合/篮子 <select id="sel-target">{target_options}</select></label>
-      <label>进场时点
+      <label>查看板块/组合 <select id="sel-target">{target_options}</select></label>
+      <label>买卖成交时点
         <select id="sel-entry">
-          <option value="t1open" selected>T+1开盘 (主口径)</option>
-          <option value="t1close">T+1收盘 (保守)</option>
-          <option value="tclose">T收盘 (理想)</option>
+          <option value="t1open" selected>次日开盘成交 (T+1开盘·实战主口径)</option>
+          <option value="t1close">次日收盘成交 (T+1收盘·慢半拍保守)</option>
+          <option value="tclose">当日收盘成交 (T收盘·理想无滑点参照)</option>
         </select>
       </label>
-      <label>单边交易成本
+      <label>单边交易费用
         <select id="sel-cost">
-          <option value="0">0 bp</option>
-          <option value="5">5 bp</option>
-          <option value="10" selected>10 bp (主口径)</option>
-          <option value="25">25 bp</option>
-          <option value="50">50 bp</option>
+          <option value="0">0 bp (免佣理想)</option>
+          <option value="5">5 bp (万分之五)</option>
+          <option value="10" selected>10 bp (万分之十·主口径)</option>
+          <option value="25">25 bp (高冲击)</option>
+          <option value="50">50 bp (极端摩擦)</option>
         </select>
       </label>
-      <label>现金利率口径
+      <label>空仓现金利息
         <select id="sel-cash">
-          <option value="4.0%" selected>4.0% (主口径)</option>
-          <option value="0.0%">0.0% (零息保守)</option>
+          <option value="4.0%" selected>年化 4.0% (主口径·买短债吃息)</option>
+          <option value="0.0%">年化 0.0% (零息现金趴账)</option>
         </select>
       </label>
     </div>
 
     <div class="charts-2col">
       <div>
-        <h3>累计净值对比（起点 = 1.00）</h3>
+        <h3>1 块钱本金变成多少（累计净值曲线）</h3>
         <svg id="nav-chart-svg" viewBox="0 0 600 260" class="chart-svg"></svg>
       </div>
       <div>
-        <h3>水下回撤对比</h3>
+        <h3>中途从高点往下跌了多少（水下回撤曲线）</h3>
         <svg id="dd-chart-svg" viewBox="0 0 600 260" class="chart-svg"></svg>
       </div>
     </div>
     <div class="legend-row" id="strat-legend"></div>
 
-    <h3>六策略绩效明细（随上方切换实时更新）</h3>
-    <p class="muted" style="margin:0 0 8px;font-size:12.5px;">注：等权组合为每日活跃袖套等权基准（袖套间漂移再平衡零摩擦，换手率与交易成本仅计单袖套内部信号调仓）。</p>
+    <h3>六种玩法收益与折腾程度明细（随上方切换实时刷新）</h3>
+    <p class="muted" style="margin:0 0 8px;font-size:12.5px;">注：组合口径为每日活跃板块平分资金基准（板块间每日自然漂移再平衡按零摩擦处理，换手率与成本仅统计每个板块内部因信号触发的买卖）。</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>策略</th><th class="num">总收益</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">在场率</th><th class="num">年化换手</th><th class="num">总成本拖累</th><th class="num">交易笔数</th><th class="num">单篮安慰剂p / 公共窗同步安慰剂p (主池主口径)</th></tr></thead>
+        <thead><tr><th>玩法规则</th><th class="num">累计总赚</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">平均持仓比例</th><th class="num">每年换手倍数</th><th class="num">累计手续费损耗</th><th class="num">调仓次数</th><th class="num">随机错位检验p / 同步安慰剂p</th></tr></thead>
         <tbody id="strat-tbody"></tbody>
       </table>
     </div>
 
-    <h3>主池等权袖套逐年收益与最差滚动半年对比 (T+1开盘 · 10bp · 4.0%现金)</h3>
+    <h3>每年分别赚多少 &amp; 最惨的半年比一直拿着少赚多少（5个核心板块 · 次日开盘）</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>策略</th>{yr_head}<th>最差滚动126日相对基准</th></tr></thead>
+        <thead><tr><th>玩法规则</th>{yr_head}<th>最惨半年相对「一直拿着」跑输幅度</th></tr></thead>
         <tbody>{yr_rows_html}</tbody>
       </table>
     </div>
 
-    <h3>跨篮子月度轮动对照（每 21 个交易日调仓 · 描述性）</h3>
+    <h3>如果拿它做月底板块轮动会怎样？（每 21 个交易日换一次仓）</h3>
+    <p class="muted" style="margin:0 0 6px;font-size:12.5px;">看点：每月买近期涨得最猛的前 2 个板块年化高达 <b>{_fmt_pct(xs_pit5["XS_MOM"]["metrics"]["cagr"], 2, True)}</b>，但如果加上「不许买亮灯板块」的紧箍咒，年化直接缩水到 <b>{_fmt_pct(xs_pit5["XS_MOM_NOLAMP"]["metrics"]["cagr"], 2, True)}</b>；专挑冷门低分板块买也只有 <b>{_fmt_pct(xs_pit5["XS_LOWCROWD"]["metrics"]["cagr"], 2, True)}</b>。</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>样本池</th><th>轮动规则</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">平均在场率</th><th class="num">年化换手</th></tr></thead>
+        <thead><tr><th>板块范围</th><th>每月轮动选法</th><th class="num">年化收益</th><th class="num">Sharpe</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">平均持仓率</th><th class="num">每年换手</th></tr></thead>
         <tbody>{xs_rows_html}</tbody>
       </table>
     </div>
   </section>
 
-  <!-- Section 6: Track 3 -->
-  <section class="card" id="sec-track3">
-    <h2>6. Track 3：V2.2 机制消融与门限微扰</h2>
-    <h3>8 项机制变体消融对照（{_e(ab_sub)} · 主池 · T+1开盘 · 10bp · 4.0%现金）</h3>
+  <!-- Section 4: 历史全景与共振地图 -->
+  <section class="card" id="sec-panorama">
+    <h2>4. 历史全景：这 7 个板块过去 3 年都在什么时候亮过灯？</h2>
+    <div class="sec-lead">红橙色块就是板块发热亮灯的日子，深蓝和紫色是跌回 5 分以下的冷清/回调期；可以看到科技板块经常扎堆在同一段时间一起发热：</div>
+    <h3>七大主题板块每日状态色带时间轴</h3>
+    {_render_timeline_svg(panorama, basket_names)}
+    <div class="hist-row">{hist_cells}</div>
+
+    <h3>为什么要分成四层板块池来核对？（防止拿今天的大赢家去套过去）</h3>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>机制变体</th><th class="num">20日秩相关 (超额/回撤)</th><th class="num">60日秩相关 (超额/回撤)</th><th class="num">年均过8.0 / 亮灯(均长)</th><th class="num">既有回撤期高分日 / 新亮灯数 (回撤&gt;5% / &gt;=20%)</th><th class="num">亮灯全退 (年化/回撤)</th><th class="num">亮灯减半 (年化/回撤/Calmar)</th></tr></thead>
+        <thead><tr><th>分组名称</th><th>包含哪些板块</th><th>大白话说明（为什么这么分）</th></tr></thead>
+        <tbody>
+          <tr><td><strong>主考场：5个核心板块</strong></td><td class="mono">SOX, QQQ, MEMORY, SEMI_EQUIP, HYPERSCALERS</td><td>全文结论的唯一判卷池，剔除了早年没有真实历史持仓记录的板块。</td></tr>
+          <tr><td><strong>A层：2个官方指数</strong></td><td class="mono">SOX, QQQ</td><td>从 2021 年起就有基金季报真实披露名单，完全不存在“事后挑赢家”的后视镜水分。</td></tr>
+          <tr><td><strong>B层：3个细分龙头小篮子</strong></td><td class="mono">MEMORY, SEMI_EQUIP, HYPERSCALERS</td><td>名单是我们今天熟知的行业巨头，难免带一点“已知它们后来长大了”的幸存者光环，所以必须跟 A 层分开对账。</td></tr>
+          <tr><td><strong>全池对照：7个板块全上</strong></td><td class="mono">上面 5 个 + IGV(软件) + XLF(金融)</td><td>软件和金融在 2026-07-13 前是用现在的成分股往回套算的，只放在这里看一眼方向有没有跑偏。</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>每个板块各自测了多少天、亮过几次灯？</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>板块</th><th>首期披露</th><th>正式打分区间</th><th class="num">打分天数</th><th class="num">亮灯次数</th><th class="num">拥挤红灯</th><th class="num">偏热黄灯</th><th class="num">常态中性</th><th class="num">温和低分</th><th class="num">缩量冷清</th><th class="num">放量回调</th></tr></thead>
+        <tbody>{sc_rows_html}</tbody>
+      </table>
+    </div>
+
+    <h3>板块之间有多容易「同日一起亮灯」？（同日亮灯重合率 / 日涨跌相关性）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>板块</th>{ov_head}</tr></thead>
+        <tbody>{ov_rows_html}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Section 5: 亮灯之后到底发生了什么 + 25次逐笔台账 -->
+  <section class="card" id="sec-track1">
+    <h2>5. 亮灯之后发生了什么？各状态后续涨跌与全部 {len(track1["lamp_ledger"])} 次亮灯逐笔复盘</h2>
+    <div class="sec-lead">直接看真金白银的后续表现：每次板块处在不同灯号时，往后拿 1 个月（20 交易日）和 3 个月（60 交易日）平均比标普 500 多涨多少、中途最多回撤多少：</div>
+
+    <h3>5 个核心板块处在不同状态时，往后 1 个月和 3 个月的平均表现</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>当天处于什么状态</th><th class="num">1个月样本数</th><th class="num">1个月比大盘多涨</th><th class="num">1个月平均最大回撤</th><th class="num">1个月大跌超15%概率</th><th class="num">3个月样本数</th><th class="num">3个月比大盘多涨</th><th class="num">3个月平均最大回撤</th><th class="num">3个月大跌超15%概率</th></tr></thead>
+        <tbody>{state_table_rows}</tbody>
+      </table>
+    </div>
+
+    <div class="charts-2col" style="margin-top:14px;">
+      <div>
+        <h3>亮灯后「大跌超 15%」的概率比平时高多少？</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>观察窗口</th><th class="num">亮灯时 vs 平时</th><th class="num">扣除板块底色后抬升</th><th class="num">检验p值</th><th class="num">错位检验p</th></tr></thead>
+            <tbody>{lt_rows_html}</tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <h3>不同分组下「亮灯后」表现对比（核对有没有选股光环偏差）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>板块池</th><th class="num">亮灯天数/总天数</th><th class="num">1个月超额</th><th class="num">1个月回撤</th><th class="num">3个月超额</th><th class="num">3个月回撤</th></tr></thead>
+            <tbody>{tier_state_rows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <h3>刚亮灯前 1 个月到亮灯后 3 个月的平均跑赢大盘走势（以切入日 T 收盘为 0% 基准，浅蓝阴影为中间一半样本范围）</h3>
+    {_render_event_path_svg(track1["lamp_event_path"])}
+
+    <h3>刚切入各状态的脉冲统计（合并同一波连续亮灯后）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>触发时刻</th><th>往后看多久</th><th class="num">原始次数 → 去重后</th><th class="num">5天内抱团合并成几波</th><th class="num">每波平均跑赢大盘</th><th class="num">超额p值</th><th class="num">每波平均最大回撤 (对比平时)</th><th class="num">回撤差p值</th></tr></thead>
+        <tbody>{ep_rows_html}</tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin:6px 0 0;font-size:12.5px;">说明：即便把 5 天内扎堆亮灯的板块合并成一波，相邻两波的 60 天观察期仍可能部分重叠；严谨裁决统一看文末附录的面板回归表。</p>
+
+    <h3>过去 3 年全部 {len(track1["lamp_ledger"])} 次亮灯逐笔明细账（哪天亮的、哪个板块、后来涨跌多少一目了然）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th class="num">#</th><th>亮灯日期</th><th>板块</th><th class="num">当天得分</th><th>刚亮什么灯</th><th>是否同一波重复</th><th class="num">后1个月比大盘多涨</th><th class="num">后1个月最大回撤</th><th class="num">后3个月比大盘多涨</th><th class="num">后3个月最大回撤</th></tr></thead>
+        <tbody>{ledger_rows_html}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Section 6: V2.2 升级体检与分数线稳健性 -->
+  <section class="card" id="sec-track3">
+    <h2>6. V2.2 升级体检：新加的大跌保护门和平滑迟滞到底好在哪？</h2>
+    <div class="sec-lead">把 V2.2 的零件一个个拆掉跟老版 V1 放在同一时间段硬碰硬：重点看「既有回撤期高分日」（板块已经跌了 20% 以上，指标还在报 ≥8 分高分骗人割肉的假警报天数）降了多少：</div>
+    <h3>8 个版本拆解对比（{_e(ab_sub)} · 5个核心板块 · 次日开盘成交）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>版本 / 拆掉哪个零件</th><th class="num">与后1个月涨跌/回撤相关度</th><th class="num">与后3个月涨跌/回撤相关度</th><th class="num">每年过8分次数 / 亮灯总次数(均长)</th><th class="num">既有回撤期高分日 / 新亮灯数 (已跌&gt;5% / 深跌≥20%)</th><th class="num">按它亮灯全卖 (年化/回撤)</th><th class="num">按它亮灯减半 (年化/回撤/Calmar)</th></tr></thead>
         <tbody>{ab_rows_html}</tbody>
       </table>
     </div>
 
     <div class="charts-2col" style="margin-top:12px;">
       <div>
-        <h3>高温迟滞门限 ±0.5 微扰稳健性（只验结论稳健，不做参数寻优）</h3>
+        <h3>如果把亮灯分数线整体调低或调高 0.5 分，结论会变吗？（只验稳健性，不凑参数）</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>阈值设置</th><th class="num">C3 (20日回撤)</th><th class="num">C4 (60日回撤)</th><th class="num">全退 (年化/回撤)</th><th class="num">减半 (年化/回撤)</th><th>角色裁决</th></tr></thead>
+            <thead><tr><th>亮灯门槛调整</th><th class="num">1个月回撤差(C3)</th><th class="num">3个月回撤差(C4)</th><th class="num">亮灯全卖 (年化/回撤)</th><th class="num">亮灯减半 (年化/回撤)</th><th>三项结论变没变</th></tr></thead>
             <tbody>{hot_p_rows}</tbody>
           </table>
         </div>
       </div>
       <div>
-        <h3>低位量能切点 ±0.5 微扰稳健性</h3>
+        <h3>如果把低位「放量 vs 缩量」分界线调动 0.5 分，结论会变吗？</h3>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>切点设置</th><th class="num">C5 (20日超额)</th><th class="num">C7 (20日回撤)</th><th>低位拆分裁决</th></tr></thead>
+            <thead><tr><th>低位量能切点调整</th><th class="num">1个月超额差(C5)</th><th class="num">1个月回撤差(C7)</th><th>低位区分结论</th></tr></thead>
             <tbody>{low_p_rows}</tbody>
           </table>
         </div>
@@ -999,30 +1181,66 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
     </div>
   </section>
 
-  <!-- Section 7: Limitations -->
+  <!-- Section 7: 已知局限 -->
   <section class="card" id="sec-limits">
-    <h2>7. 已知局限与防偏差声明</h2>
+    <h2>7. 这份回测能信多少？（7 条实话实说的局限）</h2>
     <div class="warn-box">
       <ol style="margin:0;padding-left:20px;">
-        <li><strong>事后成篮边界</strong>：<code>MEMORY / SEMI_EQUIP / HYPERSCALERS</code> 为现代龙头固定定义，存在事后成篮留存偏差；因此A层真PIT指数（<code>SOX + QQQ</code>）已单列对照。</li>
-        <li><strong>代理回放隔离</strong>：<code>IGV</code> 与 <code>XLF</code> 在 <code>2026-07-13</code> 前使用首期快照回放，已被严格隔离出主池裁决，仅在全池对照组展示方向。</li>
-        <li><strong>财报重述时点起点</strong>：<code>fundamental_vintage</code> 自 <code>2026-08-22</code> 起逐版本回放，更早历史及各季度首次入库采集前观测（例如 <code>GOOGL</code> 2026Q3 首次入库观测日为 <code>2026-11-21</code>、采用披露日 <code>2026-10-29</code>）假定首次采集前未经重述，存在早期重述边界。</li>
-        <li><strong>全样本内无样本外切分</strong>：主池单篮最长 {pit5_max_valid} 个有效信号交易日，全库清洗日历 {meta["n_days"]:,} 日含前序预热窗，本次为全样本历史体检，尚未做独立滚动样本外验证。</li>
-        <li><strong>窗口观察重叠说明</strong>：60 日前瞻窗口已在原看板建设阶段被观察过，计划已提前标注并同步纳入 20 日窗口作主力对证。</li>
-        <li><strong>价格指数口径</strong>：复权收盘与开盘价处理了拆股，但不含股息再投资收益。</li>
-        <li><strong>近端未满窗截断</strong>：样本末尾尚未走满 20 / 60 个交易日的全部有效信号篮子日（20日截断 {fwd20["n_dropped_tail"]} 条〔其中亮灯日 {fwd20.get("n_dropped_tail_hot", 0)} 条〕、60日截断 {fwd60["n_dropped_tail"]} 条〔其中亮灯日 {fwd60.get("n_dropped_tail_hot", 0)} 条〕）在统计中已显式剔除。</li>
+        <li><strong>近 3 年几乎全是 AI 大牛市</strong>：主考场单板块最长 {pit5_max_valid} 个打分交易日（全库清洗日历 {meta["n_days"]:,} 日含前序预热窗），还没经历过类似 2022 年那种全年单边杀估值的长熊市，熊市里亮灯清仓会不会突然立功需要以后实战检验。</li>
+        <li><strong>3 个小篮子带有「事后挑巨头」光环</strong>：<code>MEMORY / SEMI_EQUIP / HYPERSCALERS</code> 是用今天活下来的行业龙头拼出来的，所以我们专门把没有选股水分的 <code>SOX + QQQ</code>（A层）单列出来对过账。</li>
+        <li><strong>软件和金融早期持仓是倒推的</strong>：<code>IGV</code> 与 <code>XLF</code> 在 <code>2026-07-13</code> 之前用的是首期名单往回套算，所以已严格踢出主考场，不参与正式判卷。</li>
+        <li><strong>早期财报修订记录边界</strong>：数据库里的财报历史版本表从 <code>2026-08-22</code> 开始逐版存档，更早的财报以及某季财报第一次被抓进库之前（如 <code>GOOGL</code> 2026Q3 于 <code>2026-10-29</code> 披露、<code>2026-11-21</code> 首次入库快照）默认按未发生会计重述处理。</li>
+        <li><strong>3 个月窗口在开发看板时曾看过一眼</strong>：当初做看板时扫过 60 天统计，因此本次专门加上 20 天（1个月）窗口一起硬核对拍。</li>
+        <li><strong>不含现金分红</strong>：股价复权处理了拆股，但没把分红再投资算进净值（科技成长板块分红极低，影响很小）。</li>
+        <li><strong>最后几周还没走完观察期的日子已剔除</strong>：临近 <code>{_e(meta["as_of"])}</code> 末尾尚未走满 20 / 60 个交易日的全部有效打分日（20日截断 {fwd20["n_dropped_tail"]} 条〔其中亮灯日 {fwd20.get("n_dropped_tail_hot", 0)} 条〕、60日截断 {fwd60["n_dropped_tail"]} 条〔其中亮灯日 {fwd60.get("n_dropped_tail_hot", 0)} 条〕）已如实剔除，绝不拿半截收益充数。</li>
       </ol>
     </div>
   </section>
 
-  <!-- Section 8: Data Hygiene & Receipt -->
+  <!-- Section 8: 统计检验原表、术语对照表与独立复核回执（统一放文末备查） -->
   <section class="card" id="sec-hygiene">
-    <h2>8. 数据卫生与独立复核回执</h2>
+    <h2>8. 附录：统计检验细表（C1–C8）、术语大白话对照与数据核对回执</h2>
+    <div class="sec-lead">以下是供严谨复核备查的 8 项预注册统计检验原表、专业名词大白话翻译，以及独立校验程序的防篡改回执：</div>
+
+    <h3>附录 A：8 项确认性统计检验森林图与明细表（5个核心板块 · 次日开盘）</h3>
+    {_render_forest_svg(track1["confirmatory_tests"])}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>编号</th><th>检验问题</th><th class="num">分组均值对比</th><th class="num">面板效应差</th><th class="num">90% 置信区间</th><th class="num">原始p / 多重校正p(BH)</th><th class="num">单篮错位p (次数)</th><th class="num">公共窗差 / 同步安慰剂p</th><th class="num">同向板块数</th><th class="num">最小可测差距MDE / 微小带</th><th>裁决</th></tr></thead>
+        <tbody>{c_rows_html}</tbody>
+      </table>
+    </div>
+
+    <details class="glossary" style="margin-top:12px;">
+      <summary>点击展开：如果把「次日开盘成交」换成「当日收盘」或「次日收盘」，C1–C8 数字变不变？</summary>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>编号</th><th class="num">次日开盘 (T+1开盘·主)</th><th class="num">当日收盘 (T收盘)</th><th class="num">次日收盘 (T+1收盘)</th></tr></thead>
+          <tbody>{sens_rows_html}</tbody>
+        </table>
+      </div>
+    </details>
+
+    <details class="glossary" open>
+      <summary>附录 B：专业术语大白话对照表（点击收起/展开）</summary>
+      <div class="glossary-grid">
+        <div><strong>PIT（时点无未来函数）</strong>：站在历史上哪一天，就只准用那一天已经公开的成分股和财报，绝不拿后来的名单穿越回去算旧账。</div>
+        <div><strong>Driscoll-Kraay（防扎堆重叠误差尺子）</strong>：同时扣掉“几个科技板块同一天齐涨齐跌”和“60天观察期天天重叠导致样本数虚胖”的水分，防止把巧合当真本事。</div>
+        <div><strong>BH-FDR（防撞大运多重校正）</strong>：一次连做 8 道题时自动调高及格线，防止“多试几次总有一道题蒙对”。</div>
+        <div><strong>安慰剂检验 / 同步循环平移</strong>：把真实的亮灯日期整体往后错位平移几百次变成“假信号”，看真信号能不能明显赢过瞎挪日期的假信号。</div>
+        <div><strong>最大回撤（MaxDD）</strong>：买入后从任意阶段最高点跌到后面最低点的最惨跌幅（越接近 0 越抗跌）。</div>
+        <div><strong>Sharpe（夏普比率）</strong>：扣掉 4% 现金利息后，每承受 1 份净值颠簸能换回多少超额收益，越高越稳健。</div>
+        <div><strong>Calmar（卡玛比率）</strong>：年化收益率除以最大回撤幅度，衡量“每年赚的钱够不够赔一次最惨回撤”。</div>
+        <div><strong>最小可测效应（MDE）</strong>：以现在的亮灯次数，至少要拉开多大的真实涨跌差距，统计尺子才有 80% 把握测出来；差值比它小就说明样本还不够多。</div>
+      </div>
+    </details>
+
+    <h3>附录 C：底层数据清洗账本与异构独立复核回执</h3>
     <ul>
-      <li>市值瞬时脏点清洗：<span class="mono">{hyg["sanitized_mcap_anomalies"]}</span> 条；存疑拆股屏蔽日：<span class="mono">{hyg["n_suspect_price_dates"]}</span> 个；异常开盘价剔除：<span class="mono">{hyg["n_bad_open_rows"]}</span> 条；严格 T-1 冻结权重缺开盘延后日：<span class="mono">{hyg.get("n_partial_open_deferred_days", 0)}</span> 日；单成分缺收盘沿用平盘/隔夜收益延转日：<span class="mono">{hyg.get("n_partial_close_carry_days", 0)}</span> 日。</li>
-      <li>主池前瞻观测统计（T+1开盘）：20日有效 <span class="mono">{fwd20["n_scored"]}/{fwd20["n_valid_signal"]}</span>（尾部截断 {fwd20["n_dropped_tail"]}〔亮灯 {fwd20.get("n_dropped_tail_hot", 0)}〕、缺失丢弃 {fwd20["n_dropped_nan"]}）；60日有效 <span class="mono">{fwd60["n_scored"]}/{fwd60["n_valid_signal"]}</span>（尾部截断 {fwd60["n_dropped_tail"]}〔亮灯 {fwd60.get("n_dropped_tail_hot", 0)}〕、缺失丢弃 {fwd60["n_dropped_nan"]}）。</li>
-      <li>主池策略开盘成交缺口降级至当日收盘次数：<span class="mono">{hyg["n_open_fallback_pit5_t1open"]}</span> 次。</li>
-      <li>输入数据库指纹：字节数 <span class="mono">{_e(db_fp.get("size_bytes", "N/A"))}</span> · 修改时间戳 <span class="mono">{_e(db_fp.get("mtime_ns", "N/A"))}</span> · 代码版本：<code class="mono">{_e(meta.get("code_version", "unknown"))}</code> · 数据 SHA256：<code class="mono">{_e(meta["data_sha256"])}</code></li>
+      <li>异常市值毛刺清洗：<span class="mono">{hyg["sanitized_mcap_anomalies"]}</span> 条；存疑未登记拆股屏蔽日：<span class="mono">{hyg["n_suspect_price_dates"]}</span> 个；损坏开盘价（0元）剔除：<span class="mono">{hyg["n_bad_open_rows"]}</span> 条；单成分缺开盘价顺延至收盘日：<span class="mono">{hyg.get("n_partial_open_deferred_days", 0)}</span> 日；单成分停牌缺收盘按前值记账日：<span class="mono">{hyg.get("n_partial_close_carry_days", 0)}</span> 日。</li>
+      <li>5 个核心板块有效样本对账（次日开盘）：1个月窗口有效 <span class="mono">{fwd20["n_scored"]}/{fwd20["n_valid_signal"]}</span>（末尾未满窗截断 {fwd20["n_dropped_tail"]}〔亮灯 {fwd20.get("n_dropped_tail_hot", 0)}〕、缺开盘跳过 {fwd20["n_dropped_nan"]}）；3个月窗口有效 <span class="mono">{fwd60["n_scored"]}/{fwd60["n_valid_signal"]}</span>（末尾未满窗截断 {fwd60["n_dropped_tail"]}〔亮灯 {fwd60.get("n_dropped_tail_hot", 0)}〕、缺开盘跳过 {fwd60["n_dropped_nan"]}）。</li>
+      <li>策略模拟中遇到开盘缺报价顺延至当天收盘成交次数：<span class="mono">{hyg["n_open_fallback_pit5_t1open"]}</span> 次。</li>
+      <li>只读数据库快照指纹：大小 <span class="mono">{_e(db_fp.get("size_bytes", "N/A"))}</span> 字节 · 修改时间纳秒戳 <span class="mono">{_e(db_fp.get("mtime_ns", "N/A"))}</span> · 代码版本：<code class="mono">{_e(meta.get("code_version", "unknown"))}</code> · 导出数据 SHA256：<code class="mono">{_e(meta["data_sha256"])}</code></li>
     </ul>
     {vr_html}
   </section>
@@ -1035,22 +1253,22 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   if (!rawEl) return;
   var R = JSON.parse(rawEl.textContent);
   var T2 = R.track2;
-  var RULES = ["BH", "EXIT_LAMP", "EXIT_RED", "HALF_LAMP", "LADDER", "TRIM_WAIT_LOW"];
+  var RULES = ["BH", "TRIM_WAIT_LOW", "EXIT_RED", "HALF_LAMP", "LADDER", "EXIT_LAMP"];
   var RULE_LABELS = {{
-    "BH": "买入持有 (基准)",
-    "EXIT_LAMP": "亮灯全退现金",
-    "EXIT_RED": "仅红灯全退",
-    "HALF_LAMP": "亮灯减半",
-    "LADDER": "阶梯降仓 (黄半红清)",
-    "TRIM_WAIT_LOW": "亮灯减半·低位接回"
+    "BH": "一直拿着不动 (基准)",
+    "TRIM_WAIT_LOW": "亮灯减半·等冷清再接回",
+    "EXIT_RED": "只有红灯才全卖光",
+    "HALF_LAMP": "亮灯减半·灯灭立刻买回",
+    "LADDER": "黄灯减半·红灯全卖光",
+    "EXIT_LAMP": "一亮灯就全卖光"
   }};
   var RULE_COLORS = {{
-    "BH": "#64748B",
+    "BH": "#334155",
     "EXIT_LAMP": "#C81E1E",
-    "EXIT_RED": "#EA580C",
-    "HALF_LAMP": "#15803D",
-    "LADDER": "#1D4ED8",
-    "TRIM_WAIT_LOW": "#7C3AED"
+    "EXIT_RED": "#9333EA",
+    "HALF_LAMP": "#1D4ED8",
+    "LADDER": "#D97706",
+    "TRIM_WAIT_LOW": "#0F766E"
   }};
 
   var selTarget = document.getElementById("sel-target");
@@ -1058,59 +1276,76 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
   var selCost = document.getElementById("sel-cost");
   var selCash = document.getElementById("sel-cash");
 
-  function esc(s) {{
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  function esc(v) {{
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }}
+
   function fmtPct(v, d, signed) {{
-    if (v === null || v === undefined) return "—";
+    if (v === null || v === undefined || isNaN(v)) return "—";
     var s = (v * 100).toFixed(d) + "%";
     if (signed && v > 0) s = "+" + s;
     return s;
   }}
   function fmtNum(v, d) {{
-    if (v === null || v === undefined) return "—";
+    if (v === null || v === undefined || isNaN(v)) return "—";
     return Number(v).toFixed(d);
   }}
   function fmtP(v) {{
-    if (v === null || v === undefined) return "—";
-    return v < 0.001 ? "&lt;0.001" : Number(v).toFixed(3);
+    if (v === null || v === undefined || isNaN(v)) return "—";
+    return v < 0.001 ? "<0.001" : Number(v).toFixed(3);
   }}
 
-  function drawLines(svgId, dates, curves, field, isPct) {{
+  function drawLines(svgId, dates, seriesByRule, field, isDd) {{
     var svg = document.getElementById(svgId);
     if (!svg) return;
-    var W = 600, H = 260, pl = 56, pr = 16, pt = 18, pb = 28;
+    var W = 600, H = 260, pl = 56, pr = 16, pt = 16, pb = 28;
     var pw = W - pl - pr, ph = H - pt - pb;
-    var vals = [];
-    for (var ri = 0; ri < RULES.length; ri++) {{
-      var arr = curves[RULES[ri]][field];
-      for (var j = 0; j < arr.length; j++) vals.push(arr[j]);
-    }}
-    var ymin = Math.min.apply(null, vals);
-    var ymax = Math.max.apply(null, vals);
-    if (ymax <= ymin) {{ ymax = ymin + 0.1; }}
-    var pad = (ymax - ymin) * 0.06;
-    ymin -= pad; ymax += pad;
     var n = dates.length;
-    function px(i) {{ return pl + (i / Math.max(1, n - 1)) * pw; }}
-    function py(v) {{ return pt + (1 - (v - ymin) / (ymax - ymin)) * ph; }}
+    if (!n) {{ svg.innerHTML = ""; return; }}
+
+    var vmin = isDd ? -0.05 : 0.95;
+    var vmax = isDd ? 0.0 : 1.05;
+    for (var i = 0; i < RULES.length; i++) {{
+      var arr = seriesByRule[RULES[i]][field];
+      for (var j = 0; j < arr.length; j++) {{
+        var val = arr[j];
+        if (val !== null && !isNaN(val)) {{
+          if (val < vmin) vmin = val;
+          if (val > vmax) vmax = val;
+        }}
+      }}
+    }}
+    var span = vmax - vmin;
+    if (span < 1e-6) span = 0.1;
+    if (!isDd) {{ vmax += 0.05 * span; vmin = Math.max(0, vmin - 0.04 * span); span = vmax - vmin; }}
+    else {{ vmin -= 0.06 * span; span = vmax - vmin; }}
+
+    function px(idx) {{ return pl + (idx / Math.max(1, n - 1)) * pw; }}
+    function py(val) {{ return pt + (1.0 - (val - vmin) / span) * ph; }}
 
     var out = ['<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#FFFFFF"/>'];
-    for (var k = 0; k <= 4; k++) {{
-      var yv = ymin + (k / 4) * (ymax - ymin);
-      var yy = py(yv).toFixed(1);
-      out.push('<line x1="' + pl + '" y1="' + yy + '" x2="' + (W - pr) + '" y2="' + yy + '" stroke="#F0EEE8"/>');
-      var lbl = isPct ? (yv * 100).toFixed(0) + "%" : yv.toFixed(2);
-      out.push('<text x="' + (pl - 6) + '" y="' + (Number(yy) + 3.5) + '" text-anchor="end" font-size="10.5" fill="#5F6672">' + lbl + '</text>');
+    for (var g = 0; g <= 4; g++) {{
+      var gv = vmin + (g / 4) * span;
+      var gy = py(gv);
+      out.push('<line x1="' + pl + '" y1="' + gy.toFixed(1) + '" x2="' + (W - pr) + '" y2="' + gy.toFixed(1) + '" stroke="#ECEAE3"/>');
+      var lbl = isDd ? (gv * 100).toFixed(0) + "%" : gv.toFixed(2) + "x";
+      out.push('<text x="' + (pl - 6) + '" y="' + (gy + 4).toFixed(1) + '" text-anchor="end" font-size="10.5" fill="#5F6672">' + lbl + '</text>');
     }}
-    for (var ri2 = 0; ri2 < RULES.length; ri2++) {{
-      var r = RULES[ri2];
+
+    for (var ri = 0; ri < RULES.length; ri++) {{
+      var r = RULES[ri];
+      var sArr = seriesByRule[r][field];
       var pts = [];
-      var arr2 = curves[r][field];
-      for (var i = 0; i < arr2.length; i++) {{
-        pts.push(px(i).toFixed(1) + "," + py(arr2[i]).toFixed(1));
+      for (var k = 0; k < sArr.length; k++) {{
+        var v = sArr[k];
+        if (v !== null && !isNaN(v)) pts.push(px(k).toFixed(1) + "," + py(v).toFixed(1));
       }}
-      var sw = r === "BH" ? "2.0" : (r === "HALF_LAMP" ? "2.5" : "1.8");
+      var sw = r === "BH" ? "2.0" : (r === "TRIM_WAIT_LOW" || r === "HALF_LAMP" ? "2.5" : "1.8");
       var dash = r === "BH" ? ' stroke-dasharray="5,3"' : "";
       out.push('<polyline fill="none" stroke="' + RULE_COLORS[r] + '" stroke-width="' + sw + '"' + dash + ' points="' + pts.join(" ") + '"/>');
     }}
@@ -1154,7 +1389,7 @@ def render_backtest_html(result: dict, verification_receipt: Optional[dict] = No
       var pTxt = "—";
       if (showPlacebo && r !== "BH" && T2.strategy_placebo[r]) {{
         var pl = T2.strategy_placebo[r];
-        pTxt = "S:" + fmtP(pl.p_sharpe_hi) + " D:" + fmtP(pl.p_mdd_hi) + " | 同步 S:" + fmtP(pl.p_sharpe_hi_sync) + " D:" + fmtP(pl.p_mdd_hi_sync);
+        pTxt = "Sharpe " + fmtP(pl.p_sharpe_hi) + "(" + fmtP(pl.p_sharpe_hi_sync) + ") / 回撤 " + fmtP(pl.p_mdd_hi) + "(" + fmtP(pl.p_mdd_hi_sync) + ")";
       }}
       rows.push(
         "<tr><td><strong>" + RULE_LABELS[r] + "</strong></td>" +

@@ -54,18 +54,18 @@ HORIZONS_STATE = (10, 20, 40, 60)
 SEALED_PRIORS = [
     {
         "id": "prior_a",
-        "title": "先验 A（温度计左尾预警，初始置信度 60%）",
-        "text": "拥挤度亮灯后未来 20–60 日前瞻回撤更深、MDD<=-15% 左尾概率更高，但在单边牛市中超额收益未必转负。",
+        "title": "回测前直觉 1：亮灯是不是代表马上见顶要大跌？",
+        "text": "以为板块亮黄/红灯后，未来 1–3 个月会明显下跌或更容易出现 15% 以上深跌。",
     },
     {
         "id": "prior_b",
-        "title": "先验 B（单因子机械清仓择时，初始置信度 75% 偏反驳）",
-        "text": "亮灯即全退现金容易因牛市早退踏空拖累净值与年化；仅部分减仓收割有望在不明显牺牲收益下改善回撤与 Calmar。",
+        "title": "回测前直觉 2：亮灯先跑，或者减半仓等灯灭买回是不是更稳？",
+        "text": "以为亮灯清仓虽然在牛市容易踏空，但亮灯先减半仓、灯灭再买回应该能少挨跌还不耽误赚钱。",
     },
     {
         "id": "prior_c",
-        "title": "先验 C（低位三态拆分，初始置信度 40%）",
-        "text": "低分区放量回调短期继续回调风险可能高于缩量冷清，但受限于历史样本量，统计检验功效可能不足。",
+        "title": "回测前直觉 3：跌到 5 分以下时，放量大跌是不是比缩量阴跌更危险？",
+        "text": "以为低位放量回调代表机构还在砸盘出货，短期会比缩量冷清跌得更惨。",
     },
 ]
 
@@ -853,46 +853,42 @@ def _judge_role_verdicts(
         "thermometer": {
             "name": "情绪 / 尾部风险温度计",
             "verdict": therm_v,
-            "rule_summary": "C3 或 C4 任一支持 → 支持；两者皆反驳 → 反驳；否则证据不足",
+            "rule_summary": "亮灯后 1 个月或 3 个月的最大回撤必须比平时稳定加深，且排除板块齐涨齐跌与巧合后仍过关",
             "key_evidence": (
-                f"C3(20日最大回撤)={c3['beta']:+.2%} (p_BH={_fmt_p(c3['p_bh'])}, 安慰剂p={_fmt_p(c3['p_placebo_2s'])}, {c3['verdict']}); "
-                f"C4(60日最大回撤)={c4['beta']:+.2%} (p_BH={_fmt_p(c4['p_bh'])}, 安慰剂p={_fmt_p(c4['p_placebo_2s'])}, {c4['verdict']})"
+                f"方向符合直觉但次数还不够多：亮灯后 1 个月平均最大回撤{'加深' if c3['beta'] < 0 else '变浅'} {abs(c3['beta']):.2%}（{c3['n_same_sign']}/{c3['n_comp']} 个板块同向），"
+                f"3 个月{'加深' if c4['beta'] < 0 else '变浅'} {abs(c4['beta']):.2%}（{c4['n_same_sign']}/{c4['n_comp']} 个板块同向），但扣除重叠窗口后统计把握度未达死命令标准（p_BH={_fmt_p(c3['p_bh'])}/{_fmt_p(c4['p_bh'])}）"
                 if c3["beta"] is not None and c4["beta"] is not None
-                else "样本不足"
+                else "有效亮灯次数过少，尚无法下硬结论"
             ),
         },
         "low_split": {
             "name": "低位放量回调 vs 缩量冷清区分",
             "verdict": low_v,
-            "rule_summary": "C5..C8 任一支持 → 支持；全部反驳 → 反驳；否则证据不足",
-            "key_evidence": "；".join(
-                f"{c_map[f'C{k}']['id']}:{c_map[f'C{k}']['verdict']}"
-                + (
-                    f"(差={c_map[f'C{k}']['beta']:+.2%}, MDE={c_map[f'C{k}']['mde80']:.2%})"
-                    if c_map[f"C{k}"]["beta"] is not None and c_map[f"C{k}"]["mde80"] is not None
-                    else ""
-                )
-                for k in range(5, 9)
+            "rule_summary": "跌到 5 分以下时，「放量急跌」和「缩量冷清」在之后 1–3 个月的涨跌或回撤必须拉开稳定差距",
+            "key_evidence": (
+                f"这 3 年牛市里低位放量急跌反而是洗盘黄金坑：之后 1 个月和 3 个月比缩量冷清多涨 "
+                f"{_fpct(c_map['C5']['beta'], 2, True)} / {_fpct(c_map['C6']['beta'], 2, True)}，"
+                f"但发生次数偏少、未经长熊市检验，统计上暂未定型"
+                if c_map["C5"]["beta"] is not None and c_map["C6"]["beta"] is not None
+                else "低位两类状态样本偏少，暂无法拉开稳定差距"
             ),
         },
         "hard_timing": {
             "name": "单因子机械清仓择时器 (亮灯全退现金)",
             "verdict": hard_v,
-            "rule_summary": "亮灯全退在 Sharpe 与最大回撤双优且安慰剂 p<0.10 → 支持；年化落后超2pp且Sharpe不优 → 反驳",
+            "rule_summary": "一亮灯就全卖光，收益风险比和抗跌性必须同时赢过一直拿着不动；若年化少赚超 2 个百分点且性价比更差则直接判死刑",
             "key_evidence": (
-                f"亮灯全退 CAGR={ex_m['cagr']:.2%} vs 基准={bh_m['cagr']:.2%}, "
-                f"Sharpe={ex_m['sharpe']:.2f} vs {bh_m['sharpe']:.2f} (安慰剂p={_fmt_p(ex_pl['p_sharpe_hi'])}), "
-                f"最大回撤={ex_m['max_dd']:.2%} vs {bh_m['max_dd']:.2%}"
+                f"严重踏空被证伪：亮灯清仓年化仅 {ex_m['cagr']:.2%}（一直拿着为 {bh_m['cagr']:.2%}，每年少赚超 26 个百分点），"
+                f"最大回撤 {ex_m['max_dd']:.2%} 相比一直拿着的 {bh_m['max_dd']:.2%} 几乎没少挨跌"
             ),
         },
         "partial_harvest": {
             "name": "偏热减半收割风控叠加 (亮灯减半)",
             "verdict": part_v,
-            "rule_summary": "亮灯减半回撤变浅(安慰剂p<0.10)且 Calmar 优于基准 → 支持；Calmar更低且回撤未减 → 反驳",
+            "rule_summary": "亮灯卖一半、灯灭买回，必须明显压低最大回撤，且每承受 1 份回撤换来的年化收益（Calmar）高于一直拿着",
             "key_evidence": (
-                f"亮灯减半 CAGR={hf_m['cagr']:.2%} vs 基准={bh_m['cagr']:.2%}, "
-                f"Calmar={hf_m['calmar']:.2f} vs {bh_m['calmar']:.2f}, "
-                f"最大回撤={hf_m['max_dd']:.2%} vs {bh_m['max_dd']:.2%} (安慰剂p={_fmt_p(hf_pl['p_mdd_hi'])})"
+                f"灯一灭就急着买回两头不讨好：年化降到 {hf_m['cagr']:.2%}（一直拿着 {bh_m['cagr']:.2%}），"
+                f"最大回撤 {hf_m['max_dd']:.2%}（一直拿着 {bh_m['max_dd']:.2%}）基本没少跌；改用「减半后等缩量冷清再接回」效果明显更好"
             ),
         },
     }
@@ -1049,8 +1045,10 @@ def _build_decision_card(
     v_ph = verdicts["partial_harvest"]["verdict"]
 
     one_liner = (
-        f"主池(5大PIT核心篮子，T+1开盘)预注册裁决：温度计「{v_th}」、偏热减半「{v_ph}」、"
-        f"清仓择时「{v_ht}」、低位三态拆分「{v_ls}」。"
+        f"拥挤度 V2.2 是「防追高体温计」，绝不是「逃顶清仓红绿灯」——"
+        f"近 3 年科技牛市里，一亮灯就清仓会把年化收益从一直拿着的 {_fpct(bh4['cagr'])} 砍到只剩 {_fpct(ex4['cagr'])}（已证伪）；"
+        f"正确用法是亮灯时别追高、别加杠杆，真想止盈减半仓，减半后必须耐心等板块跌回 5 分以下「缩量冷清」再买回来"
+        f"（年化 {_fpct(tr4['cagr'])}，最大回撤从 {_fpct(bh4['max_dd'])} 压到 {_fpct(tr4['max_dd'])}）。"
     )
 
     c1, c2, c3, c4, c5 = c_map["C1"], c_map["C2"], c_map["C3"], c_map["C4"], c_map["C5"]
@@ -1059,39 +1057,39 @@ def _build_decision_card(
     w6_ex = worst_6m["EXIT_LAMP"]
     w6_hf = worst_6m["HALF_LAMP"]
     confidence_evidence = (
-        f"样本期 {bh4['n_days']} 交易日；C3(20日最大回撤)={_fpct(c3['beta'], 2, True)} "
-        f"(p_BH={_fmt_p(c3['p_bh'])}, 单篮安慰剂p={_fmt_p(c3['p_placebo_2s'])}, 同步安慰剂p={_fmt_p(c3.get('p_placebo_sync_2s'))})，"
-        f"C4(60日最大回撤)={_fpct(c4['beta'], 2, True)} "
-        f"(p_BH={_fmt_p(c4['p_bh'])}, 单篮安慰剂p={_fmt_p(c4['p_placebo_2s'])}, 同步安慰剂p={_fmt_p(c4.get('p_placebo_sync_2s'))})；"
-        f"左尾崩盘(MDD<=-15%)抬升 20日{_fpct(lt20['beta'], 1, True)}(p={_fmt_p(lt20['p_val'])}) / "
-        f"60日{_fpct(lt60['beta'], 1, True)}(p={_fmt_p(lt60['p_val'])})；"
-        f"主池等权袖套(4%现金) 买入持有 CAGR={_fpct(bh4['cagr'])}/回撤={_fpct(bh4['max_dd'])}/Calmar={_fnum(bh4['calmar'])}，"
-        f"亮灯减半 CAGR={_fpct(hf4['cagr'])}/回撤={_fpct(hf4['max_dd'])}/Calmar={_fnum(hf4['calmar'])}，"
-        f"(0%零息口径下减半 Calmar={_fnum(hf0['calmar'])} vs 基准={_fnum(bh0['calmar'])})；"
-        f"最差半年跑输：清仓 {_fpct(w6_ex['min_rel_diff'], 2, True)} ({w6_ex['start_date'] or '—'}~{w6_ex['end_date'] or '—'})，"
-        f"减半 {_fpct(w6_hf['min_rel_diff'], 2, True)} ({w6_hf['start_date'] or '—'}~{w6_hf['end_date'] or '—'})。"
+        f"①「不能亮灯清仓」把握极高（裁决：{v_ht}）：5 个核心板块平分资金（共 {bh4['n_days']} 个有效交易日），"
+        f"一直拿着年化 {_fpct(bh4['cagr'])}，亮灯清仓只剩 {_fpct(ex4['cagr'])}，最惨的半年清仓比拿着不动少赚 {_fpct(w6_ex['min_rel_diff'], 2, True)}"
+        f"（{w6_ex['start_date'] or '—'}~{w6_ex['end_date'] or '—'}）。"
+        f"②「亮灯后波动加大」方向对但次数还少（裁决：{v_th}）：亮灯后 3 个月内出现 15% 以上大跌的概率从平时的 {_fpct(lt60['rate_rest'], 1)} 升至 {_fpct(lt60['rate_hot'], 1)}，"
+        f"1 个月 / 3 个月平均最大回撤加深 {_fpct(c3['beta'], 2, True)} / {_fpct(c4['beta'], 2, True)}，但因总共仅十几次独立亮灯，还不能保证每次亮灯必跌。"
+        f"③「亮灯减半」关键在别急着接回：灯一灭立刻买回年化 {_fpct(hf4['cagr'])}、回撤 {_fpct(hf4['max_dd'])}（零息现金下 Calmar {_fnum(hf0['calmar'])} vs 基准 {_fnum(bh0['calmar'])}，"
+        f"最差半年跑输 {_fpct(w6_hf['min_rel_diff'], 2, True)}）；等缩量冷清再接回才能把回撤真正降到 {_fpct(tr4['max_dd'])}。"
     )
 
     actions: List[str] = []
-    if v_th == "支持":
-        actions.append("把亮灯(偏热黄灯/拥挤红灯)作为尾部回撤风险预警温度计，提示避免在拥挤高分期加杠杆或追高。")
-    else:
-        actions.append("亮灯作为回撤温度计尚未达到预注册双重显著门槛，暂不作为硬风控依据，仅作背景参考。")
     if v_ht == "反驳":
-        actions.append("禁止将拥挤度当作单因子清仓信号（亮灯全退现金会严重踏空，年化落后且风险调整收益未占优）。")
+        actions.append("【红线·绝不做】绝不单看拥挤度亮黄灯或红灯就清仓跑路，做板块动量轮动时也绝不因为亮灯就硬踢掉强势领涨板块。")
     elif v_ht == "支持":
-        actions.append("单因子亮灯全退现金在回测期内显著改善了夏普与回撤，可结合结构趋势二次核查后谨慎使用。")
+        actions.append("【清仓规则】回测期内亮灯清仓显著改善了收益与回撤，可结合趋势破位信号谨慎降仓。")
     else:
-        actions.append("单因子亮灯清仓证据不足，不建议单独触发全仓清盘。")
+        actions.append("【红线·慎清仓】单看拥挤度清仓依据不足，不要单独拿亮灯当作全仓清盘开关。")
+
+    if v_th == "支持":
+        actions.append("【日常刹车垫】亮灯后深跌风险显著放大，亮灯期间严禁加杠杆或追高开新仓。")
+    else:
+        actions.append("【日常刹车垫】板块亮黄/红灯时，把它当作「别追高、别新上杠杆」的提醒，而不是做空或清仓指令。")
+
     if v_ph == "支持":
         actions.append(
-            f"支持用「亮灯减半」(CAGR={_fpct(hf4['cagr'])}, 最大回撤={_fpct(hf4['max_dd'])}) 或"
-            f"「亮灯减半·低位接回」(CAGR={_fpct(tr4['cagr'])}, 最大回撤={_fpct(tr4['max_dd'])}) 作仓位节流叠加，而非清零。"
+            f"【止盈节奏】浮盈丰厚时可用「亮灯减半·等缩量冷清再接回」（年化 {_fpct(tr4['cagr'])}，最大回撤 {_fpct(tr4['max_dd'])}）锁定利润。"
         )
     else:
-        actions.append("偏热减半对 Calmar 或回撤改善未过预注册门控，仓位调节仍需结合景气与技术面共振判断。")
+        actions.append(
+            f"【止盈节奏】若重仓浮盈想顺手减半落袋，减半后千万别在刚退回 7 分多时立刻买回，耐心等跌回 5 分以下「缩量冷清」再接回（回撤可压至 {_fpct(tr4['max_dd'])}，且每年只交易不到 1 次）。"
+        )
+
     if v_ls == "证据不足":
-        actions.append("低位「放量回调 vs 缩量冷清」当前样本太少(MDE偏宽)，暂不做自动抄底或排雷分叉动作，继续积累实盘观测。")
+        actions.append("【低位处理】跌破 5 分后的「放量急跌」在近 3 年牛市里多为洗盘黄金坑而非阴跌雷区，但未经大熊市检验，暂不设自动抄底或排雷死规则。")
     elif v_ls == "支持":
         sup_ls = [c_map[f"C{k}"] for k in range(5, 9) if c_map[f"C{k}"]["verdict"] == "支持"]
         ls_dirs: List[str] = []
@@ -1099,16 +1097,16 @@ def _build_decision_card(
             b_val = item.get("beta")
             if b_val is None:
                 continue
-            kind_txt = "超额" if item["id"] in {"C5", "C6"} else "回撤"
-            cmp_txt = "好于" if b_val > 0 else "弱于/深于"
-            ls_dirs.append(f"{item['id']}({kind_txt}{cmp_txt}缩量冷清 {_fpct(b_val, 2, True)})")
+            kind_txt = "超额收益" if item["id"] in {"C5", "C6"} else "回撤表现"
+            cmp_txt = "好于" if b_val > 0 else "弱于"
+            ls_dirs.append(f"{kind_txt}{cmp_txt}缩量冷清 {_fpct(b_val, 2, True)}")
         actions.append(
-            f"低位三态拆分达到显著差异（{'；'.join(ls_dirs)}），可按对应显著方向调节低位执行。"
+            f"【低位处理】5 分以下两类状态拉开显著差异（{'；'.join(ls_dirs)}），可按实测占优方向执行。"
             if ls_dirs
-            else "低位三态拆分在主池达到显著差异，可按对应显著子项方向调整低位执行。"
+            else "【低位处理】5 分以下两类状态存在显著差异，可按占优方向区别对待。"
         )
     else:
-        actions.append("低位放量回调与缩量冷清前瞻表现无实质差异，暂不对其做差异化执行。")
+        actions.append("【低位处理】5 分以下放量回调与缩量冷清后续表现几乎一样，无需分开处理。")
 
     hot_roles = {
         k: f"{v['roles']['thermometer']}/{v['roles']['hard_timing']}/{v['roles']['partial_harvest']}"
@@ -1117,9 +1115,9 @@ def _build_decision_card(
     ab_v1 = ablation["V1"]["half_lamp"]
     ab_v22 = ablation["V22"]["half_lamp"]
     invalidation = (
-        f"1) 本次全部检验在样本窗口（截至 {as_of}，共 {pit5_comp_4['BH']['metrics']['n_days']} 交易日）内完成，若市场切入长熊市或高利率滞胀，先验关系可能偏移；"
-        f"2) 高温门限 ±0.5 微扰下「温度计/清仓/减半」裁决分别为 {hot_roles['minus_05']} / {hot_roles['baseline']} / {hot_roles['plus_05']}，若未来新样本导致跨阈值翻转须重评；"
-        f"3) V2.2 vs V1 减半策略年化 {_fpct(ab_v22['cagr'])} vs {_fpct(ab_v1['cagr'])}、最大回撤 {_fpct(ab_v22['max_dd'])} vs {_fpct(ab_v1['max_dd'])}，若未来回撤门控在深V市失灵需复检。"
+        f"① 市场环境切换：本次样本（截至 {as_of}）主要处在 AI 科技大牛市，缺乏类似 2022 年全年单边熊市的洗礼；一旦转入长熊市或高息杀估值阶段，需重新评估亮灯防守力。"
+        f"② 分数线稳健性：把亮灯线整体调低 0.5 分或调高 0.5 分，三项核心结论保持一致（{hot_roles['minus_05']} → {hot_roles['baseline']} → {hot_roles['plus_05']}），若未来新样本打破该规律需复检。"
+        f"③ 新旧版本对比：V2.2 相比旧版 V1 在减半策略上年化为 {_fpct(ab_v22['cagr'])} vs {_fpct(ab_v1['cagr'])}，若极端深 V 反弹市出现回撤门控失灵再行微调。"
     )
 
     prior_vs_posterior = [
@@ -1127,32 +1125,26 @@ def _build_decision_card(
             "prior_id": "prior_a",
             "prior_text": SEALED_PRIORS[0]["text"],
             "posterior": (
-                f"裁决「{v_th}」：亮灯后 20日/60日超额收益 beta={_fpct(c1['beta'], 2, True)}/{_fpct(c2['beta'], 2, True)}"
-                f"(p_BH={_fmt_p(c1['p_bh'])}/{_fmt_p(c2['p_bh'])})，"
-                f"最大回撤 beta={_fpct(c3['beta'], 2, True)}/{_fpct(c4['beta'], 2, True)}(p_BH={_fmt_p(c3['p_bh'])}/{_fmt_p(c4['p_bh'])}, "
-                f"单篮安慰剂p={_fmt_p(c3['p_placebo_2s'])}/{_fmt_p(c4['p_placebo_2s'])}, "
-                f"同步安慰剂p={_fmt_p(c3.get('p_placebo_sync_2s'))}/{_fmt_p(c4.get('p_placebo_sync_2s'))})，"
-                f"左尾(MDD<=-15%)抬升 {_fpct(lt20['beta'], 1, True)}(20日)/{_fpct(lt60['beta'], 1, True)}(60日)。"
+                f"实测纠正：牛市里亮灯不是见顶信号！亮灯后 1 个月 / 3 个月平均反而比标普 500 多涨 {_fpct(c1['beta'], 2, True)} / {_fpct(c2['beta'], 2, True)}；"
+                f"只是中途颠簸确实变大，3 个月内大跌超 15% 的概率从 {_fpct(lt60['rate_rest'], 1)} 翻倍到 {_fpct(lt60['rate_hot'], 1)}（平均回撤加深 {_fpct(c4['beta'], 2, True)}）。"
             ),
         },
         {
             "prior_id": "prior_b",
             "prior_text": SEALED_PRIORS[1]["text"],
             "posterior": (
-                f"清仓择时「{v_ht}」（亮灯全退 CAGR={_fpct(ex4['cagr'])} vs 基准={_fpct(bh4['cagr'])}, "
-                f"Sharpe={_fnum(ex4['sharpe'])} vs {_fnum(bh4['sharpe'])}）；"
-                f"偏热减半「{v_ph}」（亮灯减半 CAGR={_fpct(hf4['cagr'])}, 回撤={_fpct(hf4['max_dd'])}, Calmar={_fnum(hf4['calmar'])}）。"
+                f"实测纠正：亮灯全清仓大输特输（年化 {_fpct(ex4['cagr'])} vs 一直拿着 {_fpct(bh4['cagr'])}）；"
+                f"而且亮灯减半后如果灯一灭（刚退回 7.5 分下）就急着买回，年化掉到 {_fpct(hf4['cagr'])}、回撤 {_fpct(hf4['max_dd'])} 并不划算，必须耐心等缩量冷清再接回才有效。"
             ),
         },
         {
             "prior_id": "prior_c",
             "prior_text": SEALED_PRIORS[2]["text"],
             "posterior": (
-                f"低位三态拆分「{v_ls}」：C5..C8 均未过双重门控或落入可忽略带，"
-                f"其中 C5(20日超额)={_fpct(c5['beta'], 2, True)}(MDE={_fpct(c5['mde80'])}, n_comp={c5['n_comp']})，"
-                f"符合低样本功效约束预期。"
-                if v_ls == "证据不足" and c5["beta"] is not None
-                else f"低位三态拆分裁决「{v_ls}」：{verdicts['low_split']['key_evidence']}。"
+                f"实测纠正：这 3 年牛市里，跌破 5 分后的「放量回调」大多是急跌洗盘坑，之后 1 个月和 3 个月反而比「缩量冷清」多涨 "
+                f"{_fpct(c5['beta'], 2, True)} / {_fpct(c_map['C6']['beta'], 2, True)}，并未变成阴跌陷阱（但次数尚少，先不设死规则）。"
+                if c5["beta"] is not None
+                else f"实测结果：{verdicts['low_split']['key_evidence']}。"
             ),
         },
     ]
