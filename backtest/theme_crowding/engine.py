@@ -561,9 +561,18 @@ def compute_dd_gate(dd_val: float) -> float:
 
 
 def run_hysteresis_states(
-    crowd_ema: np.ndarray, dd_gate: np.ndarray, d_vol: np.ndarray, start_idx: int
+    crowd_ema: np.ndarray,
+    dd_gate: np.ndarray,
+    d_vol: np.ndarray,
+    start_idx: int,
+    warm_in: float = HYST_WARM_IN,
+    warm_out: float = HYST_WARM_OUT,
+    crowd_in: float = HYST_CROWD_IN,
+    crowd_out: float = HYST_CROWD_OUT,
+    vol_hi: float = 7.0,
+    vol_lo: float = 4.0,
 ) -> Tuple[List[str], List[str], List[int]]:
-    """Run deterministic 8.0/7.5 & 9.0/8.5 hysteresis lamp + non-contradictory low-score semantic tags."""
+    """Run deterministic hysteresis lamp + non-contradictory low-score semantic tags."""
     n = len(crowd_ema)
     codes = [""] * n
     labels = [""] * n
@@ -576,19 +585,19 @@ def run_hysteresis_states(
             continue
         prev_hot = hot_level > 0
         if hot_level == 2:
-            if c < HYST_WARM_OUT:
+            if c < warm_out:
                 hot_level = 0
-            elif c < HYST_CROWD_OUT:
+            elif c < crowd_out:
                 hot_level = 1
         elif hot_level == 1:
-            if c >= HYST_CROWD_IN:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c < HYST_WARM_OUT:
+            elif c < warm_out:
                 hot_level = 0
         else:
-            if c >= HYST_CROWD_IN:
+            if c >= crowd_in:
                 hot_level = 2
-            elif c >= HYST_WARM_IN:
+            elif c >= warm_in:
                 hot_level = 1
 
         if not prev_hot and hot_level > 0:
@@ -596,22 +605,22 @@ def run_hysteresis_states(
 
         if hot_level == 2:
             codes[i] = "CROWDED"
-            labels[i] = "拥挤红灯 (≥9.0，退<8.5灭)"
+            labels[i] = f"拥挤红灯 (≥{crowd_in:.1f}，退<{crowd_out:.1f}灭)"
         elif hot_level == 1:
             codes[i] = "WARM"
-            labels[i] = "偏热黄灯 (≥8.0，退<7.5灭)"
+            labels[i] = f"偏热黄灯 (≥{warm_in:.1f}，退<{warm_out:.1f}灭)"
         elif c >= 5.0:
             codes[i] = "NEUTRAL"
             labels[i] = "常态中性"
         else:
             vol_v = d_vol[i]
-            if not np.isnan(vol_v) and vol_v >= 7.0:
+            if not np.isnan(vol_v) and vol_v >= vol_hi:
                 codes[i] = "PULLBACK_HIGHVOL"
                 if not np.isnan(dd_gate[i]) and dd_gate[i] == 0.0:
                     labels[i] = "放量回调换手 (非冷清)"
                 else:
                     labels[i] = "放量分歧低分 (非缩量)"
-            elif not np.isnan(vol_v) and vol_v <= 4.0:
+            elif not np.isnan(vol_v) and vol_v <= vol_lo:
                 codes[i] = "COLD"
                 labels[i] = "缩量冷清低位"
             else:
@@ -627,8 +636,12 @@ def _connect_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def compute_crowding_payload(db_path: Path) -> dict:
-    """Compute full V2.2 crowding payload for all 7 US equity theme baskets (strictly read-only)."""
+def compute_crowding_full(
+    db_path: Path,
+    *,
+    strict_pit_disclosures: bool = False,
+) -> Tuple[dict, dict]:
+    """Compute V2.2 crowding payload and full-precision float64 arrays for backtesting (strictly read-only)."""
     if not db_path.is_file():
         raise FileNotFoundError(f"market.db not found: {db_path}")
 
@@ -724,14 +737,159 @@ def compute_crowding_payload(db_path: Path) -> dict:
 
         sym_marks = ",".join("?" for _ in all_syms)
         dv_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
-        for sym, d, c, v in conn.execute(
-            f"SELECT symbol, date, close, volume FROM daily_price "
-            f"WHERE symbol IN ({sym_marks}) AND close > 0 AND volume >= 0",
+        adj_open_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        raw_open_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        raw_close_matrix: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        n_bad_open_rows = 0
+        for sym, d, o, c, v in conn.execute(
+            f"SELECT symbol, date, open, close, volume FROM daily_price "
+            f"WHERE symbol IN ({sym_marks})",
             tuple(all_syms),
         ).fetchall():
             idx = cal_idx.get(d)
-            if idx is not None and v is not None and d not in suspect_dates.get(sym, set()):
+            if idx is None:
+                continue
+            o_ok = o is not None and math.isfinite(float(o)) and float(o) > 0
+            c_ok = c is not None and math.isfinite(float(c)) and float(c) > 0
+            if o_ok:
+                raw_open_matrix[sym][idx] = float(o)
+            if c_ok:
+                raw_close_matrix[sym][idx] = float(c)
+            if not c_ok or d in suspect_dates.get(sym, set()):
+                continue
+            if v is not None and math.isfinite(float(v)) and float(v) >= 0:
                 dv_matrix[sym][idx] = float(c) * float(v)
+            ac_val = adj_close_matrix[sym][idx]
+            if o_ok and not np.isnan(ac_val):
+                adj_open_matrix[sym][idx] = float(o) * (ac_val / float(c))
+            else:
+                n_bad_open_rows += 1
+
+        splits_by_sym: Dict[str, List[Tuple[int, str, float]]] = defaultdict(list)
+        causal_prev_close_ok: Dict[str, np.ndarray] = {}
+        causal_cum_bars_matrix: Dict[str, np.ndarray] = {}
+        causal_adj_close_matrix: Dict[str, np.ndarray] = {}
+        causal_adj_close_by_sym_date: Dict[str, Dict[str, float]] = {}
+        split_first_close_jump: Dict[str, Dict[int, int]] = {}
+        if strict_pit_disclosures:
+            for sym, sd, num, den in conn.execute(
+                f"SELECT symbol, date, numerator, denominator FROM fmp_stock_splits "
+                f"WHERE symbol IN ({sym_marks}) ORDER BY symbol, date",
+                tuple(all_syms),
+            ).fetchall():
+                if num is None or den is None:
+                    continue
+                f_num, f_den = float(num), float(den)
+                if not (math.isfinite(f_num) and math.isfinite(f_den) and f_num > 0 and f_den > 0):
+                    continue
+                f = f_num / f_den
+                if f == 1.0 or max(f, 1.0 / f) < 1.05:
+                    continue
+                if sd >= calendar[0]:
+                    split_pos = bisect.bisect_left(calendar, sd)
+                    splits_by_sym[sym].append((split_pos, sd, f))
+
+            for sym in all_syms:
+                rc = raw_close_matrix[sym]
+                ok_arr = np.zeros(n_days, dtype=bool)
+                cb_arr = np.zeros(n_days, dtype=int)
+                cac_arr = np.full(n_days, np.nan)
+                cac_map: Dict[str, float] = {}
+                sym_splits = splits_by_sym.get(sym, ())
+                consumed_at: Dict[int, int] = {}
+                split_mult = 1.0
+                running_bars = 0
+
+                for k in range(n_days):
+                    rc_k = float(rc[k])
+                    if not (math.isfinite(rc_k) and rc_k > 0.0):
+                        cb_arr[k] = running_bars
+                        continue
+                    ok_k = True
+                    if k >= 1:
+                        rc_prev = float(rc[k - 1])
+                        if math.isfinite(rc_prev) and rc_prev > 0.0:
+                            rc_ratio = rc_k / rc_prev
+                            matched_sp_idx: Optional[int] = None
+                            matched_f = 1.0
+                            for sp_idx, (split_pos, sd, f) in enumerate(sym_splits):
+                                if sp_idx in consumed_at:
+                                    continue
+                                if sd <= calendar[k] and 0 <= (k - split_pos) <= 5:
+                                    if (
+                                        abs(math.log(rc_ratio)) >= abs(math.log(f)) / 2.0
+                                        and abs(rc_ratio * f - 1.0) <= 0.25
+                                    ):
+                                        matched_sp_idx = sp_idx
+                                        matched_f = f
+                                        break
+                            if matched_sp_idx is not None:
+                                consumed_at[matched_sp_idx] = k
+                                split_mult *= matched_f
+                            elif rc_ratio < 0.55 or rc_ratio > 1.80:
+                                ok_k = False
+                    ok_arr[k] = ok_k
+                    if ok_k:
+                        running_bars += 1
+                        cac_val = rc_k * split_mult
+                        cac_arr[k] = cac_val
+                        cac_map[calendar[k]] = cac_val
+                    cb_arr[k] = running_bars
+
+                causal_prev_close_ok[sym] = ok_arr
+                causal_cum_bars_matrix[sym] = cb_arr
+                causal_adj_close_matrix[sym] = cac_arr
+                causal_adj_close_by_sym_date[sym] = cac_map
+                split_first_close_jump[sym] = consumed_at
+
+        on_ret_matrix: Dict[str, np.ndarray] = {}
+        for sym in all_syms:
+            if strict_pit_disclosures:
+                ro = raw_open_matrix[sym]
+                rc = raw_close_matrix[sym]
+                ok_arr = causal_prev_close_ok[sym]
+                sym_splits = splits_by_sym.get(sym, ())
+                consumed_at = split_first_close_jump.get(sym, {})
+                on_r = np.full(n_days, np.nan)
+                for i in range(1, n_days):
+                    if not ok_arr[i - 1]:
+                        continue
+                    ro_i = float(ro[i])
+                    rc_prev = float(rc[i - 1])
+                    if not (math.isfinite(ro_i) and ro_i > 0.0 and math.isfinite(rc_prev) and rc_prev > 0.0):
+                        continue
+                    raw_ratio = ro_i / rc_prev
+                    f_eff = 1.0
+                    for sp_idx, (split_pos, sd, f) in enumerate(sym_splits):
+                        prev_jump = consumed_at.get(sp_idx)
+                        if prev_jump is not None and prev_jump < i:
+                            continue
+                        if sd <= calendar[i] and 0 <= (i - split_pos) <= 5:
+                            if (
+                                abs(math.log(raw_ratio)) >= abs(math.log(f)) / 2.0
+                                and abs(raw_ratio * f - 1.0) <= 0.25
+                            ):
+                                f_eff = f
+                                break
+                    adj_open_ratio = raw_ratio * f_eff
+                    if 0.55 <= adj_open_ratio <= 1.80:
+                        val = adj_open_ratio - 1.0
+                        if math.isfinite(val) and val > -0.99:
+                            on_r[i] = val
+                on_ret_matrix[sym] = on_r
+            else:
+                ao = adj_open_matrix[sym]
+                ac = adj_close_matrix[sym]
+                on_r = np.full(n_days, np.nan)
+                sd_set = suspect_dates.get(sym, set())
+                for i in range(1, n_days):
+                    if calendar[i] in sd_set or calendar[i - 1] in sd_set:
+                        continue
+                    if not np.isnan(ao[i]) and ao[i] > 0 and not np.isnan(ac[i - 1]) and ac[i - 1] > 0:
+                        val = float(ao[i] / ac[i - 1] - 1.0)
+                        if math.isfinite(val) and val > -0.99:
+                            on_r[i] = val
+                on_ret_matrix[sym] = on_r
 
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
         for sym, d, mc in conn.execute(
@@ -786,7 +944,50 @@ def compute_crowding_payload(db_path: Path) -> dict:
                     ):
                         arr[i] = last_valid_mc * (ac[i] / ac[last_valid_idx])
 
+        causal_mcap_matrix: Dict[str, np.ndarray] = {}
+        if strict_pit_disclosures:
+            causal_mcap_matrix = {s: np.full(n_days, np.nan) for s in all_syms}
+            for sym, pts in mcap_raw.items():
+                c_pts = sanitize_symbol_mcap_series(pts, causal_adj_close_by_sym_date.get(sym, {}))
+                arr = causal_mcap_matrix[sym]
+                for d, mc in c_pts:
+                    idx = cal_idx.get(d)
+                    if idx is not None:
+                        arr[idx] = mc
+
+            for prim, secs in DUAL_CLASS_DV_MAP.items():
+                if prim not in causal_mcap_matrix:
+                    continue
+                p_arr = causal_mcap_matrix[prim]
+                for sec in secs:
+                    if sec not in causal_mcap_matrix:
+                        continue
+                    s_arr = causal_mcap_matrix[sec]
+                    fill_mask = np.isnan(p_arr) & (~np.isnan(s_arr))
+                    p_arr[fill_mask] = s_arr[fill_mask]
+
+            for sym in all_syms:
+                arr = causal_mcap_matrix[sym]
+                cac = causal_adj_close_matrix[sym]
+                ok_arr = causal_prev_close_ok[sym]
+                last_valid_idx: Optional[int] = None
+                last_valid_mc: float = np.nan
+                for i, d in enumerate(calendar):
+                    if not np.isnan(arr[i]):
+                        last_valid_idx = i
+                        last_valid_mc = arr[i]
+                    elif last_valid_idx is not None and ok_arr[i]:
+                        gap = (datetime.strptime(d, "%Y-%m-%d") - datetime.strptime(calendar[last_valid_idx], "%Y-%m-%d")).days
+                        if (
+                            0 < gap <= 15
+                            and not np.isnan(cac[i])
+                            and not np.isnan(cac[last_valid_idx])
+                            and cac[last_valid_idx] > 0
+                        ):
+                            arr[i] = last_valid_mc * (cac[i] / cac[last_valid_idx])
+
         spy_ret = ret_matrix["SPY"]
+        spy_on = on_ret_matrix["SPY"]
         fx_table = load_fx_table(conn)
         ttm_events = load_pit_ttm_fundamentals(conn, sorted(all_syms), fx_table, calendar[-1])
     finally:
@@ -828,6 +1029,9 @@ def compute_crowding_payload(db_path: Path) -> dict:
         "baskets": {},
         "equal_basket_regime_summary": [],
     }
+    full_baskets: Dict[str, dict] = {}
+    n_partial_open_deferred_days = 0
+    n_partial_close_carry_days = 0
 
     buckets_def = [
         ("< 5.0 (低分区)", lambda x: x < 5.0),
@@ -849,25 +1053,30 @@ def compute_crowding_payload(db_path: Path) -> dict:
             d = calendar[day_idx]
             k = bisect.bisect_right(snap_dates, d) - 1
             if k < 0:
+                if strict_pit_disclosures and b["has_pre2026_pit_holdings"]:
+                    return [], []
                 k = 0
             _, mem_raw, dvx_raw = snaps[k]
+            cb_src = causal_cum_bars_matrix if strict_pit_disclosures else cum_bars_matrix
             mem = [
                 s for s in mem_raw
-                if s in all_syms and cum_bars_matrix[s][day_idx] >= ipo_warm
+                if s in all_syms and cb_src[s][day_idx] >= ipo_warm
             ]
             dvx = [
                 s for s in dvx_raw
-                if s in all_syms and cum_bars_matrix[s][day_idx] >= ipo_warm
+                if s in all_syms and cb_src[s][day_idx] >= ipo_warm
             ]
             return mem, dvx
 
         b_ret = np.full(n_days, np.nan)
+        b_on = np.full(n_days, np.nan)
         b_dv_1d = np.zeros(n_days, dtype=float)
         turnover_1d = np.full(n_days, np.nan)
         tot_mcap_series = np.full(n_days, np.nan)
         sp_series = np.full(n_days, np.nan)
         ep_series = np.full(n_days, np.nan)
         last_known_mc_by_sym: Dict[str, float] = {}
+        last_known_causal_mc_by_sym: Dict[str, float] = {}
 
         for i in range(n_days):
             members_i, dv_extra_i = active_members_on(i)
@@ -877,15 +1086,62 @@ def compute_crowding_payload(db_path: Path) -> dict:
             if i >= 1:
                 members_prev, _ = active_members_on(i - 1)
                 if members_prev:
-                    rets = np.array([ret_matrix[s][i] for s in members_prev], dtype=float)
-                    mcaps_prev = np.array([mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
-                    has_mc = (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
-                    tot_mc_prev = float(np.sum(mcaps_prev[has_mc])) if np.any(has_mc) else 0.0
-                    valid_both = (~np.isnan(rets)) & has_mc
-                    cov_mc_prev = float(np.sum(mcaps_prev[valid_both])) if np.any(valid_both) else 0.0
-                    if tot_mc_prev > 0 and cov_mc_prev >= 0.70 * tot_mc_prev:
-                        w = mcaps_prev[valid_both] / cov_mc_prev
-                        b_ret[i] = float(np.sum(w * rets[valid_both]))
+                    if strict_pit_disclosures:
+                        prev_ok = np.array([bool(causal_prev_close_ok[s][i - 1]) for s in members_prev], dtype=bool)
+                        mcaps_prev = np.array([causal_mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
+                        elig_prev = prev_ok & (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
+                        tot_mc_prev = float(np.sum(mcaps_prev[elig_prev])) if np.any(elig_prev) else 0.0
+                        expected_mc_prev = sum(last_known_causal_mc_by_sym.get(s, 0.0) for s in members_prev)
+                        denom_mc_prev = max(tot_mc_prev, expected_mc_prev)
+                        if (
+                            tot_mc_prev > 0
+                            and tot_mc_prev >= 0.70 * denom_mc_prev
+                            and int(np.sum(elig_prev)) >= max(1, math.ceil(0.70 * len(members_prev)))
+                        ):
+                            elig_members_prev = [m for m, fl in zip(members_prev, elig_prev) if fl]
+                            mcaps_elig = mcaps_prev[elig_prev]
+                            w_prev = mcaps_elig / tot_mc_prev
+
+                            on_elig = np.array([on_ret_matrix[s][i] for s in elig_members_prev], dtype=float)
+                            if np.all(np.isfinite(on_elig)):
+                                cand_on = float(np.sum(w_prev * on_elig))
+                                if math.isfinite(cand_on) and cand_on > -0.99:
+                                    b_on[i] = cand_on
+                            else:
+                                n_partial_open_deferred_days += 1
+
+                            rets_elig = np.array([ret_matrix[s][i] for s in elig_members_prev], dtype=float)
+                            fin_r = np.isfinite(rets_elig)
+                            if float(np.sum(mcaps_elig[fin_r])) >= 0.70 * denom_mc_prev:
+                                if np.all(fin_r):
+                                    rets_filled = rets_elig
+                                else:
+                                    n_partial_close_carry_days += 1
+                                    rets_filled = np.where(
+                                        fin_r,
+                                        rets_elig,
+                                        np.where(np.isfinite(on_elig), on_elig, 0.0),
+                                    )
+                                b_ret[i] = float(np.sum(w_prev * rets_filled))
+                    else:
+                        rets = np.array([ret_matrix[s][i] for s in members_prev], dtype=float)
+                        mcaps_prev = np.array([mcap_matrix[s][i - 1] for s in members_prev], dtype=float)
+                        has_mc = (~np.isnan(mcaps_prev)) & (mcaps_prev > 0)
+                        tot_mc_prev = float(np.sum(mcaps_prev[has_mc])) if np.any(has_mc) else 0.0
+                        valid_both = (~np.isnan(rets)) & has_mc
+                        cov_mc_prev = float(np.sum(mcaps_prev[valid_both])) if np.any(valid_both) else 0.0
+                        if tot_mc_prev > 0 and cov_mc_prev >= 0.70 * tot_mc_prev:
+                            w = mcaps_prev[valid_both] / cov_mc_prev
+                            b_ret[i] = float(np.sum(w * rets[valid_both]))
+                            if not np.isnan(b_ret[i]):
+                                on_rets = np.array([on_ret_matrix[s][i] for s in members_prev], dtype=float)
+                                valid_on = (~np.isnan(on_rets)) & (~np.isnan(rets)) & has_mc
+                                cov_mc_on = float(np.sum(mcaps_prev[valid_on])) if np.any(valid_on) else 0.0
+                                if cov_mc_on >= 0.70 * tot_mc_prev:
+                                    w_on = mcaps_prev[valid_on] / cov_mc_on
+                                    cand_on = float(np.sum(w_on * on_rets[valid_on]))
+                                    if math.isfinite(cand_on) and cand_on > -0.99:
+                                        b_on[i] = cand_on
 
             dv_all_i = sorted(set(members_i) | set(dv_extra_i))
             b_dv_1d[i] = sum(
@@ -900,6 +1156,10 @@ def compute_crowding_payload(db_path: Path) -> dict:
             for s in members_i:
                 dv_v = dv_matrix[s][i]
                 mc_v = mcap_matrix[s][i]
+                if strict_pit_disclosures:
+                    cmc_v = causal_mcap_matrix[s][i]
+                    if not np.isnan(cmc_v) and cmc_v > 0:
+                        last_known_causal_mc_by_sym[s] = float(cmc_v)
                 if not np.isnan(mc_v) and mc_v > 0:
                     last_known_mc_by_sym[s] = float(mc_v)
                 if not np.isnan(dv_v) and not np.isnan(mc_v) and mc_v > 0:
@@ -1208,6 +1468,47 @@ def compute_crowding_payload(db_path: Path) -> dict:
             "constituents_total_count": len(const_rows),
             "series": series_rows,
         }
+        full_baskets[code] = {
+            "id": code,
+            "name": b["name"],
+            "kind": b["kind"],
+            "has_pre2026_pit_holdings": b["has_pre2026_pit_holdings"],
+            "weekly_pit_start": b["weekly_pit_start"],
+            "first_disclosure_date": snap_dates[0],
+            "first_i": int(first_i),
+            "last_i": int(last_i),
+            "valid": joint_valid.copy(),
+            "b_ret": b_ret,
+            "b_on": b_on,
+            "b_nav": b_nav,
+            "crowd": crowd,
+            "crowd_raw": crowd_raw,
+            "crowd_v1": crowd_v1,
+            "d_ret": d_ret,
+            "d_vol": d_vol,
+            "d_val": d_val,
+            "dd60": dd60,
+            "dd_gate": dd_gate,
+            "states": state_codes,
+            "state_labels": state_labels,
+            "hyst_entries": hyst_entries,
+            "sub_raw": {
+                "mom": s_mom_raw,
+                "exvol": s_exvol_raw,
+                "exvol_ug": s_exvol_ug,
+                "dvshare": s_dvshare_raw,
+                "turn": s_turn_raw,
+                "val": s_val_raw,
+                "val500": p_sp_500_inv / 10.0,
+            },
+            "sub_ema": {
+                "mom": s_mom,
+                "exvol": s_exvol,
+                "dvshare": s_dvshare,
+                "turn": s_turn,
+                "val": s_val,
+            },
+        }
 
     summary_table = []
     for code, b in results["baskets"].items():
@@ -1245,4 +1546,28 @@ def compute_crowding_payload(db_path: Path) -> dict:
             }
         )
     results["equal_basket_regime_summary"] = summary_table
-    return results
+    full_data = {
+        "version": results["version"],
+        "strict_pit_disclosures": bool(strict_pit_disclosures),
+        "as_of": calendar[-1],
+        "calendar_start": calendar[0],
+        "calendar": list(calendar),
+        "n_days": n_days,
+        "spy_ret": spy_ret,
+        "spy_on": spy_on,
+        "spy_nav": spy_nav,
+        "hygiene": {
+            "sanitized_mcap_anomalies": n_mcap_dropped,
+            "n_suspect_price_dates": sum(len(v) for v in suspect_dates.values()),
+            "n_bad_open_rows": n_bad_open_rows,
+            "n_partial_open_deferred_days": n_partial_open_deferred_days,
+            "n_partial_close_carry_days": n_partial_close_carry_days,
+        },
+        "baskets": full_baskets,
+    }
+    return results, full_data
+
+
+def compute_crowding_payload(db_path: Path) -> dict:
+    """Compute full V2.2 crowding payload for all 7 US equity theme baskets (strictly read-only)."""
+    return compute_crowding_full(db_path, strict_pit_disclosures=False)[0]
