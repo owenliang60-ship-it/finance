@@ -439,31 +439,55 @@ def test_unit_break_repair_and_corrupt_vintage_fail_closed() -> None:
     ok_split = np.array([True, True, False, True, True])
     cac_split = np.array([100.0, 100.0, np.nan, 51.0, 52.0])
     mc_split = {0: 100e9, 1: 100e9, 2: 100e9, 3: 102e9, 4: 104e9}
-    star_s, breaks_s = repair_unit_breaks_causal(rc_split, ok_split, cac_split, mc_split)
-    assert breaks_s == [2]
+    star_s, breaks_s, true_s = repair_unit_breaks_causal(rc_split, ok_split, cac_split, mc_split)
+    assert breaks_s == [2] and true_s == []
     # Break day flat-carries at 100.0; next day 51/50 = +2% -> 102.0!
     assert star_s[2] == pytest.approx(100.0, abs=1e-12)
     assert star_s[3] == pytest.approx(102.0, abs=1e-12)
     assert star_s[4] == pytest.approx(104.0, abs=1e-12)
 
-    # Case B: True 2.5x jump (raw close 100->250 AND raw mcap 10B->25B, ok[2]=False) -> NOT a unit break!
+    # Case B: True 2.5x jump (raw close 100->250 AND raw mcap 10B->25B, ok[2]=False) -> filled continuously!
     rc_true = np.array([100.0, 100.0, 250.0, 260.0, 260.0])
     ok_true = np.array([True, True, False, True, True])
     cac_true = np.array([100.0, 100.0, np.nan, 260.0, 260.0])
     mc_true = {0: 10e9, 1: 10e9, 2: 25e9, 3: 26e9, 4: 26e9}
-    star_t, breaks_t = repair_unit_breaks_causal(rc_true, ok_true, cac_true, mc_true)
-    assert breaks_t == []
-    assert np.isnan(star_t[2])
+    star_t, breaks_t, true_t = repair_unit_breaks_causal(rc_true, ok_true, cac_true, mc_true)
+    assert breaks_t == [] and true_t == [2]
+    assert star_t[2] == pytest.approx(250.0, abs=1e-12)
     assert star_t[3] == pytest.approx(260.0, abs=1e-12)
 
     # Case C: Halt 100 -> NaN -> 120 -> NOT a unit break, preserves exact 1.20x recovery!
     rc_halt = np.array([100.0, 100.0, np.nan, 120.0, 120.0])
     ok_halt = np.array([True, True, False, True, True])
     cac_halt = np.array([100.0, 100.0, np.nan, 120.0, 120.0])
-    star_h, breaks_h = repair_unit_breaks_causal(rc_halt, ok_halt, cac_halt, {0: 10e9, 1: 10e9, 3: 12e9})
-    assert breaks_h == []
+    star_h, breaks_h, true_h = repair_unit_breaks_causal(rc_halt, ok_halt, cac_halt, {0: 10e9, 1: 10e9, 3: 12e9})
+    assert breaks_h == [] and true_h == []
     assert np.isnan(star_h[2])
     assert star_h[3] == pytest.approx(120.0, abs=1e-12)
+
+    # Live-DB check: PCVX true -45.64% drop on 2025-03-31 must stay finite & retained in 2025-04-01 biotech rebal
+    if MARKET_DB.is_file():
+        from backtest.theme_crowding.sb_engine import load_sb_shared_market
+
+        pool = load_pool(MARKET_DB)
+        shared = load_sb_shared_market(MARKET_DB, pool)
+        ci = shared["cal_idx"]
+        t_drop = ci["2025-03-31"]
+        assert math.isfinite(float(shared["causal_adj_close_matrix"]["PCVX"][t_drop]))
+        assert math.isfinite(float(shared["dv_matrix"]["PCVX"][t_drop]))
+        ret_pcvx = float(shared["causal_adj_close_matrix"]["PCVX"][t_drop] / shared["causal_adj_close_matrix"]["PCVX"][t_drop - 1] - 1.0)
+        assert ret_pcvx == pytest.approx(-0.4564, abs=0.01)
+        bio = build_basket_capped_series(
+            shared,
+            basket_id="innovative_biotech",
+            members=pool["baskets"]["innovative_biotech"]["members"],
+            dual_map=pool["dual_map"],
+            snapshots=None,
+            require_full=False,
+        )
+        w_q2 = bio["rebal_weights"]["2025-04-01"]
+        # Pre-drop ~2.16% * (1 - 0.4564) -> ~1.174% post-drop weight retained on 2025-04-01!
+        assert "PCVX" in w_q2 and w_q2["PCVX"] == pytest.approx(0.01174, abs=0.002)
 
     # Corrupt fundamental_vintage JSON must raise ValueError (fail-closed)
     conn = sqlite3.connect(":memory:")

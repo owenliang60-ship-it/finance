@@ -107,6 +107,13 @@ def test_report_plain_language_hero_and_shared_scale() -> None:
     assert "border-left: 4px" not in html
     # Dual SHA256 attributes on owe35-data
     assert 'data-result-sha256="' in html and 'data-explorer-sha256="' in html
-    # Shared Y-axis scale across all 8 turning-point small multiples
+    # Shared Y-axis scale across all 8 turning-point small multiples & 138px clearance height
     scales = re.findall(r'data-tp-scale="([0-9.]+)"', html)
     assert len(scales) == 8 and len(set(scales)) == 1
+    assert 'viewBox="0 0 210 138"' in html
+    assert 'y="132"' in html
+    # Explorer SVG layout fixes: right padding >= 28px, staggered right-side 8.5/7.5 labels, and end-anchored last X tick
+    assert "pR = 30" in html
+    assert 'text-anchor="start"' in html and 'text-anchor="end"' in html
+    # Hero card 1 distinguishes low-exposure vs fresh-trim execution counts
+    assert "处于减仓低敞口" in hero_m.group(0) and "新触发减仓成交" in hero_m.group(0)

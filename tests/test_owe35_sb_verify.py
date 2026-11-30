@@ -151,6 +151,7 @@ def test_deep_verify_obj_strict_types_inf_and_html_explorer_sha() -> None:
 
     # HTML gate must reject empty `{}` explorer payload and verify explorer sha256
     import hashlib
+    import json
     exp_body = '{"dates":["2024-01-02"],"baskets":{"B1":{"kpi_m":{"BH":{"ta":0.0}}}}}'
     exp_sha = hashlib.sha256(exp_body.encode("utf-8")).hexdigest()
     good = (
@@ -162,3 +163,20 @@ def test_deep_verify_obj_strict_types_inf_and_html_explorer_sha() -> None:
     assert mod.check_html_constraints(good, expected_sha="ab1234", expected_hero_strings=["+1.23%"]) == []
     bad_empty = good.replace(exp_body, "{}")
     assert mod.check_html_constraints(bad_empty, expected_sha="ab1234", expected_hero_strings=["+1.23%"])
+
+    # HTML KPI cross-check must verify ALL 13 fields (not just `ta`) for BOTH kpi_m and kpi_z!
+    full_kpi = {
+        "ta": 1.25, "cagr": 12.34, "bh_cagr": 11.0, "shp": 0.95, "bh_shp": 0.85,
+        "mdd": -15.2, "bh_mdd": -18.4, "tim": 75.5, "nt": 4, "rt": 2, "cu": 1, "fb": 1, "nm": 1,
+    }
+    exp_full = json.dumps({"dates": ["2024-01-02"], "baskets": {"B1": {"kpi_m": {"C_Y": full_kpi}, "kpi_z": {"C_Y": full_kpi}}}})
+    exp_full_sha = hashlib.sha256(exp_full.encode("utf-8")).hexdigest()
+    html_full = good.replace(exp_body, exp_full).replace(exp_sha, exp_full_sha)
+    ref_map = {"B1": {"C_Y": dict(full_kpi)}}
+    assert mod.check_html_constraints(html_full, expected_sha="ab1234", expected_hero_strings=["+1.23%"], indep_kpi_main=ref_map, indep_kpi_zero=ref_map) == []
+    # Tamper `nt` in kpi_z -> MUST be caught!
+    bad_z_kpi = dict(full_kpi, nt=99)
+    exp_bad_z = json.dumps({"dates": ["2024-01-02"], "baskets": {"B1": {"kpi_m": {"C_Y": full_kpi}, "kpi_z": {"C_Y": bad_z_kpi}}}})
+    exp_bad_z_sha = hashlib.sha256(exp_bad_z.encode("utf-8")).hexdigest()
+    html_bad_z = good.replace(exp_body, exp_bad_z).replace(exp_sha, exp_bad_z_sha)
+    assert mod.check_html_constraints(html_bad_z, expected_sha="ab1234", expected_hero_strings=["+1.23%"], indep_kpi_main=ref_map, indep_kpi_zero=ref_map)

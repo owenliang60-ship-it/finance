@@ -409,13 +409,15 @@ def repair_unit_breaks_causal(
     ok_arr: np.ndarray,
     cac_arr: np.ndarray,
     raw_mc_by_idx: Mapping[int, float],
-) -> Tuple[np.ndarray, List[int]]:
-    """Causally stitch unaligned split / dirty-quote unit breaks while preserving true moves & halts."""
+) -> Tuple[np.ndarray, List[int], List[int]]:
+    """Causally stitch unaligned split / dirty-quote unit breaks and fill verified true big moves."""
     n = len(raw_close)
     cac_star = np.full(n, np.nan, dtype=float)
     breaks: List[int] = []
+    true_moves: List[int] = []
     prev_t: Optional[int] = None
     prev_rc = math.nan
+    prev_cac = math.nan
     split_mult = 1.0
     j_mult = 1.0
     for t in range(n):
@@ -425,6 +427,7 @@ def repair_unit_breaks_causal(
         if bool(ok_arr[t]) and math.isfinite(float(cac_arr[t])) and float(cac_arr[t]) > 0.0:
             split_mult = float(cac_arr[t]) / rc_t
             cac_star[t] = float(cac_arr[t]) * j_mult
+            prev_cac = float(cac_star[t])
         elif prev_t is not None:
             mc_t = raw_mc_by_idx.get(t)
             mc_p = raw_mc_by_idx.get(prev_t)
@@ -435,12 +438,17 @@ def repair_unit_breaks_causal(
                 and mc_p > 0.0
                 and abs(math.log((mc_t / mc_p) / (rc_t / prev_rc))) <= 0.10
             )
-            if not is_true:
+            if is_true:
+                cac_star[t] = prev_cac * (rc_t / prev_rc) if (math.isfinite(prev_cac) and prev_cac > 0.0) else (rc_t * split_mult * j_mult)
+                prev_cac = float(cac_star[t])
+                true_moves.append(t)
+            else:
                 j_mult *= prev_rc / rc_t
                 cac_star[t] = rc_t * split_mult * j_mult
+                prev_cac = float(cac_star[t])
                 breaks.append(t)
         prev_t, prev_rc = t, rc_t
-    return cac_star, breaks
+    return cac_star, breaks, true_moves
 
 
 def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
@@ -482,31 +490,27 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
         ok_map: Dict[str, np.ndarray] = shared["causal_prev_close_ok"]
         cac_map: Dict[str, np.ndarray] = shared["causal_adj_close_matrix"]
 
-        # 1. Purely causal DV matrix & raw_close (using causal_prev_close_ok, zero PriceBook future suspect_dates)
+        # 1. Load raw close/volume & historical_market_cap first so true big moves keep DV & stay out of suspect_dates
         sym_marks = ",".join("?" for _ in all_syms)
         causal_dv: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_close_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        raw_open_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        raw_vol_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         causal_suspect_dates: Dict[str, Set[str]] = defaultdict(set)
-        for sym, d, c, v in conn.execute(
-            f"SELECT symbol, date, close, volume FROM daily_price WHERE symbol IN ({sym_marks})",
+        for sym, d, o, c, v in conn.execute(
+            f"SELECT symbol, date, open, close, volume FROM daily_price WHERE symbol IN ({sym_marks})",
             tuple(all_syms),
         ).fetchall():
             idx = cal_idx.get(d)
-            if idx is None:
-                continue
-            if c is None or not math.isfinite(float(c)) or float(c) <= 0:
+            if idx is None or c is None or not math.isfinite(float(c)) or float(c) <= 0:
                 continue
             raw_close_mat[sym][idx] = float(c)
-            if not bool(ok_map[sym][idx]):
-                causal_suspect_dates[sym].add(d)
-                continue
+            if o is not None and math.isfinite(float(o)) and float(o) > 0:
+                raw_open_mat[sym][idx] = float(o)
             if v is not None and math.isfinite(float(v)) and float(v) >= 0:
-                causal_dv[sym][idx] = float(c) * float(v)
+                raw_vol_mat[sym][idx] = float(v)
 
-        mkt_dv_map = load_market_daily_dv(conn, set(calendar), causal_suspect_dates)
-        mkt_tot_dv = np.array([mkt_dv_map.get(d, (0.0, 0))[0] for d in calendar], dtype=float)
-
-        # 2. Repair unit breaks into continuous `cac_star` and rebuild sanitized + bridged causal_mcap
+        # 2. Repair unit breaks & fill verified true big moves into continuous `cac_star`
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
         raw_mc_by_idx: Dict[str, Dict[int, float]] = defaultdict(dict)
         for sym, d, mc in conn.execute(
@@ -521,18 +525,37 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
 
         cac_star_map: Dict[str, np.ndarray] = {}
         unit_breaks_map: Dict[str, List[str]] = {}
+        n_bad_open_causal = 0
         for sym in all_syms:
-            star, brks = repair_unit_breaks_causal(raw_close_mat[sym], ok_map[sym], cac_map[sym], raw_mc_by_idx.get(sym, {}))
+            star, brks, trues = repair_unit_breaks_causal(raw_close_mat[sym], ok_map[sym], cac_map[sym], raw_mc_by_idx.get(sym, {}))
             cac_star_map[sym] = star
             if brks:
                 unit_breaks_map[sym] = [calendar[b] for b in brks]
+            true_set = set(trues)
+            rc_s, ro_s, rv_s, ok_s = raw_close_mat[sym], raw_open_mat[sym], raw_vol_mat[sym], ok_map[sym]
+            for idx in range(n_days):
+                if not (math.isfinite(float(rc_s[idx])) and float(rc_s[idx]) > 0.0):
+                    continue
+                if bool(ok_s[idx]) or (idx in true_set):
+                    if not (math.isfinite(float(ro_s[idx])) and float(ro_s[idx]) > 0.0):
+                        n_bad_open_causal += 1
+                    if math.isfinite(float(rv_s[idx])) and float(rv_s[idx]) >= 0.0:
+                        causal_dv[sym][idx] = float(rc_s[idx]) * float(rv_s[idx])
+                else:
+                    causal_suspect_dates[sym].add(calendar[idx])
+
+        mkt_dv_map = load_market_daily_dv(conn, set(calendar), causal_suspect_dates)
+        mkt_tot_dv = np.array([mkt_dv_map.get(d, (0.0, 0))[0] for d in calendar], dtype=float)
 
         rebuilt_mcap: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_mcap_set: Dict[str, Set[str]] = {s: set() for s in all_syms}
+        n_mcap_dropped_causal = 0
         for sym, pts in mcap_raw.items():
             cs = cac_star_map[sym]
             cs_by_d = {calendar[i]: float(cs[i]) for i in range(n_days) if math.isfinite(float(cs[i]))}
-            for d, mc_v in sanitize_symbol_mcap_series(pts, cs_by_d):
+            cleaned = sanitize_symbol_mcap_series(pts, cs_by_d)
+            n_mcap_dropped_causal += len(pts) - len(cleaned)
+            for d, mc_v in cleaned:
                 idx = cal_idx.get(d)
                 if idx is not None:
                     rebuilt_mcap[sym][idx] = mc_v
@@ -581,6 +604,8 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
     shared["causal_adj_close_matrix"] = cac_star_map
     shared["causal_mcap_matrix"] = rebuilt_mcap
     shared["unit_breaks"] = unit_breaks_map
+    shared["n_mcap_dropped"] = int(n_mcap_dropped_causal)
+    shared["n_bad_open_rows"] = int(n_bad_open_causal)
     shared["dv_matrix"] = causal_dv
     shared["mkt_tot_dv"] = mkt_tot_dv
     shared["raw_mcap_dates"] = raw_mcap_dates

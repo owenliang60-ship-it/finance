@@ -350,12 +350,39 @@ def test_rf20_strict_cooldown_is_oos_isolation_and_neg_rate_gate() -> None:
     assert np.all(sf["target_w"][2:22] == 0.5)
     assert sf["target_w"][22] == 1.0
 
-    # Re-sell during cooldown resets 20-day timer: E6 at idx 2, then E1 at idx 4, E6 again at idx 5 -> stays 0.5 until idx 25!
-    states_re = ["NEUTRAL", "WARM", "NEUTRAL", "NEUTRAL", "WARM", "NEUTRAL"] + ["NEUTRAL"] * 25
+    # Repeated sell during R_F20 cooldown (day 5) is IGNORED; re-enters strictly at day 20 (idx 22)!
+    states_re = ["NEUTRAL", "WARM", "NEUTRAL", "NEUTRAL", "WARM", "NEUTRAL", "WARM", "NEUTRAL"] + ["NEUTRAL"] * 25
     sf2 = build_strategy_target_series("S4_R_F20", states_re, first_signal_idx=0)
     assert sf2["n_fallback_reentries"] == 0
-    assert np.all(sf2["target_w"][2:25] == 0.5)
-    assert sf2["target_w"][25] == 1.0
+    assert np.all(sf2["target_w"][2:22] == 0.5)
+    assert sf2["target_w"][22] == 1.0
+
+    # LOO reselect_loo.all_positive requires EVERY held-out fold > 0 (not just positive mean/median)
+    from backtest.theme_crowding.sb_study import _compute_dual_loo
+
+    def _mk_row(ta: float, trig: bool, shp: float) -> dict:
+        return {
+            "timing_alpha": ta, "triggered": trig, "sharpe": shp, "cagr": 0.10, "max_dd": -0.15,
+            "delta_cagr_vs_bh": 0.0, "delta_sharpe_vs_ref": shp - 0.7, "delta_sharpe_vs_bh": shp - 0.7,
+            "delta_mdd_vs_bh": 0.0, "delta_cagr_vs_ref": 0.0, "delta_cagr_vs_static": 0.0,
+            "delta_sharpe_vs_static": 0.0, "time_in_market": 0.6, "n_trades": 2 if trig else 0,
+            "n_round_trips": 1 if trig else 0, "n_catchup_trades": 0, "total_cost": 0.002,
+            "n_normal_reentries_adm": 1 if trig else 0, "n_fallback_reentries_adm": 0, "quarter_timing_alpha": {},
+        }
+
+    fake_full = {
+        f"B{i}": {
+            "C_Y": _mk_row(-0.01 if i == 0 else 0.03, True, 1.0),
+            "C_R": _mk_row(0.01, True, 0.8),
+            "BH50": _mk_row(0.0, False, 0.7),
+            "BH": _mk_row(0.0, False, 0.7),
+        }
+        for i in range(5)
+    }
+    loo_res = _compute_dual_loo(fake_full, fake_full, fake_full, list(fake_full.keys()), ["C_Y", "C_R"], "C_Y")
+    assert loo_res["reselect_loo"]["held_out_pos_count"] == 4
+    assert loo_res["reselect_loo"]["held_full_mean"] > 0.0
+    assert loo_res["reselect_loo"]["all_positive"] is False
 
     # 2. OOS fwd_valid min_start_idx strictly excludes split_idx - 1 (June 30)
     cal = _weekdays(date(2025, 6, 16), 30)

@@ -909,16 +909,13 @@ def build_strategy_target_series(
         if in_cut:
             reentered = False
             if re_code == "R_F20":
-                if sell_fire:
+                # Fixed 20-trading-day holding cooldown: ignore repeated sell signals while already cut
+                days_in_cut += 1
+                if days_in_cut >= 20:
+                    in_cut = False
                     days_in_cut = 0
-                    sell_idxs.append(t)
-                else:
-                    days_in_cut += 1
-                    if days_in_cut >= 20:
-                        in_cut = False
-                        days_in_cut = 0
-                        norm_re_idxs.append(t)
-                        reentered = True
+                    norm_re_idxs.append(t)
+                    reentered = True
             else:
                 if (
                     (re_code == "R_LOW" and st in LOW_STATES)
@@ -1028,6 +1025,7 @@ def simulate_admitted_segments(
     step_indices: List[int] = []
     step_rets: List[float] = []
     step_w_before: List[float] = []
+    step_w_active: List[float] = []
     step_turnovers: List[float] = []
     step_costs: List[float] = []
     trades: List[dict] = []
@@ -1152,6 +1150,7 @@ def simulate_admitted_segments(
             step_indices.append(i)
             step_rets.append(step_r)
             step_w_before.append(w_pre)
+            step_w_active.append(active_w)
             step_turnovers.append(turn_i)
             step_costs.append(cost_i)
 
@@ -1209,6 +1208,7 @@ def simulate_admitted_segments(
         "step_indices": np.asarray(step_indices, dtype=int),
         "step_ret": step_ret_arr,
         "step_w_before": w_before_arr,
+        "step_w_active": np.asarray(step_w_active, dtype=float),
         "full_eq": full_eq,
         "trades": trades,
         "quarter_timing_alpha": quarter_ta,
@@ -1723,10 +1723,9 @@ def _compute_dual_loo(
     reselect_oos_med = _median_finite(held_oos_tas)
     held_out_pos_cnt = int(sum(1 for v in held_full_tas if v > 1e-12))
     reselect_all_pos = bool(
-        reselect_full_mean is not None
-        and reselect_full_mean > 0.0
-        and reselect_full_med is not None
-        and reselect_full_med > 0.0
+        subset19_all_pos
+        and held_full_tas
+        and all(v > 1e-12 for v in held_full_tas)
     )
 
     return {
@@ -1865,22 +1864,34 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
     sell_card = _gate_for(is_best_sell, loo_sell, SELL_REENTRY_STRATEGIES)
     add_card = _gate_for(is_best_add, loo_add, ADD_STRATEGIES)
 
-    # Actual drawdown coverage of IS-selected sell strategy (reduced exposure w < 0.99 in [p-20, p+10])
-    dd_tot_s = dd_cov_s = 0
+    # Actual simulated drawdown coverage of IS-selected sell strategy in [p-20, p+10]
+    dd_tot_s = dd_low_exp = dd_fresh_trim = 0
     for bid in main_ids:
         s = sb_data["series"][bid]
         fs = int(s["first_signal_idx"])
         em = build_earn_mask(sb_data["calendar"], sb_data["admission"][bid], first_signal_idx=fs, b_ret=s["b_ret"])
-        tw = build_strategy_target_series(is_best_sell, s["states_main"], fs)["target_w"]
+        tinfo = build_strategy_target_series(is_best_sell, s["states_main"], fs)
+        sim_s = simulate_admitted_segments(
+            s["b_ret"], s["b_on"], tinfo["target_w"], em,
+            entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, init_w=tinfo["init_w"],
+        )
+        low_days = {int(idx) for idx, aw in zip(sim_s["step_indices"].tolist(), sim_s["step_w_active"].tolist()) if aw < 1.0 - 1e-9}
+        trim_days = {int(tr["exec_idx"]) for tr in sim_s["trades"] if (not tr["is_catchup"]) and tr["to_w"] < tr["from_w"] - 1e-12}
         for ep in find_major_drawdowns(s["b_nav"], fs, dd_thresh=0.15, rebound_thresh=0.10):
             p = ep["peak_idx"]
             if not em[p]:
                 continue
             dd_tot_s += 1
-            seg = tw[max(fs, p - 20) : min(len(tw), p + 11)]
-            if np.any(np.isfinite(seg) & (seg < 0.99)):
-                dd_cov_s += 1
-    sell_card["actual_dd15_covered"] = {"n_covered": int(dd_cov_s), "n_drawdowns": int(dd_tot_s)}
+            lo_w, hi_w = max(fs, p - 20), min(len(em) - 1, p + 10)
+            if any(lo_w <= d_i <= hi_w for d_i in low_days):
+                dd_low_exp += 1
+            if any(lo_w <= d_i <= hi_w for d_i in trim_days):
+                dd_fresh_trim += 1
+    sell_card["actual_dd15_covered"] = {
+        "n_dd_low_exposure_in_window": int(dd_low_exp),
+        "n_dd_fresh_trim_exec_in_window": int(dd_fresh_trim),
+        "n_drawdowns": int(dd_tot_s),
+    }
 
     counter_cards: Dict[str, dict] = {}
     for xk in STATIC_COUNTER_STRATEGIES:

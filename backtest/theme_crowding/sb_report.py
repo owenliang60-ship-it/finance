@@ -339,7 +339,7 @@ def _svg_tp_small_multiples(cells: Mapping[str, Mapping[str, dict]]) -> str:
         meta = TURNING_POINT_META[k]
         vals = [float(cells[k][str(h)]["ex_mean"] or 0.0) * 100.0 for h in HORIZONS]
         n20 = cells[k]["20"]["n_events"]
-        w, h_svg, mid_y = 210, 118, 60.0
+        w, h_svg, mid_y = 210, 138, 66.0
         bars = [f'<line x1="12" y1="{mid_y}" x2="{w - 12}" y2="{mid_y}" stroke="#C9C3B8" stroke-width="1"/>']
         for i, (hor, v) in enumerate(zip(HORIZONS, vals)):
             x = 22 + i * 36
@@ -349,7 +349,7 @@ def _svg_tp_small_multiples(cells: Mapping[str, Mapping[str, dict]]) -> str:
             bars.append(f'<rect x="{x}" y="{y:.1f}" width="22" height="{max(1.0, bh):.1f}" rx="2" fill="{col}"/>')
             ty = y - 3 if v >= 0 else y + bh + 10
             bars.append(f'<text x="{x + 11}" y="{ty:.1f}" text-anchor="middle" font-size="9.5" fill="#1C1F24">{v:+.1f}%</text>')
-            bars.append(f'<text x="{x + 11}" y="{h_svg - 4}" text-anchor="middle" font-size="9.5" fill="#5B6470">{hor}d</text>')
+            bars.append(f'<text x="{x + 11}" y="{h_svg - 6}" text-anchor="middle" font-size="9.5" fill="#5B6470">{hor}d</text>')
         cards.append(
             f'<div class="sm-box"><div class="sm-title"><strong>{k}</strong> {_esc(meta["name_zh"])}'
             f' <span class="muted">({n20}次)</span></div>'
@@ -612,12 +612,20 @@ def render_single_bucket_html(
         if s != "BH"
     )
     e5_miss = res["turning_points"]["main"]["miss_rates"]["E5"]
-    sell_dd_cov = sell_rc.get("actual_dd15_covered", {"n_covered": 0, "n_drawdowns": e5_miss["n_drawdowns"]})
+    sell_dd_cov = sell_rc.get(
+        "actual_dd15_covered",
+        {"n_dd_low_exposure_in_window": 0, "n_dd_fresh_trim_exec_in_window": 0, "n_drawdowns": e5_miss["n_drawdowns"]},
+    )
     x1_m = sm_main["X1"]
-    worst_neg = int(worst_m.get("n_neg_trig", 0))
     dnd_strats = [s for s in ALL_STRATEGIES if sm_main[s].get("do_not_do_pass")]
-    dnd_badge_txt = "通过硬规避门控" if dnd_strats else "三类实证误区（警示）"
-    dnd_badge_cls = "badge-red" if dnd_strats else "badge-yellow"
+    if dnd_strats:
+        card4_strat = min(dnd_strats, key=lambda s: sm_main[s]["timing_alpha_mean"] or 0.0)
+        dnd_badge_txt, dnd_badge_cls = "通过硬规避门控", "badge-red"
+    else:
+        card4_strat = worst_sr
+        dnd_badge_txt, dnd_badge_cls = "实证误区警示", "badge-yellow"
+    card4_m = sm_main[card4_strat]
+    card4_neg = int(card4_m.get("n_neg_trig", 0))
     headline = (
         "1）全自动机械减仓证据不足，高位退红太稀疏且常靠下轮亮灯追回；"
         "2）唯一跨桶亮点是「低分放量急跌」左侧加仓线索，但仍未跨过全部机械硬线；"
@@ -796,7 +804,7 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
         <div class="rc-head"><span class="rc-title">1. 什么时候减仓</span><span class="{sell_v_cls}">{sell_v_txt}</span></div>
         <div class="rc-act">
           <strong>事前锁定方案（{_esc(_plain_strat_name(sell_rc["strategy"]))}）</strong>：同轮二次退红（破 8.5）减半。<br/>
-          全样本触发桶中位择时贡献 <strong>{_fmt_pct(sell_fs["timing_alpha_trig_med"])}</strong>，样本外（后 6 季）翻负至 <strong>{_fmt_pct(sell_os["timing_alpha_trig_med"])}</strong>；同轮二次退红信号本身漏报率 <strong>{_fmt_pct(e5_miss["miss_rate"], signed=False, digits=1)}</strong>（该策略实际减仓覆盖 {sell_dd_cov["n_covered"]}/{sell_dd_cov["n_drawdowns"]} 次大跌）。
+          全样本触发桶中位择时贡献 <strong>{_fmt_pct(sell_fs["timing_alpha_trig_med"])}</strong>，样本外（后 6 季）翻负至 <strong>{_fmt_pct(sell_os["timing_alpha_trig_med"])}</strong>；同轮二次退红信号本身漏报率 <strong>{_fmt_pct(e5_miss["miss_rate"], signed=False, digits=1)}</strong>（该策略窗口内处于减仓低敞口 {sell_dd_cov.get("n_dd_low_exposure_in_window", 0)}/{sell_dd_cov["n_drawdowns"]} 次，其中窗口内新触发减仓成交 {sell_dd_cov.get("n_dd_fresh_trim_exec_in_window", 0)}/{sell_dd_cov["n_drawdowns"]} 次）。
         </div>
         <div class="rc-foot">
           实证底气：{sell_fs["n_triggered"]}/20 桶触发（{sell_win_n} 胜 {sell_fs["n_triggered"] - sell_win_n} 负）· 全池均值 {_fmt_pct(sell_fs["timing_alpha_mean"])} · 前后半段不一致。全样本较优的是{_esc(_plain_strat_name(best_sr_full))}（{_fmt_pct(best_sr_m["timing_alpha_mean"])}），仅作主观仓位提醒。
@@ -828,7 +836,7 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
       <div class="rule-card">
         <div class="rc-head"><span class="rc-title">4. 绝对别做什么</span><span class="{dnd_badge_cls}">{dnd_badge_txt}</span></div>
         <div class="rc-act">
-          <strong>① 别等彻底灭灯（&lt;7.5）才卖还死等冷清/固定躲 20 天</strong>（{_esc(_plain_strat_name(worst_sr))} 全池均值 <strong>{_fmt_pct(worst_m["timing_alpha_mean"])}</strong>，{worst_neg}负/{worst_m["n_triggered"]}触发）：卖晚又接晚两头挨打。<br/>
+          <strong>① 别等彻底灭灯（&lt;7.5）才卖还死等冷清/固定躲 20 天</strong>（{_esc(_plain_strat_name(card4_strat))} 全池均值 <strong>{_fmt_pct(card4_m["timing_alpha_mean"])}</strong>，{card4_neg}负/{card4_m["n_triggered"]}触发）：卖晚又接晚两头挨打。<br/>
           <strong>② 别盲信缩量冷清抄底</strong>（冷清低分 40 日超额 {_fmt_pct(e8_40["ex_mean"])}，无优势）；<strong>③ 慎用常态见红清仓</strong>（虽单位敞口择时微正 {_fmt_pct(x1_m["timing_alpha_mean"])}，但牛市主升浪踏空拖累长期复利）。
         </div>
         <div class="rc-foot">
@@ -1236,7 +1244,7 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
       ["准入季初对齐", (kpi.cu ?? 0) + " 次", ""],
     ].map(r => '<div class="kpi-row"><span class="muted">' + r[0] + '</span><strong class="' + r[2] + '">' + r[1] + "</strong></div>").join("");
 
-    const W = 820, pL = 48, pR = 14, pW = W - pL - pR;
+    const W = 820, pL = 48, pR = 30, pW = W - pL - pR;
     const xOf = i => pL + (i / Math.max(1, N - 1)) * pW;
 
     // Helper for non-admitted shading rects
@@ -1301,8 +1309,8 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
       '<line class="xhair" x1="-10" y1="' + pT1 + '" x2="-10" y2="' + (H1 - 12) + '" stroke="#1F5F5B" stroke-width="1" stroke-dasharray="3,2"/>' +
       "</svg>";
 
-    // Chart 2: Crowding Score 0..10 + thresholds
-    const H2 = 138, pT2 = 16, pB2 = 16, ph2 = H2 - pT2 - pB2;
+    // Chart 2: Crowding Score 0..10 + staggered thresholds (left: 9.0/8.0/5.0, right: 8.5/7.5)
+    const H2 = 156, pT2 = 18, pB2 = 16, ph2 = H2 - pT2 - pB2;
     const y2 = v => pT2 + (1 - v / 10.0) * ph2;
     let path2 = "", pen = false;
     for (let i = 0; i < N; i++) {{
@@ -1312,12 +1320,17 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
       pen = true;
     }}
     const thrLines = (mode === "m"
-      ? [[9.0, "#C0392B", "9.0"], [8.5, "#C0392B", "8.5"], [8.0, "#E0A800", "8.0"], [7.5, "#E0A800", "7.5"], [5.0, "#8C95A0", "5.0"]]
-      : [[9.0, "#C0392B", "9.0"], [8.0, "#E0A800", "8.0"], [5.0, "#8C95A0", "5.0"]]
-    ).map(t =>
-      '<line x1="' + pL + '" y1="' + y2(t[0]).toFixed(1) + '" x2="' + (W - pR) + '" y2="' + y2(t[0]).toFixed(1) + '" stroke="' + t[1] + '" stroke-width="0.9" stroke-dasharray="3,3" opacity="0.75"/>' +
-      '<text x="' + (pL - 5) + '" y="' + (y2(t[0]) + 3).toFixed(1) + '" text-anchor="end" font-size="9.5" fill="' + t[1] + '">' + t[2] + '</text>'
-    ).join("");
+      ? [[9.0, "#C0392B", "9.0", "L"], [8.5, "#C0392B", "8.5", "R"], [8.0, "#E0A800", "8.0", "L"], [7.5, "#E0A800", "7.5", "R"], [5.0, "#8C95A0", "5.0", "L"]]
+      : [[9.0, "#C0392B", "9.0", "L"], [8.0, "#E0A800", "8.0", "L"], [5.0, "#8C95A0", "5.0", "L"]]
+    ).map(t => {{
+      const isR = t[3] === "R";
+      const tx = isR ? (W - pR + 4) : (pL - 5);
+      const anc = isR ? "start" : "end";
+      return (
+        '<line x1="' + pL + '" y1="' + y2(t[0]).toFixed(1) + '" x2="' + (W - pR) + '" y2="' + y2(t[0]).toFixed(1) + '" stroke="' + t[1] + '" stroke-width="0.9" stroke-dasharray="3,3" opacity="0.75"/>' +
+        '<text x="' + tx + '" y="' + (y2(t[0]) + 3).toFixed(1) + '" text-anchor="' + anc + '" font-size="9.5" fill="' + t[1] + '">' + t[2] + '</text>'
+      );
+    }}).join("");
     w2.innerHTML =
       '<svg class="sync-svg" data-panel="2" viewBox="0 0 ' + W + ' ' + H2 + '" width="100%" height="' + H2 + '">' +
       '<text x="' + pL + '" y="12" font-size="11" font-weight="600" fill="#1C1F24">② 拥挤度综合分 (0–10) 与进出阈值线</text>' +
@@ -1346,10 +1359,15 @@ details.app-block summary {{ cursor: pointer; font-weight: 700; font-size: 14px;
       }}
       return p;
     }}
-    // Quarter date ticks on X axis
+    // Quarter date ticks on X axis (anchor first=start, last=end to avoid right-edge clipping)
+    const stepX = Math.max(1, Math.floor(N / 6));
+    const tickIdxs = [];
+    for (let i = 0; i < N; i += stepX) tickIdxs.push(i);
     let xTicks = "";
-    for (let i = 0; i < N; i += Math.max(1, Math.floor(N / 6))) {{
-      xTicks += '<text x="' + xOf(i).toFixed(1) + '" y="' + (H3 - 5) + '" text-anchor="middle" font-size="10" fill="#5B6470">' + DATES[i].slice(0, 7) + "</text>";
+    for (let k = 0; k < tickIdxs.length; k++) {{
+      const i = tickIdxs[k];
+      const anc = k === 0 ? "start" : (k === tickIdxs.length - 1 ? "end" : "middle");
+      xTicks += '<text x="' + xOf(i).toFixed(1) + '" y="' + (H3 - 5) + '" text-anchor="' + anc + '" font-size="10" fill="#5B6470">' + DATES[i].slice(0, 7) + "</text>";
     }}
     w3.innerHTML =
       '<svg class="sync-svg" data-panel="3" viewBox="0 0 ' + W + ' ' + H3 + '" width="100%" height="' + H3 + '">' +

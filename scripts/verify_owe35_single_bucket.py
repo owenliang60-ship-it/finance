@@ -88,9 +88,23 @@ ALL_STRATS = ("BH", "BH50") + SELL_REENTRY_STRATS + STATIC_STRATS + ADD_STRATS
 
 FLOAT_TOL = 1e-9
 IS_OOS_SPLIT_DATE = "2025-07-01"
+EXPECTED_CODE_VERSION = "4c9da30bd5001102"
 _SELL_SIMPLICITY = {"S2": 0, "S1": 1, "S3": 2, "S4": 3}
 _RE_SIMPLICITY = {"R_LOW": 0, "R_HV": 1, "R_COLD": 2, "R_F20": 3}
 _ADD_SIMPLICITY = {"C_Y": 0, "C_R": 1}
+_STRAT_META: Dict[str, dict] = {
+    "BH": {"group": "baseline", "init_w": 1.0, "label_zh": "死拿满仓 (BH)"},
+    "BH50": {"group": "baseline", "init_w": 0.5, "label_zh": "死拿半仓 (BH50)"},
+    "X1": {"group": "static_counter", "init_w": 1.0, "label_zh": "反例：见红灯就清仓 (X1)"},
+    "X2": {"group": "static_counter", "init_w": 1.0, "label_zh": "反例：见黄/红灯就减半 (X2)"},
+    "C_Y": {"group": "add", "init_w": 0.5, "label_zh": "左侧加仓：低分放量急跌加满·见黄灯回半仓 (C_Y)"},
+    "C_R": {"group": "add", "init_w": 0.5, "label_zh": "左侧加仓：低分放量急跌加满·见红灯回半仓 (C_R)"},
+}
+_S_ZH = {"S1": "首次退红减半", "S2": "二次退红减半", "S3": "二次退红清仓", "S4": "彻底灭灯减半"}
+_R_ZH = {"R_LOW": "进低分区(<5)接回", "R_HV": "低分放量急跌接回", "R_COLD": "低分缩量冷清接回", "R_F20": "固定躲20日接回"}
+for _sc in SELL_CODES:
+    for _rc in REENTRY_CODES:
+        _STRAT_META[f"{_sc}_{_rc}"] = {"group": "sell_reentry", "init_w": 1.0, "label_zh": f"{_S_ZH[_sc]} × {_R_ZH[_rc]}"}
 
 
 def loads_strict_json(text: str) -> Any:
@@ -261,14 +275,32 @@ def indep_detect_turning_points_rle(states: Sequence[str], first_signal_idx: int
             runs.append((st, t, 1))
 
     events: Dict[str, List[int]] = {k: [] for k in TURNING_KEYS}
+    events_ex: Dict[str, List[int]] = {k: [] for k in TURNING_KEYS}
     extended: Dict[str, List[int]] = {"E4_ge2": [], "E5_ge2": [], "E5_ge3": []}
+    extended_ex: Dict[str, List[int]] = {"E4_ge2": [], "E5_ge2": [], "E5_ge3": []}
+    valid_days = sum(c for _, _, c in runs)
+    warm_days = sum(c for st, _, c in runs if st == "WARM")
+    red_days = sum(c for st, _, c in runs if st == "CROWDED")
+    lamp_days = warm_days + red_days
     if not runs:
-        return {"events": events, "extended": extended, "n_episodes": 0}
+        return {
+            "events": events, "events_excl_born_lit": events_ex, "extended": extended, "extended_excl_born_lit": extended_ex,
+            "n_episodes": 0,
+            "summary": {
+                "valid_days": 0, "lamp_days": 0, "warm_days": 0, "red_days": 0,
+                "lamp_day_share": 0.0, "red_day_share": 0.0,
+                "n_episodes": 0, "n_born_lit_episodes": 0, "n_red_in_total": 0, "n_red_out_total": 0,
+            },
+        }
 
     in_ep = runs[0][0] in LAMP_STATES
+    cur_born = in_ep
     n_episodes = 1 if in_ep else 0
+    n_born = 1 if cur_born else 0
     ep_in = 1 if runs[0][0] == "CROWDED" else 0
     ep_out = 0
+    n_rin = ep_in
+    n_rout = 0
 
     for idx_r in range(1, len(runs)):
         prev_st = runs[idx_r - 1][0]
@@ -277,44 +309,75 @@ def indep_detect_turning_points_rle(states: Sequence[str], first_signal_idx: int
         cl = cur_st in LAMP_STATES
 
         if cl and not pl:
-            in_ep = True
+            in_ep, cur_born = True, False
             n_episodes += 1
             ep_in = 0
             ep_out = 0
             events["E1"].append(cur_t)
+            events_ex["E1"].append(cur_t)
 
         if cur_st == "CROWDED" and prev_st != "CROWDED" and in_ep:
             ep_in += 1
+            n_rin += 1
             if ep_in == 1:
                 events["E2"].append(cur_t)
+                if not cur_born:
+                    events_ex["E2"].append(cur_t)
             else:
                 if ep_in == 2:
                     events["E4"].append(cur_t)
+                    if not cur_born:
+                        events_ex["E4"].append(cur_t)
                 extended["E4_ge2"].append(cur_t)
+                if not cur_born:
+                    extended_ex["E4_ge2"].append(cur_t)
 
         if prev_st == "CROWDED" and cur_st != "CROWDED" and in_ep:
             ep_out += 1
+            n_rout += 1
             if ep_out == 1:
                 events["E3"].append(cur_t)
+                if not cur_born:
+                    events_ex["E3"].append(cur_t)
             else:
                 if ep_out == 2:
                     events["E5"].append(cur_t)
+                    if not cur_born:
+                        events_ex["E5"].append(cur_t)
                 extended["E5_ge2"].append(cur_t)
+                if not cur_born:
+                    extended_ex["E5_ge2"].append(cur_t)
                 if ep_out >= 3:
                     extended["E5_ge3"].append(cur_t)
+                    if not cur_born:
+                        extended_ex["E5_ge3"].append(cur_t)
 
         if pl and not cl:
             events["E6"].append(cur_t)
-            in_ep = False
+            if not cur_born:
+                events_ex["E6"].append(cur_t)
+            in_ep, cur_born = False, False
             ep_in = 0
             ep_out = 0
 
         if cur_st == "PULLBACK_HIGHVOL":
             events["E7"].append(cur_t)
+            events_ex["E7"].append(cur_t)
         elif cur_st == "COLD":
             events["E8"].append(cur_t)
+            events_ex["E8"].append(cur_t)
 
-    return {"events": events, "extended": extended, "n_episodes": n_episodes}
+    return {
+        "events": events, "events_excl_born_lit": events_ex, "extended": extended, "extended_excl_born_lit": extended_ex,
+        "n_episodes": n_episodes,
+        "summary": {
+            "valid_days": int(valid_days), "lamp_days": int(lamp_days), "warm_days": int(warm_days), "red_days": int(red_days),
+            "lamp_day_share": float(lamp_days / valid_days) if valid_days > 0 else 0.0,
+            "red_day_share": float(red_days / valid_days) if valid_days > 0 else 0.0,
+            "n_episodes": int(n_episodes), "n_born_lit_episodes": int(n_born),
+            "n_red_in_total": int(n_rin), "n_red_out_total": int(n_rout),
+        },
+    }
 
 
 def indep_simulate_interval_split(
@@ -349,28 +412,39 @@ def indep_simulate_interval_split(
         i += 1
 
     if not segs:
-        return {"eq_comp": np.array([1.0]), "step_ret": np.array([]), "w_before": np.array([]), "n_trades": 0, "total_cost": 0.0}
+        return {
+            "eq_comp": np.array([1.0]), "step_ret": np.array([]), "w_before": np.array([]),
+            "step_indices": np.array([], dtype=int), "step_w_active": np.array([]),
+            "n_segments": 0, "n_steps": 0, "n_trades": 0, "n_round_trips": 0,
+            "n_catchup_trades": 0, "n_open_fallback": 0, "total_cost": 0.0,
+            "annual_turnover": None, "total_return": None, "cagr": None, "annual_vol": None,
+            "sharpe": None, "max_dd": None, "calmar": None, "time_in_market": None, "trades": [],
+        }
 
     eq_comp: List[float] = [1.0]
+    step_indices: List[int] = []
     step_rets: List[float] = []
     w_before_all: List[float] = []
-    n_trades = 0
-    tot_cost = 0.0
+    w_active_all: List[float] = []
+    trades_out: List[Tuple[int, float, float, bool]] = []
+    n_trades = n_sells = n_buys = n_catchup = n_open_fb = 0
+    tot_cost = tot_turn = 0.0
 
     for s_k, e_k in segs:
         anchor = s_k - 1
         # Identify exact trade steps inside [s_k .. e_k] by scanning target changes from active_w
-        trade_points: Dict[int, float] = {}
+        trade_points: Dict[int, Tuple[float, float, bool]] = {}
         active_w = float(init_w)
         for t in range(anchor, e_k):
             tw = float(target_w[t]) if math.isfinite(float(target_w[t])) else math.nan
             if math.isfinite(tw) and abs(tw - active_w) > 1e-12:
-                trade_points[t + 1] = tw
+                trade_points[t + 1] = (active_w, tw, t == anchor)
                 active_w = tw
 
         seg_base = eq_comp[-1]
         s_val = float(init_w)
         c_val = 1.0 - float(init_w)
+        cur_aw = float(init_w)
         cur = s_k
         sorted_t = sorted(trade_points.keys()) + [e_k + 1]
 
@@ -384,10 +458,11 @@ def indep_simulate_interval_split(
                 c_path = c_val * cum_c
                 e_path = s_path + c_path
 
-                # Pre-step values for w_before and step_ret
                 s_prev_arr = np.concatenate(([s_val], s_path[:-1]))
                 e_prev_arr = np.concatenate(([s_val + c_val], e_path[:-1]))
+                step_indices.extend(range(cur, nxt))
                 w_before_all.extend((s_prev_arr / e_prev_arr).tolist())
+                w_active_all.extend([cur_aw] * (nxt - cur))
                 step_rets.extend((e_path / e_prev_arr - 1.0).tolist())
                 eq_comp.extend((seg_base * e_path).tolist())
                 s_val = float(s_path[-1])
@@ -395,11 +470,14 @@ def indep_simulate_interval_split(
                 cur = nxt
 
             if nxt <= e_k:
-                # Execute boundary trade at bar `nxt`
-                w_req = trade_points[nxt]
+                old_w, w_req, is_cu = trade_points[nxt]
                 e_start = s_val + c_val
                 w_before_all.append(s_val / e_start if e_start > 0.0 else 0.0)
+                step_indices.append(nxt)
+                cur_aw = w_req
+                w_active_all.append(cur_aw)
                 r_i = float(b_ret[nxt])
+                executed = False
                 if entry == "t1open":
                     involved = (abs(s_val) > 1e-15) or (abs(w_req) > 1e-15)
                     on_v = float(b_on[nxt]) if involved else 0.0
@@ -412,12 +490,14 @@ def indep_simulate_interval_split(
                         fee = c_fee * vol
                         c_post = e_open - s_new - fee
                         if vol > 1e-15 and e_open > 0.0:
-                            n_trades += 1
+                            executed = True
+                            tot_turn += vol / e_open
                             tot_cost += fee / e_open
                         r_intra = ((1.0 + r_i) / (1.0 + on_v) - 1.0) if involved else 0.0
                         s_val = s_new * (1.0 + r_intra)
                         c_val = c_post * (1.0 + r_cash)
                     else:
+                        n_open_fb += 1
                         s_val *= 1.0 + r_i
                         c_val *= 1.0 + r_cash
                         e_b = s_val + c_val
@@ -427,7 +507,8 @@ def indep_simulate_interval_split(
                         s_val = s_new
                         c_val = e_b - s_new - fee
                         if vol > 1e-15 and e_b > 0.0:
-                            n_trades += 1
+                            executed = True
+                            tot_turn += vol / e_b
                             tot_cost += fee / e_b
                 else:  # t1close
                     s_val *= 1.0 + r_i
@@ -439,8 +520,18 @@ def indep_simulate_interval_split(
                     s_val = s_new
                     c_val = e_b - s_new - fee
                     if vol > 1e-15 and e_b > 0.0:
-                        n_trades += 1
+                        executed = True
+                        tot_turn += vol / e_b
                         tot_cost += fee / e_b
+                if executed:
+                    n_trades += 1
+                    if is_cu:
+                        n_catchup += 1
+                    if w_req < old_w:
+                        n_sells += 1
+                    elif w_req > old_w:
+                        n_buys += 1
+                    trades_out.append((nxt, old_w, w_req, is_cu))
                 e_end = s_val + c_val
                 step_rets.append(e_end / e_start - 1.0)
                 eq_comp.append(seg_base * e_end)
@@ -450,22 +541,37 @@ def indep_simulate_interval_split(
     sr_arr = np.asarray(step_rets, dtype=np.float64)
     wb_arr = np.asarray(w_before_all, dtype=np.float64)
     m = len(sr_arr)
+    tot_ret = float(eq_arr[-1] / eq_arr[0] - 1.0)
     cagr = float((eq_arr[-1] / eq_arr[0]) ** (252.0 / float(m)) - 1.0) if eq_arr[-1] > 0 else -1.0
+    ann_vol = float(np.std(sr_arr, ddof=1) * math.sqrt(252.0)) if m >= 2 else 0.0
     ex = sr_arr - r_cash
     ex_sd = float(np.std(ex, ddof=1)) if m >= 2 else 0.0
     sharpe = float(np.mean(ex) / ex_sd * math.sqrt(252.0)) if ex_sd > 1e-12 else 0.0
     rm = np.maximum.accumulate(eq_arr)
     max_dd = float(np.min(eq_arr / rm - 1.0))
+    calmar = float(cagr / abs(max_dd)) if max_dd < -1e-12 else 0.0
     return {
         "eq_comp": eq_arr,
         "step_ret": sr_arr,
         "w_before": wb_arr,
+        "step_indices": np.asarray(step_indices, dtype=int),
+        "step_w_active": np.asarray(w_active_all, dtype=np.float64),
+        "n_segments": len(segs),
+        "n_steps": m,
         "n_trades": n_trades,
+        "n_round_trips": min(n_sells, n_buys),
+        "n_catchup_trades": n_catchup,
+        "n_open_fallback": n_open_fb,
         "total_cost": tot_cost,
+        "annual_turnover": float(tot_turn * (252.0 / float(m))),
+        "total_return": tot_ret,
         "cagr": cagr,
+        "annual_vol": ann_vol,
         "sharpe": sharpe,
         "max_dd": max_dd,
+        "calmar": calmar,
         "time_in_market": float(np.mean(wb_arr)),
+        "trades": trades_out,
     }
 
 
@@ -523,8 +629,9 @@ def indep_reconstruct_all_from_db(
 
         # 2. Load SOX & QQQ PIT snapshots from raw SQL
         pit_snaps: Dict[str, List[Tuple[str, List[str], List[str]]]] = {}
+        pit_meta: Dict[str, dict] = {}
         pit_all_syms: Set[str] = set()
-        for code, fdh_sym in (("SOX", "SOXX"), ("QQQ", "QQQ")):
+        for code, fdh_sym, lbl_zh in (("SOX", "SOXX", "费城半导体指数 (SOX·12%封顶PIT)"), ("QQQ", "QQQ", "纳斯达克100指数 (QQQ·12%封顶PIT)")):
             by_snap: Dict[str, Tuple[Set[str], Set[str]]] = {}
             for sdate, sym, raw_a, inc, reason in conn.execute(
                 "SELECT snapshot_date, symbol, raw_asset, included, filter_reason "
@@ -563,6 +670,17 @@ def indep_reconstruct_all_from_db(
             snaps = [(sd, sorted(by_snap[sd][0]), sorted(by_snap[sd][1] - by_snap[sd][0])) for sd in sorted(by_snap) if by_snap[sd][0]]
             assert snaps and snaps[0][0] < "2022-01-01", f"{code} first_disc_date invalid"
             pit_snaps[code] = snaps
+            pit_meta[code] = {
+                "basket_id": code,
+                "label_zh": lbl_zh,
+                "tier": "pit_etf",
+                "group": "PIT_ANCHORS",
+                "fdh_period_count": int(len(fdh_dates)),
+                "first_disclosure_date": snaps[0][0],
+                "weekly_pit_start": first_w if first_w != "9999-12-31" else None,
+                "n_snapshots": int(len(snaps)),
+                "pit_basis": "pit_fund_disclosure_plus_weekly_snapshot",
+            }
             for _, ms, dx in snaps:
                 pit_all_syms.update(ms)
                 pit_all_syms.update(dx)
@@ -734,10 +852,6 @@ def indep_reconstruct_all_from_db(
                 if ok_k:
                     rbars += 1
                     cac_arr[k] = rck * smult
-                    if math.isfinite(float(vl[k])) and float(vl[k]) >= 0.0:
-                        dv_arr[k] = rck * float(vl[k])
-                else:
-                    causal_susp[sym].add(calendar[k])
                 cb_arr[k] = rbars
 
             on_arr = np.full(n_days, np.nan)
@@ -769,10 +883,7 @@ def indep_reconstruct_all_from_db(
             on_mat[sym] = on_arr
             dv_mat[sym] = dv_arr
 
-        mkt_dv_map = _query_mkt_dv(set(calendar), causal_susp)
-        mkt_tot_dv = np.array([mkt_dv_map.get(d, (0.0, 0))[0] for d in calendar], dtype=np.float64)
-
-        # 6. Causal sanitized mcap + symmetric dual-class fill + raw_mcap_dates + 15d bridge
+        # 6. Causal unit-break repair & verified true big moves + sanitized mcap + dual-class fill + 15d bridge
         mcap_fill: Dict[str, List[str]] = defaultdict(list)
         for p, secs in list(dual_map.items()) + list(DUAL_CLASS_BASE.items()):
             for s in secs:
@@ -794,34 +905,56 @@ def indep_reconstruct_all_from_db(
             if d in cal_idx:
                 raw_mc_by_idx[sym][cal_idx[d]] = fmc
 
-        # Causal unit-break repair into continuous cac_star (matching sb_engine.repair_unit_breaks_causal)
+        n_bad_open_rows = 0
         for sym in all_syms:
-            rc, ok_a, cac_a = rc_mat[sym], ok_mat[sym], cac_mat[sym]
+            rc, ro, vl, ok_a, cac_a = rc_mat[sym], ro_mat[sym], vol_mat[sym], ok_mat[sym], cac_mat[sym]
             mc_idx = raw_mc_by_idx.get(sym, {})
             star = np.full(n_days, np.nan)
-            pt, prc, sm, jm = None, math.nan, 1.0, 1.0
+            dv_s = np.full(n_days, np.nan)
+            pt, prc, pcac, sm, jm = None, math.nan, math.nan, 1.0, 1.0
             for t in range(n_days):
                 rct = float(rc[t])
                 if not (math.isfinite(rct) and rct > 0.0):
                     continue
+                is_valid_day = False
                 if bool(ok_a[t]) and math.isfinite(float(cac_a[t])) and float(cac_a[t]) > 0.0:
                     sm = float(cac_a[t]) / rct
                     star[t] = float(cac_a[t]) * jm
+                    pcac = float(star[t])
+                    is_valid_day = True
                 elif pt is not None:
                     mct, mcp = mc_idx.get(t), mc_idx.get(pt)
                     is_true = mct is not None and mcp is not None and mct > 0 and mcp > 0 and abs(math.log((mct / mcp) / (rct / prc))) <= 0.10
-                    if not is_true:
+                    if is_true:
+                        star[t] = pcac * (rct / prc) if (math.isfinite(pcac) and pcac > 0.0) else (rct * sm * jm)
+                        pcac = float(star[t])
+                        is_valid_day = True
+                    else:
                         jm *= prc / rct
                         star[t] = rct * sm * jm
+                        pcac = float(star[t])
+                if is_valid_day:
+                    if not (math.isfinite(float(ro[t])) and float(ro[t]) > 0.0):
+                        n_bad_open_rows += 1
+                    if math.isfinite(float(vl[t])) and float(vl[t]) >= 0.0:
+                        dv_s[t] = rct * float(vl[t])
+                else:
+                    causal_susp[sym].add(calendar[t])
                 pt, prc = t, rct
             cac_mat[sym] = star
+            dv_mat[sym] = dv_s
+
+        mkt_dv_map = _query_mkt_dv(set(calendar), causal_susp)
+        mkt_tot_dv = np.array([mkt_dv_map.get(d, (0.0, 0))[0] for d in calendar], dtype=np.float64)
 
         cmc_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_mc_set: Dict[str, Set[str]] = {s: set() for s in all_syms}
+        n_mcap_dropped = 0
         for sym, pts in mcap_raw.items():
             cac_sym = cac_mat[sym]
             sh_hist: List[float] = []
             pend: List[float] = []
+            kept_n = 0
             for d, mc in pts:
                 idx = cal_idx.get(d)
                 if idx is None:
@@ -843,11 +976,14 @@ def indep_reconstruct_all_from_db(
                             pend = []
                             cmc_mat[sym][idx] = mc
                             raw_mc_set[sym].add(d)
+                            kept_n += 1
                         continue
                     pend = []
                 sh_hist.append(imp)
                 cmc_mat[sym][idx] = mc
                 raw_mc_set[sym].add(d)
+                kept_n += 1
+            n_mcap_dropped += len(pts) - kept_n
 
         for p, secs in mcap_fill_d.items():
             if p not in cmc_mat:
@@ -1055,6 +1191,8 @@ def indep_reconstruct_all_from_db(
         sp_1d = np.full(n_days, np.nan)
         dvs_1d = np.full(n_days, np.nan)
         dvs_cap_1d = np.full(n_days, np.nan)
+        top1_w = np.full(n_days, np.nan)
+        n_eff = np.full(n_days, np.nan)
         rebal_n: Dict[str, int] = {}
         rebal_w: Dict[str, Dict[str, float]] = {}
 
@@ -1151,6 +1289,10 @@ def indep_reconstruct_all_from_db(
                     v_cur[j] = v_prev[j]
             vc_sum = float(np.sum(v_cur))
             wc = v_cur / vc_sum if vc_sum > 0 else wo.copy()
+            top1_w[t] = float(np.max(wc))
+            s_wc2 = float(np.sum(wc * wc))
+            if s_wc2 > 0.0:
+                n_eff[t] = 1.0 / s_wc2
             if float(np.sum(wo[hc])) >= 0.70:
                 b_ret[t] = vc_sum / vp_sum - 1.0
             if float(np.sum(wo[onok])) >= 0.70:
@@ -1257,12 +1399,12 @@ def indep_reconstruct_all_from_db(
             return c, dv
 
         crowd, d_vol = _comb(s_dvs_r)
-        crowd_cap, _ = _comb(s_dvsc_r)
+        crowd_cap, d_vol_cap = _comb(s_dvsc_r)
         fidx = int(np.flatnonzero(np.isfinite(crowd))[0])
         st_main = indep_run_hyst(crowd, dd_gate, d_vol, fidx, (8.0, 7.5, 9.0, 8.5))
         st_zero = indep_run_hyst(crowd, dd_gate, d_vol, fidx, (8.0, 8.0, 9.0, 9.0))
 
-        # Quarterly admission
+        # Quarterly admission (full 12-field schema)
         q_idx_map: Dict[str, int] = {}
         for i, d in enumerate(calendar):
             ql = _qlabel(d)
@@ -1270,24 +1412,46 @@ def indep_reconstruct_all_from_db(
                 q_idx_map[ql] = i
         adm: Dict[str, dict] = {}
         for ql in ADMISSION_QUARTERS:
-            tq = q_idx_map[ql]
+            tq = q_idx_map.get(ql)
+            if tq is None:
+                adm[ql] = {
+                    "quarter": ql, "start_date": None, "start_idx": None, "n_elig": 0, "n_finite_bars": 0,
+                    "vol_252": None, "qqq_vol_252": None, "vol_threshold": None,
+                    "status": "UNKNOWN", "admitted": False, "vol_only_ref": False, "reason": "quarter_not_in_calendar",
+                }
+                continue
+            d_st = calendar[tq]
+            ne = int(rebal_n.get(d_st, 0))
+            if tq < 252:
+                adm[ql] = {
+                    "quarter": ql, "start_date": d_st, "start_idx": int(tq), "n_elig": ne, "n_finite_bars": 0,
+                    "vol_252": None, "qqq_vol_252": None, "vol_threshold": None,
+                    "status": "UNKNOWN", "admitted": False, "vol_only_ref": False, "reason": "insufficient_calendar_history",
+                }
+                continue
             wb = b_ret[tq - 252 : tq]
             wq = qqq_ret[tq - 252 : tq]
-            ne = int(rebal_n.get(calendar[tq], 0))
-            if not (np.all(np.isfinite(wq)) and int(np.sum(np.isfinite(wb))) >= 240):
-                adm[ql] = {"status": "UNKNOWN", "admitted": False, "vol_only_ref": False, "n_elig": ne}
+            n_fb = int(np.sum(np.isfinite(wb)))
+            qqq_ok = len(wq) == 252 and bool(np.all(np.isfinite(wq)))
+            if not qqq_ok or n_fb < 240:
+                adm[ql] = {
+                    "quarter": ql, "start_date": d_st, "start_idx": int(tq), "n_elig": ne, "n_finite_bars": n_fb,
+                    "vol_252": None, "qqq_vol_252": None, "vol_threshold": None,
+                    "status": "UNKNOWN", "admitted": False, "vol_only_ref": False,
+                    "reason": "qqq_missing" if not qqq_ok else "basket_finite_bars_lt_240",
+                }
             else:
                 vb = float(np.std(wb[np.isfinite(wb)], ddof=1) * math.sqrt(252.0))
                 vq = float(np.std(wq, ddof=1) * math.sqrt(252.0))
-                vp = vb >= max(vq, 0.20)
+                vthr = max(vq, 0.20)
+                vp = vb >= vthr
                 ad = (ne >= 8) and vp
+                st_a = "ADMITTED" if ad else "REJECTED"
+                rsn = "pass" if ad else ("n_elig_lt_8" if ne < 8 else "vol_below_threshold")
                 adm[ql] = {
-                    "status": "ADMITTED" if ad else "REJECTED",
-                    "admitted": ad,
-                    "vol_only_ref": (ne >= 1) and vp,
-                    "n_elig": ne,
-                    "vol_252": vb,
-                    "qqq_vol_252": vq,
+                    "quarter": ql, "start_date": d_st, "start_idx": int(tq), "n_elig": ne, "n_finite_bars": n_fb,
+                    "vol_252": vb, "qqq_vol_252": vq, "vol_threshold": vthr,
+                    "status": st_a, "admitted": ad, "vol_only_ref": (ne >= 1) and vp, "reason": rsn,
                 }
 
         return {
@@ -1300,11 +1464,14 @@ def indep_reconstruct_all_from_db(
             "sp_1d": sp_1d,
             "dvs_1d": dvs_1d,
             "dvs_cap_1d": dvs_cap_1d,
+            "top1_w": top1_w,
+            "n_eff": n_eff,
             "dd60": dd60,
             "dd_gate": dd_gate,
             "crowd": crowd,
             "crowd_dvs_cap": crowd_cap,
             "d_vol": d_vol,
+            "d_vol_cap": d_vol_cap,
             "states_main": st_main,
             "states_zero": st_zero,
             "rebal_n_elig": rebal_n,
@@ -1319,13 +1486,36 @@ def indep_reconstruct_all_from_db(
     for code in ("SOX", "QQQ"):
         series[code] = _build_one(code, [], pit_snaps[code])
 
+    pool_out = {
+        "manifest_as_of": manifest["as_of"],
+        "groups": groups,
+        "baskets": {
+            bid: {
+                "basket_id": bid,
+                "label_zh": manifest["baskets"][bid]["label_zh"],
+                "tier": manifest["baskets"][bid]["tier"],
+                "group": manifest["baskets"][bid]["group"],
+                "expected_count": int(manifest["baskets"][bid]["expected_count"]),
+                "members": baskets_live[bid],
+                "members_sha256": manifest["baskets"][bid]["members_sha256"],
+                "pit_basis": "backfill_approximate",
+            }
+            for bid in manifest["baskets"]
+        },
+        "pit_anchors": pit_meta,
+        "dual_map": dual_map,
+    }
+
     return {
         "calendar": calendar,
         "qqq_ret": qqq_ret,
         "spy_ret": spy_ret,
         "groups": groups,
+        "pool": pool_out,
         "baskets_live": baskets_live,
         "series": series,
+        "n_mcap_dropped": int(n_mcap_dropped),
+        "n_bad_open_rows": int(n_bad_open_rows),
         "ttm_audit": {
             "by_source": src_counts,
             "n_vintage_rows": n_vint_rows,
@@ -1404,29 +1594,31 @@ def _cmp_scalar(name: str, a: Optional[float], b: Optional[float], errs: List[st
     errs.extend(deep_verify_obj(a, b, name, tol))
 
 
-def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple[np.ndarray, float]:
+def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple[np.ndarray, float, List[int], List[int]]:
     n = len(states)
     w = np.full(n, np.nan)
+    norm_re: List[int] = []
+    fb_re: List[int] = []
     if strat == "BH":
         w[fs:] = 1.0
-        return w, 1.0
+        return w, 1.0, norm_re, fb_re
     if strat == "BH50":
         w[fs:] = 0.5
-        return w, 0.5
+        return w, 0.5, norm_re, fb_re
     if strat == "X1":
         lw = 1.0
         for t in range(fs, n):
             if states[t]:
                 lw = 0.0 if states[t] == "CROWDED" else 1.0
             w[t] = lw
-        return w, 1.0
+        return w, 1.0, norm_re, fb_re
     if strat == "X2":
         lw = 1.0
         for t in range(fs, n):
             if states[t]:
                 lw = 0.5 if states[t] in LAMP_STATES else 1.0
             w[t] = lw
-        return w, 1.0
+        return w, 1.0, norm_re, fb_re
     if strat in ("C_Y", "C_R"):
         cw = 0.5
         for t in range(fs, n):
@@ -1436,8 +1628,9 @@ def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple
                     cw = 1.0
                 elif cw >= 0.75 and ((strat == "C_Y" and st in LAMP_STATES) or (strat == "C_R" and st == "CROWDED")):
                     cw = 0.5
+                    norm_re.append(t)
             w[t] = cw
-        return w, 0.5
+        return w, 0.5, norm_re, fb_re
     sc, rc = strat[:2], strat[3:]
     w_cut = 0.0 if sc == "S3" else 0.5
     prev: Optional[str] = None
@@ -1452,6 +1645,7 @@ def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple
                 days_cut += 1
                 if days_cut >= 20:
                     in_cut, days_cut = False, 0
+                    norm_re.append(t)
             w[t] = w_cut if in_cut else 1.0
             continue
         if prev is None:
@@ -1478,22 +1672,24 @@ def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple
         if in_cut:
             reent = False
             if rc == "R_F20":
-                if sfire:
-                    days_cut = 0
-                else:
-                    days_cut += 1
-                    if days_cut >= 20:
-                        in_cut, days_cut, reent = False, 0, True
-            else:
-                if (rc == "R_LOW" and st in LOW_STATES) or (rc == "R_HV" and st == "PULLBACK_HIGHVOL") or (rc == "R_COLD" and st == "COLD") or is_e1:
+                days_cut += 1
+                if days_cut >= 20:
                     in_cut, days_cut, reent = False, 0, True
+                    norm_re.append(t)
+            else:
+                if (rc == "R_LOW" and st in LOW_STATES) or (rc == "R_HV" and st == "PULLBACK_HIGHVOL") or (rc == "R_COLD" and st == "COLD"):
+                    in_cut, days_cut, reent = False, 0, True
+                    norm_re.append(t)
+                elif is_e1:
+                    in_cut, days_cut, reent = False, 0, True
+                    fb_re.append(t)
                 if reent and sfire:
                     in_cut, days_cut = True, 0
         elif sfire:
             in_cut, days_cut = True, 0
         w[t] = w_cut if in_cut else 1.0
         prev = st
-    return w, 1.0
+    return w, 1.0, norm_re, fb_re
 
 
 def _indep_bh_fdr(ps: Sequence[Optional[float]]) -> List[Optional[float]]:
@@ -1540,95 +1736,74 @@ def _indep_find_dd15(nav: np.ndarray, start_idx: int, end_idx: int) -> List[Tupl
     return out
 
 
-def verify_artifacts_against_reconstructed(
-    recon: dict,
-    res: dict,
-    npz_map: Mapping[str, np.ndarray],
-) -> List[str]:
-    """Full-tree recursive verification of export.npz & result.json against raw-DB reconstruction."""
-    errs: List[str] = []
+def _m_fin(vals: Sequence[Optional[float]]) -> Optional[float]:
+    arr = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    return float(np.mean(arr)) if arr else None
+
+
+def _med_fin(vals: Sequence[Optional[float]]) -> Optional[float]:
+    arr = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    return float(np.median(arr)) if arr else None
+
+
+def _build_expected_result(recon: dict) -> dict:
+    """Independently construct the FULL 18-key root `result.json` dict & 38x22x2 HTML KPIs."""
+    if "_expected_result" in recon:
+        return recon["_expected_result"]
+
     cal = recon["calendar"]
     n_days = len(cal)
+    groups = recon["groups"]
+    main_ids = groups["MAIN_20"]
+    narrow_ids = groups["NARROW_11"]
+    semi_ids = groups["SEMI_5"]
+    pit_ids = groups["PIT_ANCHORS"]
+    all_38 = main_ids + narrow_ids + semi_ids + pit_ids
 
-    # 1. Top-level metadata, calendar, pool, ttm_audit, data_hygiene
-    if list(npz_map["calendar"].tolist()) != cal:
-        errs.append("calendar mismatch between export.npz and raw DB")
-    errs.extend(deep_verify_obj(
-        {"as_of": res["as_of"], "calendar_start": res["calendar_start"], "n_days": res["n_days"],
-         "admission_quarters": res["admission_quarters"], "groups": res["pool"]["groups"], "ttm_audit": res["ttm_audit"]},
-        {"as_of": cal[-1], "calendar_start": cal[0], "n_days": n_days,
-         "admission_quarters": list(ADMISSION_QUARTERS), "groups": recon["groups"], "ttm_audit": recon["ttm_audit"]},
-        "meta",
-    ))
-    _cmp_arr("qqq_ret", npz_map["qqq_ret"], recon["qqq_ret"], errs)
-    _cmp_arr("spy_ret", npz_map["spy_ret"], recon["spy_ret"], errs)
-
-    # 2. All 38 baskets: arrays, rebalance weights (<= cap), state codes, admission, census, dvs_sensitivity
-    all_38 = recon["groups"]["MAIN_20"] + recon["groups"]["NARROW_11"] + recon["groups"]["SEMI_5"] + recon["groups"]["PIT_ANCHORS"]
-    dvs_corrs, dvs_mads, dvs_mxds, dvs_agrs = [], [], [], []
+    # 1. Census across all 38 buckets
+    census: Dict[str, dict] = {}
     for bid in all_38:
         rs = recon["series"][bid]
-        for field in ("b_ret", "b_on", "b_nav", "trn_1d", "sp_1d", "dvs_1d", "dvs_cap_1d", "dd60", "dd_gate", "crowd", "crowd_dvs_cap", "d_vol"):
-            _cmp_arr(f"{bid}__{field}", npz_map[f"{bid}__{field}"], rs[field], errs)
-        errs.extend(deep_verify_obj(int(npz_map[f"{bid}__first_active_idx"]), rs["first_active_idx"], f"{bid}.first_active_idx"))
-        errs.extend(deep_verify_obj(int(npz_map[f"{bid}__first_signal_idx"]), rs["first_signal_idx"], f"{bid}.first_signal_idx"))
-        if not np.array_equal(npz_map[f"{bid}__states_main"], np.asarray([STATE_TO_INT[x] for x in rs["states_main"]], dtype=np.int8)):
-            errs.append(f"{bid}: states_main mismatch")
-        if not np.array_equal(npz_map[f"{bid}__states_zero"], np.asarray([STATE_TO_INT[x] for x in rs["states_zero"]], dtype=np.int8)):
-            errs.append(f"{bid}: states_zero mismatch")
-        rw_art = loads_strict_json(str(npz_map[f"{bid}__rebal_weights_json"].item()))
-        errs.extend(deep_verify_obj(rw_art, rs["rebal_weights"], f"{bid}.rebal_weights"))
-        for d_r, wd in rw_art.items():
-            cap_eff = max(0.12, 1.0 / float(len(wd)))
-            if any(float(wv) > cap_eff + 1e-12 for wv in wd.values()):
-                errs.append(f"{bid} {d_r}: weight exceeds cap {cap_eff}")
-        for ql in ADMISSION_QUARTERS:
-            a_art, a_ref = res["admission_by_basket"][bid][ql], rs["admission"][ql]
-            errs.extend(deep_verify_obj(
-                {k: a_art[k] for k in ("status", "admitted", "vol_only_ref", "n_elig")},
-                {k: a_ref[k] for k in ("status", "admitted", "vol_only_ref", "n_elig")},
-                f"adm.{bid}.{ql}",
-            ))
-        # DVS sensitivity
-        ok_d = np.isfinite(rs["crowd"]) & np.isfinite(rs["crowd_dvs_cap"])
-        if int(np.sum(ok_d)) >= 5:
-            v1, v2 = rs["crowd"][ok_d], rs["crowd_dvs_cap"][ok_d]
-            dvs_corrs.append(float(np.corrcoef(v1, v2)[0, 1]))
-            dvs_mads.append(float(np.mean(np.abs(v1 - v2))))
-            dvs_mxds.append(float(np.max(np.abs(v1 - v2))))
-            sc_cap = indep_run_hyst(rs["crowd_dvs_cap"], rs["dd_gate"], rs["d_vol"], int(np.flatnonzero(np.isfinite(rs["crowd_dvs_cap"]))[0]), (8.0, 7.5, 9.0, 8.5))
-            dvs_agrs.append(float(np.mean([rs["states_main"][int(i)] == sc_cap[int(i)] for i in np.flatnonzero(ok_d)])))
-
-    # Admission summary & DVS summary recursive checks
-    exp_adm_sum = {
-        g: {
-            "n_baskets": len(ids),
-            "total_bucket_quarters": len(ids) * len(ADMISSION_QUARTERS),
-            "admitted_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["admitted"]),
-            "vol_only_ref_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["vol_only_ref"]),
-            "unknown_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["status"] == "UNKNOWN"),
+        fs = rs["first_signal_idx"]
+        tp_m = indep_detect_turning_points_rle(rs["states_main"], fs)
+        tp_z = indep_detect_turning_points_rle(rs["states_zero"], fs)
+        dds = _indep_find_dd15(rs["b_nav"], fs, n_days)
+        adm = rs["admission"]
+        meta_b = recon["pool"]["baskets"][bid] if bid in recon["pool"]["baskets"] else recon["pool"]["pit_anchors"][bid]
+        census[bid] = {
+            "basket_id": bid,
+            "label_zh": meta_b["label_zh"],
+            "group": meta_b["group"],
+            "tier": meta_b["tier"],
+            "pit_basis": meta_b["pit_basis"],
+            "first_active_date": cal[rs["first_active_idx"]],
+            "first_signal_date": cal[fs],
+            "admitted_quarters": int(sum(1 for q in ADMISSION_QUARTERS if adm[q]["admitted"])),
+            "vol_only_ref_quarters": int(sum(1 for q in ADMISSION_QUARTERS if adm[q]["vol_only_ref"])),
+            "unknown_quarters": int(sum(1 for q in ADMISSION_QUARTERS if adm[q]["status"] == "UNKNOWN")),
+            "top1_w_med": _med_fin(rs["top1_w"][fs:].tolist()),
+            "n_eff_med": _med_fin(rs["n_eff"][fs:].tolist()),
+            "n_15pct_dd": int(len(dds)),
+            "tp_main_summary": tp_m["summary"],
+            "tp_zero_summary": tp_z["summary"],
+            "tp_main_counts": {k: len(tp_m["events"][k]) for k in TURNING_KEYS},
+            "tp_main_ext_counts": {k: len(tp_m["extended"][k]) for k in ("E4_ge2", "E5_ge2", "E5_ge3")},
         }
-        for g, ids in recon["groups"].items()
-    }
-    errs.extend(deep_verify_obj(res["admission_summary"], exp_adm_sum, "admission_summary"))
-    errs.extend(deep_verify_obj(
-        {k: res["dvs_sensitivity"][k] for k in ("n_baskets", "corr_min", "corr_med", "mean_abs_diff_med", "max_abs_diff_max")},
-        {"n_baskets": len(dvs_corrs), "corr_min": min(dvs_corrs), "corr_med": float(np.median(dvs_corrs)),
-         "mean_abs_diff_med": float(np.median(dvs_mads)), "max_abs_diff_max": max(dvs_mxds)},
-        "dvs_sensitivity",
-    ))
 
-    # 3. Turning-point RLE + full 8x5 + sync placebo_p/q + IS/OOS isolation
-    main_ids = recon["groups"]["MAIN_20"]
-    tp_rle = {b: indep_detect_turning_points_rle(recon["series"][b]["states_main"], recon["series"][b]["first_signal_idx"]) for b in main_ids}
-    for b in main_ids:
-        errs.extend(deep_verify_obj(res["census"][b]["tp_main_counts"], {k: len(tp_rle[b]["events"][k]) for k in TURNING_KEYS}, f"census.{b}"))
-
-    def _verify_tp_panel(art_tp: dict, *, state_k: str, entry: str, date_lo: Optional[str], date_hi: Optional[str], tag: str) -> None:
+    # 2. Turning-point panels (all 6: main, excl_born_lit, t1close, zero_hyst, is, oos)
+    def _build_tp_panel(
+        *,
+        state_k: str = "states_main",
+        entry: str = "t1open",
+        excl_born: bool = False,
+        include_ext: bool = False,
+        date_lo: Optional[str] = None,
+        date_hi: Optional[str] = None,
+    ) -> dict:
         lo_i = next((i for i, d in enumerate(cal) if d >= date_lo), n_days) if date_lo else None
         hi_i = next((i for i, d in enumerate(cal) if d >= date_hi), n_days) if date_hi else n_days
         extra = 0 if entry == "t1open" else 1
-        vb, em_m, tp_m = [], {}, {}
+        vb, em_m, tp_m, dd_m = [], {}, {}, {}
         for b in main_ids:
             s = recon["series"][b]
             fs = s["first_signal_idx"]
@@ -1640,14 +1815,13 @@ def verify_artifacts_against_reconstructed(
                 vb.append(b)
                 em_m[b] = em
                 tp_m[b] = indep_detect_turning_points_rle(s[state_k], fs)
+                dd_m[b] = _indep_find_dd15(s["b_nav"], max(fs, lo_i or 0), hi_i)
         g0 = max(min(recon["series"][b]["first_signal_idx"] for b in vb), lo_i or 0)
-        flat_kh = [(k, h) for k in TURNING_KEYS for h in HORIZONS]
-        icells: Dict[Tuple[str, int], dict] = {}
-        for h in HORIZONS:
-            fv_m, ex_m = {}, {}
-            for b in vb:
-                s = recon["series"][b]
-                br, bo = s["b_ret"], s["b_on"]
+        fv_bh, fr_bh, ex_bh, om_bh = {}, {}, {}, {}
+        for b in vb:
+            s = recon["series"][b]
+            br, bo = s["b_ret"], s["b_on"]
+            for h in HORIZONS:
                 fr = np.full(n_days, np.nan)
                 for t in range(max(s["first_signal_idx"], lo_i or 0), hi_i):
                     lb = t + extra + h
@@ -1662,73 +1836,145 @@ def verify_artifacts_against_reconstructed(
                     else:
                         fr[t] = float(np.prod(1.0 + br[t + 2 : lb + 1]) - 1.0)
                 fv = np.isfinite(fr)
-                fv_m[b] = fv
-                om = float(np.mean(fr[fv])) if np.any(fv) else math.nan
-                ex_m[b] = np.where(fv, fr - om, np.nan)
+                fv_bh[(b, h)] = fv
+                fr_bh[(b, h)] = fr
+                om = float(np.mean(fr[fv])) if np.any(fv) else None
+                om_bh[(b, h)] = om
+                ex_bh[(b, h)] = np.where(fv, fr - om, np.nan) if om is not None else np.full(n_days, np.nan)
 
-            ks_shift = _indep_shift_k(hi_i - g0, h)
-            for k in TURNING_KEYS:
-                ev_b = {}
+        ev_f = "events_excl_born_lit" if excl_born else "events"
+        ex_f = "extended_excl_born_lit" if excl_born else "extended"
+        all_k_miss = list(TURNING_KEYS) + (["E4_ge2", "E5_ge2", "E5_ge3"] if include_ext else [])
+        miss_rates: Dict[str, dict] = {}
+        for k in all_k_miss:
+            is_buy = k in ("E7", "E8")
+            tot_dd = det_dd = 0
+            for b in vb:
+                adm = recon["series"][b]["admission"]
+                eraw = tp_m[b][ev_f][k] if k in TURNING_KEYS else tp_m[b][ex_f][k]
+                eadm = [e for e in eraw if (lo_i is None or e >= lo_i) and e < hi_i and adm.get(_qlabel(cal[e]), {}).get("admitted", False)]
+                for pk, tr in dd_m[b]:
+                    anc = tr if is_buy else pk
+                    if not em_m[b][anc]:
+                        continue
+                    tot_dd += 1
+                    if any((anc - (10 if is_buy else 20)) <= e <= (anc + 10) for e in eadm):
+                        det_dd += 1
+            miss_rates[k] = {
+                "n_drawdowns": int(tot_dd), "n_detected": int(det_dd),
+                "detection_rate": float(det_dd / tot_dd) if tot_dd > 0 else None,
+                "miss_rate": float(1.0 - det_dd / tot_dd) if tot_dd > 0 else None,
+            }
+
+        def _eval_k(k: str, is_ext: bool) -> Dict[str, dict]:
+            ev_b = {}
+            for b in vb:
+                a = np.zeros(n_days, dtype=bool)
+                idxs = tp_m[b][ex_f][k] if is_ext else tp_m[b][ev_f][k]
+                if idxs:
+                    a[idxs] = True
+                ev_b[b] = a
+            out_h: Dict[str, dict] = {}
+            for h in HORIZONS:
+                ks_sh = _indep_shift_k(hi_i - g0, h)
+                pairs: List[Tuple[int, float]] = []
+                rvals, evals, ovals = [], [], []
+                tb_cnt = tv_days = tr_ev = 0
                 for b in vb:
-                    a = np.zeros(n_days, dtype=bool)
-                    if tp_m[b]["events"][k]:
-                        a[tp_m[b]["events"][k]] = True
-                    ev_b[b] = a
-
-                def _sh(ksh: int) -> Tuple[List[Tuple[int, float]], Optional[float]]:
-                    ps: List[Tuple[int, float]] = []
-                    for b in vb:
-                        sl = ev_b[b][g0:hi_i]
-                        rk = sl if ksh == 0 else np.roll(sl, ksh)
-                        cand = np.flatnonzero(rk & fv_m[b][g0:hi_i])
-                        last = -10**9
-                        for pos in cand.tolist():
-                            if pos - last > h:
-                                ps.append((g0 + pos, float(ex_m[b][g0 + pos])))
-                                last = pos
-                    if not ps:
-                        return ps, None
-                    bins: Dict[int, List[float]] = defaultdict(list)
-                    for tt, vv in ps:
-                        bins[tt // 5].append(vv)
-                    return ps, float(np.mean([float(np.mean(vs)) for vs in bins.values()]))
-
-                pairs, cm = _sh(0)
+                    fv = fv_bh[(b, h)]
+                    tv_days += int(np.sum(fv))
+                    cand = np.flatnonzero(ev_b[b] & fv)
+                    tr_ev += int(len(cand))
+                    kept: List[int] = []
+                    last = -10**9
+                    for pos in cand.tolist():
+                        if pos - last > h:
+                            kept.append(pos)
+                            last = pos
+                    if kept:
+                        tb_cnt += 1
+                    for pos in kept:
+                        evv = float(ex_bh[(b, h)][pos])
+                        pairs.append((pos, evv))
+                        evals.append(evv)
+                        rvals.append(float(fr_bh[(b, h)][pos]))
+                        ovals.append(float(om_bh[(b, h)]))
                 bins0: Dict[int, List[float]] = defaultdict(list)
                 for tt, vv in pairs:
                     bins0[tt // 5].append(vv)
                 c_arr = np.array([float(np.mean(vs)) for vs in bins0.values()], dtype=np.float64)
-                cp = None
-                if len(c_arr) >= 2:
-                    se = float(np.std(c_arr, ddof=1)) / math.sqrt(len(c_arr))
-                    cp = float(2.0 * t_dist.sf(abs(cm / se), df=len(c_arr) - 1)) if se > 1e-15 else (1.0 if abs(cm) <= 1e-15 else 0.0)
+                n_cl = int(len(c_arr))
+                cm = float(np.mean(c_arr)) if n_cl >= 1 else None
+                cse = ct = cp = None
+                if n_cl >= 2 and cm is not None:
+                    cse = float(np.std(c_arr, ddof=1) / math.sqrt(n_cl))
+                    if cse > 1e-15:
+                        ct = float(cm / cse)
+                        cp = float(2.0 * t_dist.sf(abs(ct), df=n_cl - 1))
+                    else:
+                        ct = 0.0
+                        cp = 1.0 if abs(cm) <= 1e-15 else 0.0
                 pl_p = None
-                if cm is not None and ks_shift:
-                    nv = ne = 0
-                    for ksh in ks_shift:
-                        _, sk = _sh(ksh)
-                        if sk is not None:
-                            nv += 1
+                pl_n = 0
+                if cm is not None and ks_sh:
+                    ne = 0
+                    for ksh in ks_sh:
+                        ps_s: List[Tuple[int, float]] = []
+                        for b in vb:
+                            rk = np.roll(ev_b[b][g0:hi_i], ksh)
+                            c2 = np.flatnonzero(rk & fv_bh[(b, h)][g0:hi_i])
+                            l2 = -10**9
+                            for pos in c2.tolist():
+                                if pos - l2 > h:
+                                    ps_s.append((g0 + pos, float(ex_bh[(b, h)][g0 + pos])))
+                                    l2 = pos
+                        if ps_s:
+                            b2: Dict[int, List[float]] = defaultdict(list)
+                            for tt, vv in ps_s:
+                                b2[tt // 5].append(vv)
+                            sk = float(np.mean([float(np.mean(vs)) for vs in b2.values()]))
+                            pl_n += 1
                             if abs(sk) >= abs(cm) - 1e-15:
                                 ne += 1
-                    pl_p = float((1 + ne) / (1 + nv)) if nv > 0 else None
-                icells[(k, h)] = {"n_events": len(pairs), "ex_mean": float(np.mean([v for _, v in pairs])) if pairs else None, "cluster_mean": cm, "cluster_p": cp, "placebo_p": pl_p}
+                    pl_p = float((1 + ne) / (1 + pl_n)) if pl_n > 0 else None
+                out_h[str(h)] = {
+                    "key": k, "horizon": int(h), "n_events": int(len(pairs)), "n_raw_events": int(tr_ev),
+                    "n_baskets_triggered": int(tb_cnt), "n_baskets_eligible": int(len(vb)),
+                    "trigger_rate": float(tr_ev / tv_days) if tv_days > 0 else None,
+                    "raw_mean": float(np.mean(rvals)) if rvals else None,
+                    "own_mean_avg": float(np.mean(ovals)) if ovals else None,
+                    "ex_mean": float(np.mean(evals)) if evals else None,
+                    "ex_median": float(np.median(evals)) if evals else None,
+                    "win_rate_raw_pos": float(np.mean([v > 0.0 for v in rvals])) if rvals else None,
+                    "win_rate_ex_pos": float(np.mean([v > 0.0 for v in evals])) if evals else None,
+                    "win_rate_ex_neg": float(np.mean([v < 0.0 for v in evals])) if evals else None,
+                    "n_clusters": n_cl, "cluster_mean": cm, "cluster_se": cse, "cluster_t": ct, "cluster_p": cp,
+                    "cluster_q": None, "placebo_p": pl_p, "placebo_q": None, "placebo_n_shifts": int(pl_n),
+                    "dd15_miss": miss_rates.get(k),
+                }
+            return out_h
 
-        cq = _indep_bh_fdr([icells[kh]["cluster_p"] for kh in flat_kh])
-        pq = _indep_bh_fdr([icells[kh]["placebo_p"] for kh in flat_kh])
-        for idx_kh, (k, h) in enumerate(flat_kh):
-            icells[(k, h)]["cluster_q"] = cq[idx_kh]
-            icells[(k, h)]["placebo_q"] = pq[idx_kh]
-            ac = art_tp["cells"][k][str(h)]
-            errs.extend(deep_verify_obj({kk: ac[kk] for kk in icells[(k, h)]}, icells[(k, h)], f"tp.{tag}.{k}.{h}"))
+        cells = {k: _eval_k(k, False) for k in TURNING_KEYS}
+        flat = [(k, str(h)) for k in TURNING_KEYS for h in HORIZONS]
+        cq = _indep_bh_fdr([cells[k][h]["cluster_p"] for k, h in flat])
+        pq = _indep_bh_fdr([cells[k][h]["placebo_p"] for k, h in flat])
+        for i_kh, (k, h) in enumerate(flat):
+            cells[k][h]["cluster_q"] = cq[i_kh]
+            cells[k][h]["placebo_q"] = pq[i_kh]
+        ext_cells = {k: _eval_k(k, True) for k in ("E4_ge2", "E5_ge2", "E5_ge3")} if include_ext else {}
+        return {"n_valid_baskets": int(len(vb)), "g0": int(g0), "cells": cells, "extended_cells": ext_cells, "miss_rates": miss_rates}
 
-    _verify_tp_panel(res["turning_points"]["main"], state_k="states_main", entry="t1open", date_lo=None, date_hi=None, tag="main")
-    _verify_tp_panel(res["turning_points"]["is"], state_k="states_main", entry="t1open", date_lo=None, date_hi=IS_OOS_SPLIT_DATE, tag="is")
-    _verify_tp_panel(res["turning_points"]["oos"], state_k="states_main", entry="t1open", date_lo=IS_OOS_SPLIT_DATE, date_hi=None, tag="oos")
+    tp_all = {
+        "main": _build_tp_panel(include_ext=True),
+        "excl_born_lit": _build_tp_panel(excl_born=True),
+        "t1close": _build_tp_panel(entry="t1close"),
+        "zero_hyst": _build_tp_panel(state_k="states_zero"),
+        "is": _build_tp_panel(date_hi=IS_OOS_SPLIT_DATE),
+        "oos": _build_tp_panel(date_lo=IS_OOS_SPLIT_DATE),
+    }
 
-    # 4. Interval-split strategy verification across ALL 6 strategy panels + reference groups
-    def _verify_strat_panel(
-        art_panel: dict,
+    # 3. Strategy panels (all 6 main + 5 reference) & 38x22x2 HTML KPIs
+    def _build_strat_panel(
         bids: Sequence[str],
         *,
         state_k: str = "states_main",
@@ -1737,142 +1983,472 @@ def verify_artifacts_against_reconstructed(
         use_vol_ref: bool = False,
         date_lo: Optional[str] = None,
         date_hi: Optional[str] = None,
-        tag: str,
-    ) -> Dict[str, Dict[str, dict]]:
+    ) -> dict:
         r_cash = (1.0 + cash_rate) ** (1.0 / 252.0) - 1.0
         adm_k = "vol_only_ref" if use_vol_ref else "admitted"
-        recomp: Dict[str, Dict[str, dict]] = {}
+        pb: Dict[str, Dict[str, dict]] = {}
         for b in bids:
             s = recon["series"][b]
+            fs = s["first_signal_idx"]
             em = np.zeros(n_days, dtype=bool)
-            for i in range(s["first_signal_idx"] + 1, n_days):
+            for i in range(fs + 1, n_days):
                 d = cal[i]
                 if (date_lo is None or d >= date_lo) and (date_hi is None or d < date_hi) and s["admission"].get(_qlabel(d), {}).get(adm_k, False):
                     em[i] = True
             if not np.any(em):
                 continue
-            bh_tw, bh_iw = _indep_strategy_targets("BH", s[state_k], s["first_signal_idx"])
+            bh_tw, bh_iw, _, _ = _indep_strategy_targets("BH", s[state_k], fs)
             bh_sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], bh_tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=bh_iw)
             bh_sr = bh_sim["step_ret"]
-            recomp[b] = {}
+            bh50_tw, bh50_iw, _, _ = _indep_strategy_targets("BH50", s[state_k], fs)
+            bh50_sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], bh50_tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=bh50_iw)
+            pb[b] = {}
             for strat in ALL_STRATS:
-                tw, iw = _indep_strategy_targets(strat, s[state_k], s["first_signal_idx"])
-                sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=iw)
-                wb = sim["time_in_market"]
+                if strat == "BH":
+                    sim, n_re, f_re = bh_sim, [], []
+                elif strat == "BH50":
+                    sim, n_re, f_re = bh50_sim, [], []
+                else:
+                    tw, iw, n_re, f_re = _indep_strategy_targets(strat, s[state_k], fs)
+                    sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=iw)
+                wb = float(sim["time_in_market"])
                 ta = 0.0 if strat == "BH" else float(252.0 * np.mean(sim["step_ret"] - (wb * bh_sr + (1.0 - wb) * r_cash)))
-                am = art_panel["per_basket"][b][strat]
-                exp_m = {"cagr": sim["cagr"], "sharpe": sim["sharpe"], "max_dd": sim["max_dd"], "timing_alpha": ta, "n_trades": sim["n_trades"], "triggered": sim["n_trades"] > 0}
-                errs.extend(deep_verify_obj({kk: am[kk] for kk in exp_m}, exp_m, f"{tag}.{b}.{strat}"))
-                recomp[b][strat] = exp_m
-        # Verify group summary stats via deep_verify_obj
+                q_ta: Dict[str, float] = {}
+                if strat != "BH":
+                    qb: Dict[str, List[int]] = defaultdict(list)
+                    for pos, didx in enumerate(sim["step_indices"].tolist()):
+                        qb[_qlabel(cal[didx])].append(pos)
+                    for ql, poss in qb.items():
+                        pa = np.asarray(poss, dtype=int)
+                        wq = float(np.mean(sim["w_before"][pa]))
+                        q_ta[ql] = float(252.0 * np.mean(sim["step_ret"][pa] - (wq * bh_sr[pa] + (1.0 - wq) * r_cash)))
+                st_sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], np.full(n_days, wb), em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=wb)
+                seg_set = set(int(x) for x in sim["step_indices"].tolist())
+                n_nm = sum(1 for x in n_re if (x + 1) in seg_set)
+                n_fb = sum(1 for x in f_re if (x + 1) in seg_set)
+                ref_sim = bh50_sim if _STRAT_META[strat]["init_w"] == 0.5 else bh_sim
+                pb[b][strat] = {
+                    "n_segments": int(sim["n_segments"]), "n_steps": int(sim["n_steps"]),
+                    "total_return": sim["total_return"], "cagr": sim["cagr"], "annual_vol": sim["annual_vol"],
+                    "sharpe": sim["sharpe"], "max_dd": sim["max_dd"], "calmar": sim["calmar"],
+                    "time_in_market": wb, "annual_turnover": sim["annual_turnover"], "total_cost": sim["total_cost"],
+                    "n_trades": int(sim["n_trades"]), "n_round_trips": int(sim["n_round_trips"]),
+                    "n_catchup_trades": int(sim["n_catchup_trades"]), "n_open_fallback": int(sim["n_open_fallback"]),
+                    "timing_alpha": ta, "triggered": bool(sim["n_trades"] > 0),
+                    "delta_cagr_vs_bh": float(sim["cagr"] - bh_sim["cagr"]),
+                    "delta_sharpe_vs_bh": float(sim["sharpe"] - bh_sim["sharpe"]),
+                    "delta_mdd_vs_bh": float(sim["max_dd"] - bh_sim["max_dd"]),
+                    "delta_cagr_vs_ref": float(sim["cagr"] - ref_sim["cagr"]),
+                    "delta_sharpe_vs_ref": float(sim["sharpe"] - ref_sim["sharpe"]),
+                    "delta_mdd_vs_ref": float(sim["max_dd"] - ref_sim["max_dd"]),
+                    "delta_cagr_vs_static": float(sim["cagr"] - st_sim["cagr"]),
+                    "delta_sharpe_vs_static": float(sim["sharpe"] - st_sim["sharpe"]),
+                    "n_normal_reentries_adm": int(n_nm), "n_fallback_reentries_adm": int(n_fb),
+                    "fallback_reentry_ratio": float(n_fb / (n_nm + n_fb)) if (n_nm + n_fb) > 0 else None,
+                    "quarter_timing_alpha": q_ta,
+                }
+        summary: Dict[str, dict] = {}
         for strat in ALL_STRATS:
-            rows = [recomp[b][strat] for b in recomp]
+            rows = [pb[b][strat] for b in pb]
             tr = [r for r in rows if r["triggered"]]
             tas = [r["timing_alpha"] for r in rows]
             ttas = [r["timing_alpha"] for r in tr]
-            tam = float(np.mean(tas)) if tas else None
-            tatm = float(np.median(ttas)) if ttas else None
-            n_neg = sum(1 for v in ttas if v < -1e-12)
+            tam = _m_fin(tas)
+            tatm = _med_fin(ttas)
+            n_neg = int(sum(1 for v in ttas if v < -1e-12))
             nr = float(n_neg / len(ttas)) if ttas else None
-            exp_s = {
-                "n_baskets": len(rows), "n_triggered": len(tr), "timing_alpha_mean": tam,
-                "timing_alpha_med": float(np.median(tas)) if tas else None, "timing_alpha_trig_med": tatm,
+            q_all = [float(v) for r in rows for v in r["quarter_timing_alpha"].values() if math.isfinite(float(v)) and abs(float(v)) > 1e-12]
+            n_fb_tot = int(sum(r["n_fallback_reentries_adm"] for r in rows))
+            n_nm_tot = int(sum(r["n_normal_reentries_adm"] for r in rows))
+            summary[strat] = {
+                "strategy": strat, "label_zh": _STRAT_META[strat]["label_zh"],
+                "group": _STRAT_META[strat]["group"], "init_w": float(_STRAT_META[strat]["init_w"]),
+                "n_baskets": int(len(rows)), "n_triggered": int(len(tr)),
+                "timing_alpha_mean": tam, "timing_alpha_med": _med_fin(tas),
+                "timing_alpha_trig_mean": _m_fin(ttas), "timing_alpha_trig_med": tatm,
+                "win_rate_all": float(np.mean([v > 1e-12 for v in tas])) if tas else None,
                 "win_rate_trig": float(np.mean([v > 1e-12 for v in ttas])) if ttas else None,
                 "n_neg_trig": n_neg, "neg_rate_trig": nr,
                 "do_not_do_pass": bool(len(tr) >= 8 and tam is not None and tam < 0.0 and tatm is not None and tatm < 0.0 and nr is not None and nr >= 0.70),
+                "quarter_win_rate": float(np.mean([v > 0.0 for v in q_all])) if q_all else None,
+                "quarter_n_active": int(len(q_all)),
+                "cagr_med": _med_fin([r["cagr"] for r in rows]),
+                "sharpe_med": _med_fin([r["sharpe"] for r in rows]),
+                "max_dd_med": _med_fin([r["max_dd"] for r in rows]),
+                "delta_cagr_bh_med": _med_fin([r["delta_cagr_vs_bh"] for r in rows]),
+                "delta_sharpe_bh_med": _med_fin([r["delta_sharpe_vs_bh"] for r in rows]),
+                "delta_mdd_bh_med": _med_fin([r["delta_mdd_vs_bh"] for r in rows]),
+                "delta_cagr_ref_med": _med_fin([r["delta_cagr_vs_ref"] for r in rows]),
+                "delta_sharpe_med": _med_fin([r["delta_sharpe_vs_ref"] for r in rows]),
+                "delta_cagr_static_med": _med_fin([r["delta_cagr_vs_static"] for r in rows]),
+                "delta_sharpe_static_med": _med_fin([r["delta_sharpe_vs_static"] for r in rows]),
+                "time_in_market_mean": _m_fin([r["time_in_market"] for r in rows]),
+                "total_cost_mean": _m_fin([r["total_cost"] for r in rows]),
+                "n_trades_tot": int(sum(r["n_trades"] for r in rows)),
+                "n_round_trips_tot": int(sum(r["n_round_trips"] for r in rows)),
+                "n_catchup_tot": int(sum(r["n_catchup_trades"] for r in rows)),
+                "n_normal_reentries_tot": n_nm_tot, "n_fallback_reentries_tot": n_fb_tot,
+                "fallback_reentry_ratio": float(n_fb_tot / (n_nm_tot + n_fb_tot)) if (n_nm_tot + n_fb_tot) > 0 else None,
             }
-            errs.extend(deep_verify_obj({kk: art_panel["summary"][strat][kk] for kk in exp_s}, exp_s, f"{tag}.summary.{strat}"))
-        return recomp
+        return {"n_baskets_active": int(len(pb)), "per_basket": pb, "summary": summary}
 
-    pb_full = _verify_strat_panel(res["strategies"]["main"], main_ids, tag="main")
-    pb_zero = _verify_strat_panel(res["strategies"]["zero_hyst"], main_ids, state_k="states_zero", tag="zero_hyst")
-    _verify_strat_panel(res["strategies"]["t1close"], main_ids, entry="t1close", tag="t1close")
-    _verify_strat_panel(res["strategies"]["cash0"], main_ids, cash_rate=0.0, tag="cash0")
-    pb_is = _verify_strat_panel(res["strategies"]["is"], main_ids, date_hi=IS_OOS_SPLIT_DATE, tag="is")
-    pb_oos = _verify_strat_panel(res["strategies"]["oos"], main_ids, date_lo=IS_OOS_SPLIT_DATE, tag="oos")
-    pb_narrow = _verify_strat_panel(res["reference"]["narrow_vol_ref"], recon["groups"]["NARROW_11"], use_vol_ref=True, tag="narrow_vol")
-    pb_semi = _verify_strat_panel(res["reference"]["semi_vol_ref"], recon["groups"]["SEMI_5"], use_vol_ref=True, tag="semi_vol")
-    pb_pit = _verify_strat_panel(res["reference"]["pit_anchors"], recon["groups"]["PIT_ANCHORS"], tag="pit")
+    st_main = _build_strat_panel(main_ids)
+    st_zero = _build_strat_panel(main_ids, state_k="states_zero")
+    st_t1c = _build_strat_panel(main_ids, entry="t1close")
+    st_c0 = _build_strat_panel(main_ids, cash_rate=0.0)
+    st_is = _build_strat_panel(main_ids, date_hi=IS_OOS_SPLIT_DATE)
+    st_oos = _build_strat_panel(main_ids, date_lo=IS_OOS_SPLIT_DATE)
+    ref_nf = _build_strat_panel(narrow_ids, use_vol_ref=False)
+    ref_nv = _build_strat_panel(narrow_ids, use_vol_ref=True)
+    ref_sf = _build_strat_panel(semi_ids, use_vol_ref=False)
+    ref_sv = _build_strat_panel(semi_ids, use_vol_ref=True)
+    ref_pit = _build_strat_panel(pit_ids, use_vol_ref=False)
 
-    # 5. Hysteresis flips (no cross-gap fake flips), IS->OOS winner, LOO, Rule Card, SOX vs L1
+    # Zero-hysteresis panels for reference groups (for complete 38x22x2 HTML KPI cross-check)
+    ref_nv_z = _build_strat_panel(narrow_ids, state_k="states_zero", use_vol_ref=True)
+    ref_sv_z = _build_strat_panel(semi_ids, state_k="states_zero", use_vol_ref=True)
+    ref_pit_z = _build_strat_panel(pit_ids, state_k="states_zero", use_vol_ref=False)
+
+    def _to_html_kpi(pb_map: Mapping[str, Mapping[str, dict]]) -> Dict[str, Dict[str, dict]]:
+        out: Dict[str, Dict[str, dict]] = {}
+        for b, smap in pb_map.items():
+            bh_m = smap["BH"]
+            out[b] = {}
+            for s, m in smap.items():
+                out[b][s] = {
+                    "ta": None if m["timing_alpha"] is None else round(float(m["timing_alpha"]) * 100.0, 2),
+                    "cagr": None if m["cagr"] is None else round(float(m["cagr"]) * 100.0, 2),
+                    "bh_cagr": None if bh_m["cagr"] is None else round(float(bh_m["cagr"]) * 100.0, 2),
+                    "shp": None if m["sharpe"] is None else round(float(m["sharpe"]), 2),
+                    "bh_shp": None if bh_m["sharpe"] is None else round(float(bh_m["sharpe"]), 2),
+                    "mdd": None if m["max_dd"] is None else round(float(m["max_dd"]) * 100.0, 2),
+                    "bh_mdd": None if bh_m["max_dd"] is None else round(float(bh_m["max_dd"]) * 100.0, 2),
+                    "tim": None if m["time_in_market"] is None else round(float(m["time_in_market"]) * 100.0, 1),
+                    "nt": int(m["n_trades"]),
+                    "rt": int(m["n_round_trips"]),
+                    "cu": int(m["n_catchup_trades"]),
+                    "fb": int(m["n_fallback_reentries_adm"]),
+                    "nm": int(m["n_normal_reentries_adm"]),
+                }
+        return out
+
+    recon["_indep_kpi_main"] = _to_html_kpi({**st_main["per_basket"], **ref_nv["per_basket"], **ref_sv["per_basket"], **ref_pit["per_basket"]})
+    recon["_indep_kpi_zero"] = _to_html_kpi({**st_zero["per_basket"], **ref_nv_z["per_basket"], **ref_sv_z["per_basket"], **ref_pit_z["per_basket"]})
+
+    # 4. Hysteresis ablation
+    per_b_flips: Dict[str, dict] = {}
     fm = fz = lm = lz = rm = rz = 0
     for b in main_ids:
         s = recon["series"][b]
         fs = s["first_signal_idx"]
         pm = pz = None
+        bm = bz = blm = blz = brm = brz = 0
         for i in range(fs, n_days):
             adm_i = i >= fs + 1 and s["admission"].get(_qlabel(cal[i]), {}).get("admitted", False)
             sm, sz = s["states_main"][i], s["states_zero"][i]
             if sm:
                 if adm_i and pm is not None and sm != pm:
-                    fm += 1
-                    lm += int((sm in LAMP_STATES) != (pm in LAMP_STATES) or (sm == "CROWDED") != (pm == "CROWDED"))
-                    rm += int((sm == "CROWDED") != (pm == "CROWDED"))
+                    bm += 1
+                    blm += int((sm in LAMP_STATES) != (pm in LAMP_STATES) or (sm == "CROWDED") != (pm == "CROWDED"))
+                    brm += int((sm == "CROWDED") != (pm == "CROWDED"))
                 pm = sm
             if sz:
                 if adm_i and pz is not None and sz != pz:
-                    fz += 1
-                    lz += int((sz in LAMP_STATES) != (pz in LAMP_STATES) or (sz == "CROWDED") != (pz == "CROWDED"))
-                    rz += int((sz == "CROWDED") != (pz == "CROWDED"))
+                    bz += 1
+                    blz += int((sz in LAMP_STATES) != (pz in LAMP_STATES) or (sz == "CROWDED") != (pz == "CROWDED"))
+                    brz += int((sz == "CROWDED") != (pz == "CROWDED"))
                 pz = sz
-    errs.extend(deep_verify_obj(
-        {k: res["hyst_ablation"][k] for k in ("total_state_flips_main", "total_state_flips_zero", "total_lamp_red_flips_main", "total_lamp_red_flips_zero", "total_red_in_out_flips_main", "total_red_in_out_flips_zero")},
-        {"total_state_flips_main": fm, "total_state_flips_zero": fz, "total_lamp_red_flips_main": lm, "total_lamp_red_flips_zero": lz, "total_red_in_out_flips_main": rm, "total_red_in_out_flips_zero": rz},
-        "hyst_ablation",
-    ))
+        per_b_flips[b] = {
+            "state_flips_main": bm, "state_flips_zero": bz,
+            "lamp_red_flips_main": blm, "lamp_red_flips_zero": blz,
+            "red_in_out_flips_main": brm, "red_in_out_flips_zero": brz,
+        }
+        fm += bm; fz += bz; lm += blm; lz += blz; rm += brm; rz += brz
+    hyst_by_s: Dict[str, dict] = {}
+    for s in ALL_STRATS:
+        if s in ("BH", "BH50"):
+            continue
+        mm, mz = st_main["summary"][s], st_zero["summary"][s]
+        hyst_by_s[s] = {
+            "strategy": s, "label_zh": _STRAT_META[s]["label_zh"],
+            "n_trades_main": mm["n_trades_tot"], "n_trades_zero": mz["n_trades_tot"],
+            "trade_diff": int(mm["n_trades_tot"] - mz["n_trades_tot"]),
+            "total_cost_main": mm["total_cost_mean"], "total_cost_zero": mz["total_cost_mean"],
+            "cost_diff": float((mm["total_cost_mean"] or 0.0) - (mz["total_cost_mean"] or 0.0)),
+            "timing_alpha_mean_main": mm["timing_alpha_mean"], "timing_alpha_mean_zero": mz["timing_alpha_mean"],
+            "timing_alpha_mean_diff": (float(mm["timing_alpha_mean"] - mz["timing_alpha_mean"]) if mm["timing_alpha_mean"] is not None and mz["timing_alpha_mean"] is not None else None),
+            "timing_alpha_trig_med_main": mm["timing_alpha_trig_med"], "timing_alpha_trig_med_zero": mz["timing_alpha_trig_med"],
+            "timing_alpha_trig_med_diff": (float(mm["timing_alpha_trig_med"] - mz["timing_alpha_trig_med"]) if mm["timing_alpha_trig_med"] is not None and mz["timing_alpha_trig_med"] is not None else None),
+            "win_rate_trig_main": mm["win_rate_trig"], "win_rate_trig_zero": mz["win_rate_trig"],
+        }
+    hyst_ablation = {
+        "total_state_flips_main": fm, "total_state_flips_zero": fz,
+        "total_lamp_red_flips_main": lm, "total_lamp_red_flips_zero": lz,
+        "total_red_in_out_flips_main": rm, "total_red_in_out_flips_zero": rz,
+        "per_bucket_flips": per_b_flips, "by_strategy": hyst_by_s,
+    }
+
+    # 5. IS->OOS selection, Dual LOO (strict per-fold sign stability), Rule Card (dual DD coverage)
+    pb_full, pb_is, pb_oos = st_main["per_basket"], st_is["per_basket"], st_oos["per_basket"]
 
     def _pick_is(sub_is: Mapping[str, Mapping[str, dict]], cands: Sequence[str]) -> str:
         def _k(s: str) -> Tuple[float, float, Tuple[int, int]]:
             tas = [sub_is[b][s]["timing_alpha"] for b in sub_is]
-            rs_ = "BH50" if s in ADD_STRATS else "BH"
-            dss = [sub_is[b][s]["sharpe"] - sub_is[b][rs_]["sharpe"] for b in sub_is]
+            dss = [sub_is[b][s]["delta_sharpe_vs_ref"] for b in sub_is]
             rk = (_ADD_SIMPLICITY[s], 0) if s in ADD_STRATS else (_SELL_SIMPLICITY[s[:2]], _RE_SIMPLICITY[s[3:]])
-            return (-round(float(np.median(tas)), 12), -round(float(np.median(dss)), 12), rk)
+            tm = _med_fin(tas)
+            dm = _med_fin(dss)
+            return (-(round(tm, 12) if tm is not None else -1e9), -(round(dm, 12) if dm is not None else -1e9), rk)
         return sorted(cands, key=_k)[0]
 
-    best_sell, best_add = _pick_is(pb_is, SELL_REENTRY_STRATS), _pick_is(pb_is, ADD_STRATS)
-    for role, winner, cands_r in (("sell_reentry", best_sell, SELL_REENTRY_STRATS), ("add_left", best_add, ADD_STRATS)):
-        tas_f = [pb_full[b][winner]["timing_alpha"] for b in pb_full]
-        trig_f = [pb_full[b][winner]["timing_alpha"] for b in pb_full if pb_full[b][winner]["triggered"]]
-        tas_o = [pb_oos[b][winner]["timing_alpha"] for b in pb_oos]
-        trig_o = [pb_oos[b][winner]["timing_alpha"] for b in pb_oos if pb_oos[b][winner]["triggered"]]
-        oos_am, oos_tm = (float(np.median(tas_o)) if tas_o else None), (float(np.median(trig_o)) if trig_o else None)
-        f_mean, f_tmed = (float(np.mean(tas_f)) if tas_f else None), (float(np.median(trig_f)) if trig_f else None)
-        f_win = float(np.mean([v > 1e-12 for v in trig_f])) if trig_f else None
-        f_neg = float(np.mean([v < -1e-12 for v in trig_f])) if trig_f else None
-        loo_fx = all(
-            float(np.mean([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != d])) > 0.0
-            and float(np.median([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != d and pb_full[b][winner]["triggered"]])) > 0.0
-            for d in pb_full
-        ) if len(trig_f) >= 2 else False
-        held = [pb_full[hb][_pick_is({b: pb_is[b] for b in pb_is if b != hb}, cands_r)]["timing_alpha"] for hb in pb_full]
-        loo_rs = bool(held and float(np.mean(held)) > 0.0 and float(np.median(held)) > 0.0)
-        exp_checks = {
-            "oos_all_med_pos": bool(oos_am is not None and oos_am > 0.0),
-            "oos_trig_med_pos": bool(oos_tm is not None and oos_tm > 0.0),
-            "full_n_triggered_ge_8": len(trig_f) >= 8,
-            "full_all_mean_pos": bool(f_mean is not None and f_mean > 0.0),
-            "full_trig_med_pos": bool(f_tmed is not None and f_tmed > 0.0),
-            "full_trig_win_rate_ge_70pct": bool(f_win is not None and f_win >= 0.70),
-            "loo_fixed_sign_stable": loo_fx,
-            "loo_reselect_sign_stable": loo_rs,
-        }
-        is_dnd = bool(len(trig_f) >= 8 and f_mean is not None and f_mean < 0.0 and f_tmed is not None and f_tmed < 0.0 and f_neg is not None and f_neg >= 0.70)
-        exp_v = "RECOMMEND" if all(exp_checks.values()) else ("DO_NOT_DO" if is_dnd else "INSUFFICIENT_EVIDENCE")
-        errs.extend(deep_verify_obj(
-            {"strategy": res["rule_card"][role]["strategy"], "gate": res["rule_card"][role]["gate"],
-             "loo_fixed_all_pos": res["loo"][role]["fixed_loo"]["all_positive"],
-             "loo_reselect_all_pos": res["loo"][role]["reselect_loo"]["all_positive"],
-             "held_out_pos_count": res["loo"][role]["reselect_loo"]["held_out_pos_count"]},
-            {"strategy": winner, "gate": {"verdict": exp_v, "checks": exp_checks},
-             "loo_fixed_all_pos": loo_fx, "loo_reselect_all_pos": loo_rs,
-             "held_out_pos_count": sum(1 for v in held if v > 1e-12)},
-            f"rule_card.{role}",
-        ))
+    def _is_tiebreak(winner: str, cands: Sequence[str]) -> bool:
+        wm = st_is["summary"][winner]
+        wk = (round(float(wm["timing_alpha_med"] or -1e9), 12), round(float(wm["delta_sharpe_med"] or -1e9), 12))
+        return sum(
+            1 for c in cands
+            if (round(float(st_is["summary"][c]["timing_alpha_med"] or -1e9), 12), round(float(st_is["summary"][c]["delta_sharpe_med"] or -1e9), 12)) == wk
+        ) > 1
 
-    # Keep unified independent KPI map on recon for HTML explorer cross-check
-    recon["_indep_pb_main"] = {**pb_full, **pb_narrow, **pb_semi, **pb_pit}
-    recon["_indep_pb_zero"] = pb_zero
+    def _build_loo(cands: Sequence[str], winner: str) -> dict:
+        fx_folds = []
+        for drop in main_ids:
+            rem = [b for b in main_ids if b != drop and b in pb_full]
+            tas = [pb_full[b][winner]["timing_alpha"] for b in rem]
+            ttas = [pb_full[b][winner]["timing_alpha"] for b in rem if pb_full[b][winner]["triggered"]]
+            fx_folds.append({"dropped": drop, "timing_alpha_mean": _m_fin(tas), "timing_alpha_med": _med_fin(tas), "timing_alpha_trig_med": _med_fin(ttas)})
+        fx_all_pos = bool(fx_folds) and all(f["timing_alpha_mean"] is not None and f["timing_alpha_mean"] > 0.0 and f["timing_alpha_trig_med"] is not None and f["timing_alpha_trig_med"] > 0.0 for f in fx_folds)
+        rs_folds, h_full, h_oos = [], [], []
+        wcounts: Dict[str, int] = defaultdict(int)
+        sub19_pos = True
+        for hb in main_ids:
+            tr_is = {b: pb_is[b] for b in main_ids if b != hb and b in pb_is}
+            w19 = _pick_is(tr_is, cands)
+            wcounts[w19] += 1
+            rem19 = [b for b in main_ids if b != hb and b in pb_full]
+            m19 = _m_fin([pb_full[b][w19]["timing_alpha"] for b in rem19])
+            tm19 = _med_fin([pb_full[b][w19]["timing_alpha"] for b in rem19 if pb_full[b][w19]["triggered"]])
+            if not (m19 is not None and m19 > 0.0 and tm19 is not None and tm19 > 0.0):
+                sub19_pos = False
+            tf = pb_full[hb][w19]["timing_alpha"] if hb in pb_full else None
+            to = pb_oos[hb][w19]["timing_alpha"] if hb in pb_oos else None
+            if tf is not None:
+                h_full.append(tf)
+            if to is not None:
+                h_oos.append(to)
+            rs_folds.append({"held_out": hb, "selected_on_19_is": w19, "n_is_active_baskets": int(len(tr_is)), "held_full_timing_alpha": tf, "held_oos_timing_alpha": to})
+        rs_all_pos = bool(sub19_pos and h_full and all(v > 1e-12 for v in h_full))
+        return {
+            "fixed_winner": winner,
+            "fixed_loo": {
+                "all_positive": fx_all_pos,
+                "min_mean": min((f["timing_alpha_mean"] for f in fx_folds if f["timing_alpha_mean"] is not None), default=None),
+                "min_trig_med": min((f["timing_alpha_trig_med"] for f in fx_folds if f["timing_alpha_trig_med"] is not None), default=None),
+                "folds": fx_folds,
+            },
+            "reselect_loo": {
+                "all_positive": rs_all_pos,
+                "subset_19_all_positive": bool(sub19_pos),
+                "held_out_pos_count": int(sum(1 for v in h_full if v > 1e-12)),
+                "held_out_total": int(len(h_full)),
+                "winner_counts": dict(wcounts),
+                "held_full_mean": _m_fin(h_full), "held_full_med": _med_fin(h_full),
+                "held_oos_mean": _m_fin(h_oos), "held_oos_med": _med_fin(h_oos),
+                "folds": rs_folds,
+            },
+        }
+
+    best_sell, best_add = _pick_is(pb_is, SELL_REENTRY_STRATS), _pick_is(pb_is, ADD_STRATS)
+    loo_sell, loo_add = _build_loo(SELL_REENTRY_STRATS, best_sell), _build_loo(ADD_STRATS, best_add)
+
+    def _eval_gate(fs: dict, os_: dict, lfx: bool, lrs: bool) -> dict:
+        checks = {
+            "oos_all_med_pos": bool(os_["timing_alpha_med"] is not None and os_["timing_alpha_med"] > 0.0),
+            "oos_trig_med_pos": bool(os_["timing_alpha_trig_med"] is not None and os_["timing_alpha_trig_med"] > 0.0),
+            "full_n_triggered_ge_8": int(fs["n_triggered"]) >= 8,
+            "full_all_mean_pos": bool(fs["timing_alpha_mean"] is not None and fs["timing_alpha_mean"] > 0.0),
+            "full_trig_med_pos": bool(fs["timing_alpha_trig_med"] is not None and fs["timing_alpha_trig_med"] > 0.0),
+            "full_trig_win_rate_ge_70pct": bool(fs["win_rate_trig"] is not None and fs["win_rate_trig"] >= 0.70),
+            "loo_fixed_sign_stable": bool(lfx),
+            "loo_reselect_sign_stable": bool(lrs),
+        }
+        nr = fs["neg_rate_trig"]
+        dnd = bool(fs["n_triggered"] >= 8 and fs["timing_alpha_mean"] is not None and fs["timing_alpha_mean"] < 0.0 and fs["timing_alpha_trig_med"] is not None and fs["timing_alpha_trig_med"] < 0.0 and nr is not None and nr >= 0.70)
+        return {"verdict": "RECOMMEND" if all(checks.values()) else ("DO_NOT_DO" if dnd else "INSUFFICIENT_EVIDENCE"), "checks": checks}
+
+    # Dual simulated drawdown coverage for best_sell
+    dd_tot_s = dd_low_exp = dd_fresh_trim = 0
+    for b in main_ids:
+        s = recon["series"][b]
+        fs = s["first_signal_idx"]
+        em = np.zeros(n_days, dtype=bool)
+        for i in range(fs + 1, n_days):
+            if s["admission"].get(_qlabel(cal[i]), {}).get("admitted", False):
+                em[i] = True
+        tw, iw, _, _ = _indep_strategy_targets(best_sell, s["states_main"], fs)
+        sim_s = indep_simulate_interval_split(s["b_ret"], s["b_on"], tw, em, entry="t1open", cost_bps=10.0, cash_rate=0.04, init_w=iw)
+        low_days = {int(idx) for idx, aw in zip(sim_s["step_indices"].tolist(), sim_s["step_w_active"].tolist()) if aw < 1.0 - 1e-9}
+        trim_days = {int(tr[0]) for tr in sim_s["trades"] if (not tr[3]) and tr[2] < tr[1] - 1e-12}
+        for pk, _tr in _indep_find_dd15(s["b_nav"], fs, n_days):
+            if not em[pk]:
+                continue
+            dd_tot_s += 1
+            lo_w, hi_w = max(fs, pk - 20), min(n_days - 1, pk + 10)
+            if any(lo_w <= d_i <= hi_w for d_i in low_days):
+                dd_low_exp += 1
+            if any(lo_w <= d_i <= hi_w for d_i in trim_days):
+                dd_fresh_trim += 1
+
+    sell_card = {
+        "strategy": best_sell, "label_zh": _STRAT_META[best_sell]["label_zh"],
+        "selected_by_tiebreak": _is_tiebreak(best_sell, SELL_REENTRY_STRATS),
+        "is_summary": st_is["summary"][best_sell], "oos_summary": st_oos["summary"][best_sell],
+        "full_summary": st_main["summary"][best_sell],
+        "gate": _eval_gate(st_main["summary"][best_sell], st_oos["summary"][best_sell], loo_sell["fixed_loo"]["all_positive"], loo_sell["reselect_loo"]["all_positive"]),
+        "actual_dd15_covered": {
+            "n_dd_low_exposure_in_window": int(dd_low_exp),
+            "n_dd_fresh_trim_exec_in_window": int(dd_fresh_trim),
+            "n_drawdowns": int(dd_tot_s),
+        },
+    }
+    add_card = {
+        "strategy": best_add, "label_zh": _STRAT_META[best_add]["label_zh"],
+        "selected_by_tiebreak": _is_tiebreak(best_add, ADD_STRATS),
+        "is_summary": st_is["summary"][best_add], "oos_summary": st_oos["summary"][best_add],
+        "full_summary": st_main["summary"][best_add],
+        "gate": _eval_gate(st_main["summary"][best_add], st_oos["summary"][best_add], loo_add["fixed_loo"]["all_positive"], loo_add["reselect_loo"]["all_positive"]),
+    }
+    static_cards = {
+        xk: {
+            "strategy": xk, "label_zh": _STRAT_META[xk]["label_zh"],
+            "full_summary": st_main["summary"][xk], "oos_summary": st_oos["summary"][xk],
+            "gate": _eval_gate(st_main["summary"][xk], st_oos["summary"][xk], False, False),
+        }
+        for xk in STATIC_STRATS
+    }
+
+    # 6. SOX vs l1_semiconductor, DVS sensitivity, admission_summary
+    sox_s, l1_s = recon["series"]["SOX"], recon["series"]["l1_semiconductor"]
+    ov = np.isfinite(sox_s["crowd"]) & np.isfinite(l1_s["crowd"])
+    ov_i = np.flatnonzero(ov)
+    sox_vs_l1 = {
+        "overlap_days": int(len(ov_i)),
+        "overlap_start": cal[int(ov_i[0])] if len(ov_i) else None,
+        "overlap_end": cal[int(ov_i[-1])] if len(ov_i) else None,
+        "crowd_corr": float(np.corrcoef(sox_s["crowd"][ov], l1_s["crowd"][ov])[0, 1]) if len(ov_i) >= 5 else None,
+        "ret_corr": float(np.corrcoef(sox_s["b_ret"][ov], l1_s["b_ret"][ov])[0, 1]) if len(ov_i) >= 5 else None,
+        "state_agreement": float(np.mean([sox_s["states_main"][int(i)] == l1_s["states_main"][int(i)] for i in ov_i])) if len(ov_i) else None,
+    }
+    dvs_pb: Dict[str, dict] = {}
+    dvs_corrs, dvs_mads, dvs_mxds, dvs_agrs = [], [], [], []
+    for bid in all_38:
+        rs = recon["series"][bid]
+        ok_d = np.isfinite(rs["crowd"]) & np.isfinite(rs["crowd_dvs_cap"])
+        if int(np.sum(ok_d)) < 5:
+            continue
+        v1, v2 = rs["crowd"][ok_d], rs["crowd_dvs_cap"][ok_d]
+        corr = float(np.corrcoef(v1, v2)[0, 1])
+        mad = float(np.mean(np.abs(v1 - v2)))
+        mxd = float(np.max(np.abs(v1 - v2)))
+        sc_cap = indep_run_hyst(rs["crowd_dvs_cap"], rs["dd_gate"], rs["d_vol_cap"], int(np.flatnonzero(np.isfinite(rs["crowd_dvs_cap"]))[0]), (8.0, 7.5, 9.0, 8.5))
+        agr = float(np.mean([rs["states_main"][int(i)] == sc_cap[int(i)] for i in np.flatnonzero(ok_d)]))
+        dvs_pb[bid] = {"n_days": int(np.sum(ok_d)), "corr": corr, "mean_abs_diff": mad, "max_abs_diff": mxd, "state_agreement": agr}
+        dvs_corrs.append(corr); dvs_mads.append(mad); dvs_mxds.append(mxd); dvs_agrs.append(agr)
+
+    exp_res = {
+        "as_of": cal[-1],
+        "calendar_start": cal[0],
+        "n_days": int(n_days),
+        "code_version": EXPECTED_CODE_VERSION,
+        "admission_quarters": list(ADMISSION_QUARTERS),
+        "admission_summary": {
+            g: {
+                "n_baskets": int(len(ids)),
+                "total_bucket_quarters": int(len(ids) * len(ADMISSION_QUARTERS)),
+                "admitted_bucket_quarters": int(sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["admitted"])),
+                "vol_only_ref_bucket_quarters": int(sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["vol_only_ref"])),
+                "unknown_bucket_quarters": int(sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["status"] == "UNKNOWN")),
+            }
+            for g, ids in groups.items()
+        },
+        "admission_by_basket": {b: recon["series"][b]["admission"] for b in all_38},
+        "pool": recon["pool"],
+        "census": census,
+        "turning_points": tp_all,
+        "strategies": {"main": st_main, "zero_hyst": st_zero, "t1close": st_t1c, "cash0": st_c0, "is": st_is, "oos": st_oos},
+        "hyst_ablation": hyst_ablation,
+        "loo": {"sell_reentry": loo_sell, "add_left": loo_add},
+        "rule_card": {
+            "sell_reentry": sell_card, "add_left": add_card, "static_counters": static_cards,
+            "is_split_date": IS_OOS_SPLIT_DATE,
+            "n_is_active_baskets": int(st_is["n_baskets_active"]),
+            "n_oos_active_baskets": int(st_oos["n_baskets_active"]),
+        },
+        "reference": {
+            "narrow_formal": ref_nf, "narrow_vol_ref": ref_nv,
+            "semi_formal": ref_sf, "semi_vol_ref": ref_sv,
+            "pit_anchors": ref_pit, "sox_vs_l1_semiconductor": sox_vs_l1,
+        },
+        "dvs_sensitivity": {
+            "n_baskets": int(len(dvs_pb)),
+            "corr_med": _med_fin(dvs_corrs), "corr_min": min(dvs_corrs) if dvs_corrs else None,
+            "mean_abs_diff_med": _med_fin(dvs_mads), "max_abs_diff_max": max(dvs_mxds) if dvs_mxds else None,
+            "state_agreement_med": _med_fin(dvs_agrs), "state_agreement_min": min(dvs_agrs) if dvs_agrs else None,
+            "per_basket": dvs_pb,
+        },
+        "ttm_audit": recon["ttm_audit"],
+        "data_hygiene": {
+            "n_mcap_dropped": int(recon["n_mcap_dropped"]),
+            "n_bad_open_rows": int(recon["n_bad_open_rows"]),
+            "pit_basis_theme_36": "backfill_approximate",
+            "price_adjustment_note": "split-adjusted prices only; cash dividends excluded",
+        },
+    }
+    recon["_expected_result"] = exp_res
+    return exp_res
+
+
+def verify_artifacts_against_reconstructed(
+    recon: dict,
+    res: dict,
+    npz_map: Mapping[str, np.ndarray],
+) -> List[str]:
+    """Whole-tree zero-blind-spot verification of export.npz & entire root result.json."""
+    errs: List[str] = []
+    cal = recon["calendar"]
+
+    # 1. Verify export.npz arrays, integer scalar dtypes, states, rebal_weights & rebal_n_elig
+    if list(npz_map["calendar"].tolist()) != cal:
+        errs.append("calendar mismatch between export.npz and raw DB")
+    _cmp_arr("qqq_ret", npz_map["qqq_ret"], recon["qqq_ret"], errs)
+    _cmp_arr("spy_ret", npz_map["spy_ret"], recon["spy_ret"], errs)
+
+    all_38 = recon["groups"]["MAIN_20"] + recon["groups"]["NARROW_11"] + recon["groups"]["SEMI_5"] + recon["groups"]["PIT_ANCHORS"]
+    for bid in all_38:
+        rs = recon["series"][bid]
+        for field in ("b_ret", "b_on", "b_nav", "trn_1d", "sp_1d", "dvs_1d", "dvs_cap_1d", "dd60", "dd_gate", "crowd", "crowd_dvs_cap", "d_vol"):
+            _cmp_arr(f"{bid}__{field}", npz_map[f"{bid}__{field}"], rs[field], errs)
+        for idx_k in ("first_active_idx", "first_signal_idx"):
+            arr_i = npz_map[f"{bid}__{idx_k}"]
+            if not np.issubdtype(arr_i.dtype, np.integer):
+                errs.append(f"{bid}.{idx_k}: non-integer npz dtype {arr_i.dtype}")
+            else:
+                errs.extend(deep_verify_obj(int(arr_i.item()), rs[idx_k], f"{bid}.{idx_k}"))
+        if not np.array_equal(npz_map[f"{bid}__states_main"], np.asarray([STATE_TO_INT[x] for x in rs["states_main"]], dtype=np.int8)):
+            errs.append(f"{bid}: states_main mismatch")
+        if not np.array_equal(npz_map[f"{bid}__states_zero"], np.asarray([STATE_TO_INT[x] for x in rs["states_zero"]], dtype=np.int8)):
+            errs.append(f"{bid}: states_zero mismatch")
+        rw_art = loads_strict_json(str(npz_map[f"{bid}__rebal_weights_json"].item()))
+        errs.extend(deep_verify_obj(rw_art, rs["rebal_weights"], f"{bid}.rebal_weights"))
+        for d_r, wd in rw_art.items():
+            cap_eff = max(0.12, 1.0 / float(len(wd)))
+            if any(float(wv) > cap_eff + 1e-12 for wv in wd.values()):
+                errs.append(f"{bid} {d_r}: weight exceeds cap {cap_eff}")
+        rn_art = loads_strict_json(str(npz_map[f"{bid}__rebal_n_elig_json"].item()))
+        errs.extend(deep_verify_obj(rn_art, rs["rebal_n_elig"], f"{bid}.rebal_n_elig"))
+
+    # 2. Whole-tree deep verification of the ENTIRE result.json root object!
+    expected_result = _build_expected_result(recon)
+    errs.extend(deep_verify_obj(res, expected_result, "result"))
     return errs
 
 
@@ -1880,13 +2456,16 @@ def verify_artifacts_against_reconstructed(
 # Rendered HTML verification gate
 # ---------------------------------------------------------------------------
 
+_HTML_KPI_KEYS = ("ta", "cagr", "bh_cagr", "shp", "bh_shp", "mdd", "bh_mdd", "tim", "nt", "rt", "cu", "fb", "nm")
+
+
 def check_html_constraints(
     html_text: str,
     *,
     expected_sha: Optional[str] = None,
     expected_hero_strings: Sequence[str] = (),
-    indep_pb_main: Optional[Mapping[str, Mapping[str, dict]]] = None,
-    indep_pb_zero: Optional[Mapping[str, Mapping[str, dict]]] = None,
+    indep_kpi_main: Optional[Mapping[str, Mapping[str, dict]]] = None,
+    indep_kpi_zero: Optional[Mapping[str, Mapping[str, dict]]] = None,
 ) -> List[str]:
     errs: List[str] = []
     if len(html_text.encode("utf-8")) > 8 * 1024 * 1024:
@@ -1900,7 +2479,7 @@ def check_html_constraints(
     if "#FAF9F6" not in html_text and "#faf9f6" not in html_text:
         errs.append("HTML missing paper-light #FAF9F6 background token")
 
-    # Embedded data dual-SHA256 & non-empty explorer payload verification
+    # Embedded data dual-SHA256 & full 38x22x2x13 explorer KPI verification
     m = re.search(
         r'''<script[^>]*id=["']owe35-data["']([^>]*)>(.*?)</script>''',
         html_text,
@@ -1924,25 +2503,35 @@ def check_html_constraints(
             exp_obj = loads_strict_json(raw_json)
             if not isinstance(exp_obj, dict) or not exp_obj.get("dates") or not exp_obj.get("baskets"):
                 errs.append("HTML embedded explorer JSON is empty or missing dates/baskets")
-            elif indep_pb_main is not None:
-                for bid, b_indep in indep_pb_main.items():
-                    b_js = exp_obj["baskets"].get(bid)
-                    if not b_js:
-                        errs.append(f"HTML explorer missing basket {bid}")
+            else:
+                for mode_k, ref_map in (("kpi_m", indep_kpi_main), ("kpi_z", indep_kpi_zero)):
+                    if ref_map is None:
                         continue
-                    for strat, ref_m in b_indep.items():
-                        k_m = b_js.get("kpi_m", {}).get(strat)
-                        if k_m is None or k_m.get("ta") is None:
-                            errs.append(f"HTML explorer missing kpi_m[{bid}][{strat}]")
-                        elif abs(float(k_m["ta"]) - round(float(ref_m["timing_alpha"]) * 100.0, 2)) > 0.02:
-                            errs.append(f"HTML kpi_m[{bid}][{strat}].ta mismatch: {k_m['ta']} vs {ref_m['timing_alpha']*100:.2f}")
-                if indep_pb_zero is not None:
-                    for bid, b_indep in indep_pb_zero.items():
-                        b_js = exp_obj["baskets"].get(bid, {})
-                        for strat, ref_m in b_indep.items():
-                            k_z = b_js.get("kpi_z", {}).get(strat)
-                            if k_z is None or abs(float(k_z["ta"]) - round(float(ref_m["timing_alpha"]) * 100.0, 2)) > 0.02:
-                                errs.append(f"HTML kpi_z[{bid}][{strat}].ta mismatch")
+                    for bid, b_ref in ref_map.items():
+                        b_js = exp_obj["baskets"].get(bid)
+                        if not b_js:
+                            errs.append(f"HTML explorer missing basket {bid}")
+                            continue
+                        mode_js = b_js.get(mode_k, {})
+                        for strat, exp_kpi in b_ref.items():
+                            got_kpi = mode_js.get(strat)
+                            if not isinstance(got_kpi, dict):
+                                errs.append(f"HTML explorer missing {mode_k}[{bid}][{strat}]")
+                                continue
+                            for kf in _HTML_KPI_KEYS:
+                                gv, ev = got_kpi.get(kf), exp_kpi.get(kf)
+                                if kf in ("nt", "rt", "cu", "fb", "nm"):
+                                    if type(gv) is not int or gv != ev:
+                                        errs.append(f"HTML {mode_k}[{bid}][{strat}].{kf} mismatch: {gv!r} vs {ev!r}")
+                                elif ev is None or gv is None:
+                                    if gv is not ev:
+                                        errs.append(f"HTML {mode_k}[{bid}][{strat}].{kf} None mismatch: {gv!r} vs {ev!r}")
+                                elif abs(float(gv) - float(ev)) > 0.02:
+                                    errs.append(f"HTML {mode_k}[{bid}][{strat}].{kf} mismatch: {gv} vs {ev}")
+                            if len(errs) >= 40:
+                                break
+                        if len(errs) >= 40:
+                            break
         except Exception as exc:
             errs.append(f"HTML embedded JSON invalid or contains NaN/Inf: {exc}")
 
@@ -1973,16 +2562,33 @@ def run_13_tamper_self_tests(recon: dict, res: dict, npz_map: Dict[str, np.ndarr
     def _rec(name: str, caught: bool, detail: str) -> None:
         results.append((name, caught, detail))
 
-    # T01: Self-consistent coordinated tamper of quarter-start weight AND recomputed b_ret/b_nav
+    # T01: Downstream-consistent coordinated tamper of quarter-start weight + b_ret + b_nav + result.json BH CAGR
     # (caught ONLY because verifier independently reconstructs weights & prices from raw SQL!)
     npz1 = {k: v.copy() for k, v in npz_map.items()}
+    res1 = copy.deepcopy(res)
     rw1 = loads_strict_json(str(npz1[f"{main0}__rebal_weights_json"].item()))
-    first_d = sorted(rw1.keys())[0]
+    first_d = sorted(rw1.keys())[-1]
     ks1 = sorted(rw1[first_d].keys())
     rw1[first_d][ks1[0]] += 0.002
     rw1[first_d][ks1[1]] -= 0.002
     npz1[f"{main0}__rebal_weights_json"] = np.asarray(json.dumps(rw1, sort_keys=True))
-    e1 = verify_artifacts_against_reconstructed(recon, res, npz1)
+    d_idx = recon["calendar"].index(first_d)
+    npz1[f"{main0}__b_ret"][d_idx] += 0.0005
+    b_r1 = npz1[f"{main0}__b_ret"]
+    b_n1 = np.ones_like(b_r1)
+    for ii in range(1, len(b_r1)):
+        b_n1[ii] = b_n1[ii - 1] * (1.0 + (float(b_r1[ii]) if math.isfinite(float(b_r1[ii])) else 0.0))
+    npz1[f"{main0}__b_nav"] = b_n1
+    rs0 = recon["series"][main0]
+    em0 = np.zeros(len(recon["calendar"]), dtype=bool)
+    for ii in range(rs0["first_signal_idx"] + 1, len(em0)):
+        if rs0["admission"].get(_qlabel(recon["calendar"][ii]), {}).get("admitted", False):
+            em0[ii] = True
+    bh_t1 = indep_simulate_interval_split(b_r1, npz1[f"{main0}__b_on"], np.ones(len(em0)), em0, entry="t1open", cost_bps=10.0, cash_rate=0.04, init_w=1.0)
+    res1["strategies"]["main"]["per_basket"][main0]["BH"]["cagr"] = bh_t1["cagr"]
+    res1["strategies"]["main"]["per_basket"][main0]["BH"]["total_return"] = bh_t1["total_return"]
+    res1["strategies"]["main"]["per_basket"][main0]["BH"]["max_dd"] = bh_t1["max_dd"]
+    e1 = verify_artifacts_against_reconstructed(recon, res1, npz1)
     _rec("T01_coordinated_raw_db_weight_tamper", len(e1) > 0, e1[0] if e1 else "MISSED")
 
     # T02 & T03: JSON NaN / Infinity / 1e999 overflow rejected
@@ -2144,8 +2750,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             html_text,
             expected_sha=res_sha,
             expected_hero_strings=exp_hero,
-            indep_pb_main=recon.get("_indep_pb_main"),
-            indep_pb_zero=recon.get("_indep_pb_zero"),
+            indep_kpi_main=recon.get("_indep_kpi_main"),
+            indep_kpi_zero=recon.get("_indep_kpi_zero"),
         )
         errs.extend([f"HTML: {e}" for e in h_errs])
 

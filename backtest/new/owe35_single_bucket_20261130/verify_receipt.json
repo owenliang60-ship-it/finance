@@ -1,10 +1,10 @@
 {
   "as_of": "2026-11-27",
   "code_version": "4c9da30bd5001102",
-  "html_bytes": 4038880,
+  "html_bytes": 4039918,
   "html_path": "notes/2026-11-30_单主题拥挤度信号策略定型回测.html",
-  "html_sha256": "1c8e87a7c0b649ff85f501217d9f7cbbbd1c7274601b04c9d911d8655c4e536f",
-  "result_json_sha256": "19de1493695b3c61c74db2ee14bd7f49c9f867ff0378d27b4e096e881c2f1237",
+  "html_sha256": "f69de433db68a18408134e2be60f2a29893f276474634d4a3c848606537bd05c",
+  "result_json_sha256": "40009a3ef5137541e8ab99744f95d601fea1d9faa623ad826300fc70081595e1",
   "tamper_self_test": true,
   "verifier_exit_code": 0
 }
