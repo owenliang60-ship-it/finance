@@ -534,15 +534,23 @@ def episode_study(
     horizon: int,
     kind: str,
     null_mean: float = 0.0,
+    entries_by_basket: Optional[Mapping[str, Sequence[int]]] = None,
 ) -> dict:
-    """Run hard-window deoverlapped & 5-day anchored clustered episode study."""
+    """Run hard-window deoverlapped & 5-day anchored clustered episode study.
+
+    `entries_by_basket` (optional) supplies precomputed event indices per basket (any `kind` label);
+    when omitted, entries come from `extract_entry_indices(states, first_i, kind)` as before.
+    """
     cal_map = {d: i for i, d in enumerate(calendar)}
     raw_by_basket: Dict[str, List[int]] = {}
     raw_dates_by_basket: Dict[str, List[str]] = {}
     date_idx_by_basket: Dict[str, Dict[str, int]] = {}
 
     for code, bf in baskets.items():
-        idxs = extract_entry_indices(bf["states"], int(bf["first_i"]), kind)
+        if entries_by_basket is not None:
+            idxs = sorted(int(x) for x in entries_by_basket.get(code, []))
+        else:
+            idxs = extract_entry_indices(bf["states"], int(bf["first_i"]), kind)
         raw_by_basket[code] = idxs
         raw_dates_by_basket[code] = [calendar[i] for i in idxs]
         date_idx_by_basket[code] = cal_map
