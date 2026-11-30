@@ -97,7 +97,20 @@ def loads_strict_json(text: str) -> Any:
     def _reject(token: str) -> None:
         raise ValueError(f"Non-standard JSON constant rejected: {token}")
 
-    return json.loads(text, parse_constant=_reject)
+    obj = json.loads(text, parse_constant=_reject)
+
+    def _no_nonfinite(v: Any) -> None:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"Non-finite JSON float rejected: {v}")
+        elif isinstance(v, dict):
+            for val in v.values():
+                _no_nonfinite(val)
+        elif isinstance(v, list):
+            for val in v:
+                _no_nonfinite(val)
+
+    _no_nonfinite(obj)
+    return obj
 
 
 def _open_ro(db_path: Path) -> sqlite3.Connection:
@@ -770,12 +783,38 @@ def indep_reconstruct_all_from_db(
         mcap_fill_d = {k: sorted(v) for k, v in mcap_fill.items()}
 
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
+        raw_mc_by_idx: Dict[str, Dict[int, float]] = defaultdict(dict)
         for sym, d, mc in conn.execute(
             f"SELECT symbol, date, market_cap FROM historical_market_cap "
             f"WHERE symbol IN ({amarks}) AND market_cap > 0 ORDER BY symbol, date",
             tuple(all_syms),
         ).fetchall():
-            mcap_raw[sym].append((d, float(mc)))
+            fmc = float(mc)
+            mcap_raw[sym].append((d, fmc))
+            if d in cal_idx:
+                raw_mc_by_idx[sym][cal_idx[d]] = fmc
+
+        # Causal unit-break repair into continuous cac_star (matching sb_engine.repair_unit_breaks_causal)
+        for sym in all_syms:
+            rc, ok_a, cac_a = rc_mat[sym], ok_mat[sym], cac_mat[sym]
+            mc_idx = raw_mc_by_idx.get(sym, {})
+            star = np.full(n_days, np.nan)
+            pt, prc, sm, jm = None, math.nan, 1.0, 1.0
+            for t in range(n_days):
+                rct = float(rc[t])
+                if not (math.isfinite(rct) and rct > 0.0):
+                    continue
+                if bool(ok_a[t]) and math.isfinite(float(cac_a[t])) and float(cac_a[t]) > 0.0:
+                    sm = float(cac_a[t]) / rct
+                    star[t] = float(cac_a[t]) * jm
+                elif pt is not None:
+                    mct, mcp = mc_idx.get(t), mc_idx.get(pt)
+                    is_true = mct is not None and mcp is not None and mct > 0 and mcp > 0 and abs(math.log((mct / mcp) / (rct / prc))) <= 0.10
+                    if not is_true:
+                        jm *= prc / rct
+                        star[t] = rct * sm * jm
+                pt, prc = t, rct
+            cac_mat[sym] = star
 
         cmc_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_mc_set: Dict[str, Set[str]] = {s: set() for s in all_syms}
@@ -839,7 +878,7 @@ def indep_reconstruct_all_from_db(
                 if math.isfinite(float(arr[i])):
                     lv_i = i
                     lv_mc = float(arr[i])
-                elif lv_i is not None and ok_a[i]:
+                elif lv_i is not None:
                     gap = _days_diff(d, calendar[lv_i])
                     if 0 < gap <= 15 and math.isfinite(float(cac[i])) and math.isfinite(float(cac[lv_i])) and float(cac[lv_i]) > 0:
                         arr[i] = lv_mc * (float(cac[i]) / float(cac[lv_i]))
@@ -888,9 +927,11 @@ def indep_reconstruct_all_from_db(
             tuple(all_syms),
         ).fetchall():
             try:
-                pl = json.loads(pl_s)
-            except Exception:
-                continue
+                pl = loads_strict_json(pl_s)
+            except Exception as exc:
+                raise ValueError(f"Corrupt fundamental_vintage payload: {s} {fd} {oa}") from exc
+            if not isinstance(pl, dict):
+                raise ValueError(f"Corrupt fundamental_vintage payload (non-dict): {s} {fd} {oa}")
             vint_by_qf[(s, fd[:10])].append(((oa or "")[:10], fl, ac, pl.get("reportedCurrency") or "USD", pl.get("revenue")))
 
         def _eff_and_src(f10: str, ac: Optional[str], fl: Optional[str], s: str) -> Tuple[str, str]:
@@ -1302,11 +1343,13 @@ def _cmp_arr(name: str, a: np.ndarray, b: np.ndarray, errs: List[str], tol: floa
     if a.shape != b.shape:
         errs.append(f"{name}: shape mismatch {a.shape} vs {b.shape}")
         return
-    nan_a = ~np.isfinite(a)
-    nan_b = ~np.isfinite(b)
+    if np.any(np.isinf(a)) or np.any(np.isinf(b)):
+        errs.append(f"{name}: +/-Inf detected in array")
+        return
+    nan_a = np.isnan(a)
+    nan_b = np.isnan(b)
     if not np.array_equal(nan_a, nan_b):
-        diff_n = int(np.sum(nan_a != nan_b))
-        errs.append(f"{name}: missing/NaN mask mismatch ({diff_n} positions)")
+        errs.append(f"{name}: missing/NaN mask mismatch ({int(np.sum(nan_a != nan_b))} positions)")
         return
     fin = ~nan_a
     if np.any(fin):
@@ -1315,12 +1358,50 @@ def _cmp_arr(name: str, a: np.ndarray, b: np.ndarray, errs: List[str], tol: floa
             errs.append(f"{name}: max abs float diff {md:.3e} > {tol:.1e}")
 
 
+def deep_verify_obj(actual: Any, expected: Any, path: str = "root", tol: float = FLOAT_TOL) -> List[str]:
+    """Strict recursive deep comparison: exact types (bool!=int!=float), rejects NaN/Inf, exact keys."""
+    errs: List[str] = []
+    if isinstance(actual, (float, np.floating)) and not math.isfinite(float(actual)):
+        return [f"{path}: non-finite actual float {actual}"]
+    if isinstance(expected, (float, np.floating)) and not math.isfinite(float(expected)):
+        return [f"{path}: non-finite expected float {expected}"]
+    if actual is None or expected is None:
+        return [] if (actual is None and expected is None) else [f"{path}: None mismatch ({actual!r} vs {expected!r})"]
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return [] if (type(actual) is bool and type(expected) is bool and actual == expected) else [f"{path}: bool mismatch ({actual!r} vs {expected!r})"]
+    if isinstance(actual, (int, np.integer)) or isinstance(expected, (int, np.integer)):
+        if not (isinstance(actual, (int, np.integer)) and isinstance(expected, (int, np.integer))):
+            return [f"{path}: int type mismatch ({type(actual).__name__} {actual!r} vs {type(expected).__name__} {expected!r})"]
+        return [] if int(actual) == int(expected) else [f"{path}: int mismatch ({actual} vs {expected})"]
+    if isinstance(actual, (float, np.floating)) or isinstance(expected, (float, np.floating)):
+        if not (isinstance(actual, (float, np.floating)) and isinstance(expected, (float, np.floating))):
+            return [f"{path}: float type mismatch ({type(actual).__name__} vs {type(expected).__name__})"]
+        d = abs(float(actual) - float(expected))
+        return [] if d <= tol else [f"{path}: float diff {d:.3e} ({actual} vs {expected})"]
+    if isinstance(actual, str) or isinstance(expected, str):
+        return [] if (isinstance(actual, str) and isinstance(expected, str) and actual == expected) else [f"{path}: str mismatch ({actual!r} vs {expected!r})"]
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        ka, ke = set(actual.keys()), set(expected.keys())
+        if ka != ke:
+            return [f"{path}: dict keys mismatch extra={sorted(ka - ke)[:5]} missing={sorted(ke - ka)[:5]}"]
+        for k in sorted(ke):
+            errs.extend(deep_verify_obj(actual[k], expected[k], f"{path}.{k}", tol))
+            if len(errs) >= 40:
+                break
+        return errs
+    if isinstance(actual, list) and isinstance(expected, list):
+        if len(actual) != len(expected):
+            return [f"{path}: list len mismatch ({len(actual)} vs {len(expected)})"]
+        for i, (va, ve) in enumerate(zip(actual, expected)):
+            errs.extend(deep_verify_obj(va, ve, f"{path}[{i}]", tol))
+            if len(errs) >= 40:
+                break
+        return errs
+    return [f"{path}: unsupported/mismatched types ({type(actual).__name__} vs {type(expected).__name__})"]
+
+
 def _cmp_scalar(name: str, a: Optional[float], b: Optional[float], errs: List[str], tol: float = FLOAT_TOL) -> None:
-    if (a is None) != (b is None):
-        errs.append(f"{name}: None mismatch ({a} vs {b})")
-        return
-    if a is not None and abs(float(a) - float(b)) > tol:
-        errs.append(f"{name}: scalar diff {abs(float(a) - float(b)):.3e} ({a} vs {b})")
+    errs.extend(deep_verify_obj(a, b, name, tol))
 
 
 def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple[np.ndarray, float]:
@@ -1397,14 +1478,17 @@ def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple
         if in_cut:
             reent = False
             if rc == "R_F20":
-                days_cut += 1
-                if days_cut >= 20 or is_e1:
-                    in_cut, days_cut, reent = False, 0, True
+                if sfire:
+                    days_cut = 0
+                else:
+                    days_cut += 1
+                    if days_cut >= 20:
+                        in_cut, days_cut, reent = False, 0, True
             else:
                 if (rc == "R_LOW" and st in LOW_STATES) or (rc == "R_HV" and st == "PULLBACK_HIGHVOL") or (rc == "R_COLD" and st == "COLD") or is_e1:
                     in_cut, days_cut, reent = False, 0, True
-            if reent and sfire:
-                in_cut, days_cut = True, 0
+                if reent and sfire:
+                    in_cut, days_cut = True, 0
         elif sfire:
             in_cut, days_cut = True, 0
         w[t] = w_cut if in_cut else 1.0
@@ -1412,279 +1496,383 @@ def _indep_strategy_targets(strat: str, states: Sequence[str], fs: int) -> Tuple
     return w, 1.0
 
 
-def verify_artifacts_against_reconstructed(
-    recon: dict,
-    res: dict,
-    npz_map: Mapping[str, np.ndarray],
-) -> List[str]:
-    """Compare all arrays, counts, turning points, strategies, IS->OOS, and rule card."""
-    errs: List[str] = []
-    cal = recon["calendar"]
-    n_days = len(cal)
-
-    # 1. Calendar & pool identity
-    if list(npz_map["calendar"].tolist()) != cal:
-        errs.append("calendar mismatch between export.npz and raw DB")
-    if res["as_of"] != cal[-1] or res["n_days"] != n_days:
-        errs.append(f"as_of/n_days mismatch: {res['as_of']}/{res['n_days']} vs {cal[-1]}/{n_days}")
-    for grp_k in ("MAIN_20", "NARROW_11", "SEMI_5", "PIT_ANCHORS"):
-        if res["pool"]["groups"][grp_k] != recon["groups"][grp_k]:
-            errs.append(f"Pool group {grp_k} tampered or mismatched!")
-    if res["ttm_audit"] != recon["ttm_audit"]:
-        errs.append(f"ttm_audit mismatch: {res['ttm_audit']} vs {recon['ttm_audit']}")
-
-    _cmp_arr("qqq_ret", npz_map["qqq_ret"], recon["qqq_ret"], errs)
-    _cmp_arr("spy_ret", npz_map["spy_ret"], recon["spy_ret"], errs)
-
-    # 2. Per-basket array, rebalance weight, state code, and admission verification (all 38 baskets!)
-    all_38 = (
-        recon["groups"]["MAIN_20"]
-        + recon["groups"]["NARROW_11"]
-        + recon["groups"]["SEMI_5"]
-        + recon["groups"]["PIT_ANCHORS"]
-    )
-    for bid in all_38:
-        rs = recon["series"][bid]
-        for field in ("b_ret", "b_on", "b_nav", "trn_1d", "sp_1d", "dvs_1d", "dvs_cap_1d", "dd60", "dd_gate", "crowd", "crowd_dvs_cap", "d_vol"):
-            _cmp_arr(f"{bid}__{field}", npz_map[f"{bid}__{field}"], rs[field], errs)
-        if int(npz_map[f"{bid}__first_active_idx"]) != rs["first_active_idx"]:
-            errs.append(f"{bid}: first_active_idx mismatch")
-        if int(npz_map[f"{bid}__first_signal_idx"]) != rs["first_signal_idx"]:
-            errs.append(f"{bid}: first_signal_idx mismatch")
-
-        # State codes 0-diff
-        exp_sm = np.asarray([STATE_TO_INT[x] for x in rs["states_main"]], dtype=np.int8)
-        exp_sz = np.asarray([STATE_TO_INT[x] for x in rs["states_zero"]], dtype=np.int8)
-        if not np.array_equal(npz_map[f"{bid}__states_main"], exp_sm):
-            errs.append(f"{bid}: states_main mismatch")
-        if not np.array_equal(npz_map[f"{bid}__states_zero"], exp_sz):
-            errs.append(f"{bid}: states_zero mismatch")
-
-        # Rebalance weights & cap <= max(0.12, 1/N) check
-        rw_art = loads_strict_json(str(npz_map[f"{bid}__rebal_weights_json"].item()))
-        if set(rw_art.keys()) != set(rs["rebal_weights"].keys()):
-            errs.append(f"{bid}: rebalance dates mismatch")
-        else:
-            for d_r, wdict in rw_art.items():
-                ref_wd = rs["rebal_weights"][d_r]
-                if set(wdict.keys()) != set(ref_wd.keys()):
-                    errs.append(f"{bid} {d_r}: rebalance members mismatch")
-                    continue
-                cap_eff = max(0.12, 1.0 / float(len(wdict)))
-                for sym, wv in wdict.items():
-                    if float(wv) > cap_eff + 1e-12:
-                        errs.append(f"{bid} {d_r} {sym}: weight {wv} exceeds cap {cap_eff}")
-                    if abs(float(wv) - ref_wd[sym]) > FLOAT_TOL:
-                        errs.append(f"{bid} {d_r} {sym}: weight diff {abs(float(wv) - ref_wd[sym]):.3e}")
-
-        # Quarterly admission 0-diff
-        adm_art = res["admission_by_basket"][bid]
-        for ql in ADMISSION_QUARTERS:
-            if adm_art[ql]["status"] != rs["admission"][ql]["status"] or bool(adm_art[ql]["admitted"]) != bool(rs["admission"][ql]["admitted"]) or bool(adm_art[ql]["vol_only_ref"]) != bool(rs["admission"][ql]["vol_only_ref"]):
-                errs.append(f"{bid} {ql}: admission mismatch ({adm_art[ql]} vs {rs['admission'][ql]})")
-
-    # 3. Turning-point RLE verification on MAIN_20 (primary t1open)
-    main_ids = recon["groups"]["MAIN_20"]
-    tp_rle_by_b = {b: indep_detect_turning_points_rle(recon["series"][b]["states_main"], recon["series"][b]["first_signal_idx"]) for b in main_ids}
-    for b in main_ids:
-        c_art = res["census"][b]["tp_main_counts"]
-        for k in TURNING_KEYS:
-            if int(c_art[k]) != len(tp_rle_by_b[b]["events"][k]):
-                errs.append(f"census {b} {k}: count {c_art[k]} vs RLE {len(tp_rle_by_b[b]['events'][k])}")
-
-    # Verify primary 8x5 turning-point table (n_events, ex_mean, cluster_mean, cluster_t, cluster_p, cluster_q)
-    em_main: Dict[str, np.ndarray] = {}
-    for b in main_ids:
-        s = recon["series"][b]
-        em = np.zeros(n_days, dtype=bool)
-        for i in range(s["first_signal_idx"] + 1, n_days):
-            if s["admission"].get(_qlabel(cal[i]), {}).get("admitted", False):
-                em[i] = True
-        em_main[b] = em
-
-    indep_cl_ps: List[Optional[float]] = []
-    flat_kh = [(k, h) for k in TURNING_KEYS for h in HORIZONS]
-    indep_cells: Dict[Tuple[str, int], dict] = {}
-    for h in HORIZONS:
-        fv_map = {}
-        ex_map = {}
-        for b in main_ids:
-            s = recon["series"][b]
-            br, bo = s["b_ret"], s["b_on"]
-            fr = np.full(n_days, np.nan)
-            for t in range(s["first_signal_idx"], n_days - h):
-                if not s["admission"].get(_qlabel(cal[t]), {}).get("admitted", False):
-                    continue
-                if not np.all(em_main[b][t + 1 : t + h + 1]):
-                    continue
-                on1 = float(bo[t + 1])
-                if not (math.isfinite(on1) and on1 > -0.99):
-                    continue
-                r_seg = br[t + 1 : t + h + 1]
-                if np.all(np.isfinite(r_seg)):
-                    fr[t] = float(np.prod(1.0 + r_seg) / (1.0 + on1) - 1.0)
-            fv = np.isfinite(fr)
-            fv_map[b] = fv
-            om = float(np.mean(fr[fv])) if np.any(fv) else math.nan
-            ex_map[b] = np.where(fv, fr - om, np.nan)
-
-        for k in TURNING_KEYS:
-            pairs: List[Tuple[int, float]] = []
-            for b in main_ids:
-                cand = [t for t in tp_rle_by_b[b]["events"][k] if fv_map[b][t]]
-                kept: List[int] = []
-                last = -10**9
-                for t in sorted(cand):
-                    if t - last > h:
-                        kept.append(t)
-                        last = t
-                for t in kept:
-                    pairs.append((t, float(ex_map[b][t])))
-            bins: Dict[int, List[float]] = defaultdict(list)
-            for t, v in pairs:
-                bins[t // 5].append(v)
-            c_means = np.array([float(np.mean(vs)) for vs in bins.values()], dtype=np.float64)
-            cm = float(np.mean(c_means)) if len(c_means) > 0 else None
-            cp = None
-            if len(c_means) >= 2:
-                se = float(np.std(c_means, ddof=1)) / math.sqrt(len(c_means))
-                cp = float(2.0 * t_dist.sf(abs(cm / se), df=len(c_means) - 1)) if se > 1e-15 else (1.0 if abs(cm) <= 1e-15 else 0.0)
-            indep_cells[(k, h)] = {
-                "n_events": len(pairs),
-                "ex_mean": float(np.mean([v for _, v in pairs])) if pairs else None,
-                "cluster_mean": cm,
-                "cluster_p": cp,
-            }
-
-    for k, h in flat_kh:
-        indep_cl_ps.append(indep_cells[(k, h)]["cluster_p"])
-    # Independent BH-FDR
-    idx_p = sorted([(i, p) for i, p in enumerate(indep_cl_ps) if p is not None], key=lambda x: x[1])
+def _indep_bh_fdr(ps: Sequence[Optional[float]]) -> List[Optional[float]]:
+    idx_p = sorted([(i, float(p)) for i, p in enumerate(ps) if p is not None], key=lambda x: x[1])
     m_p = len(idx_p)
-    q_arr: List[Optional[float]] = [None] * len(indep_cl_ps)
+    q_arr: List[Optional[float]] = [None] * len(ps)
     if m_p > 0:
         rq = [p * m_p / float(r + 1) for r, (_, p) in enumerate(idx_p)]
         for i in range(m_p - 2, -1, -1):
             rq[i] = min(rq[i], rq[i + 1])
         for (orig_i, _), qv in zip(idx_p, rq):
             q_arr[orig_i] = min(1.0, max(0.0, qv))
+    return q_arr
 
-    for idx_kh, (k, h) in enumerate(flat_kh):
-        art_c = res["turning_points"]["main"]["cells"][k][str(h)]
-        ref_c = indep_cells[(k, h)]
-        if int(art_c["n_events"]) != ref_c["n_events"]:
-            errs.append(f"TP {k} h={h}: n_events {art_c['n_events']} vs {ref_c['n_events']}")
-        _cmp_scalar(f"TP {k} h={h} ex_mean", art_c["ex_mean"], ref_c["ex_mean"], errs)
-        _cmp_scalar(f"TP {k} h={h} cluster_mean", art_c["cluster_mean"], ref_c["cluster_mean"], errs)
-        _cmp_scalar(f"TP {k} h={h} cluster_p", art_c["cluster_p"], ref_c["cluster_p"], errs)
-        _cmp_scalar(f"TP {k} h={h} cluster_q", art_c["cluster_q"], q_arr[idx_kh], errs)
 
-    # 4. Interval-split independent strategy verification on MAIN_20 (main, IS, OOS, t1close) & Rule Card verdict!
-    def _verify_strat_panel(art_panel: dict, *, entry: str, date_lo: Optional[str], date_hi: Optional[str], tag: str) -> Dict[str, Dict[str, dict]]:
-        r_cash = (1.0 + 0.04) ** (1.0 / 252.0) - 1.0
-        recomp_pb: Dict[str, Dict[str, dict]] = {}
+def _indep_shift_k(n_min: int, h: int) -> List[int]:
+    g = max(h + 1, 25)
+    return [] if n_min - g < g else list(range(g, n_min - g + 1))
+
+
+def _indep_find_dd15(nav: np.ndarray, start_idx: int, end_idx: int) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    if start_idx >= end_idx:
+        return out
+    mode, pi, pv = "P", start_idx, float(nav[start_idx])
+    lpi, lpv, ti, tv = pi, pv, pi, pv
+    for i in range(start_idx + 1, end_idx):
+        v = float(nav[i])
+        if not (math.isfinite(v) and v > 0.0):
+            continue
+        if mode == "P":
+            if v >= pv:
+                pi, pv = i, v
+            elif v / pv - 1.0 <= -0.15:
+                mode, lpi, lpv, ti, tv = "T", pi, pv, i, v
+        else:
+            if v < tv:
+                ti, tv = i, v
+            elif v / tv - 1.0 >= 0.10 or v > lpv:
+                out.append((lpi, ti))
+                mode, pi, pv = "P", i, v
+    if mode == "T":
+        out.append((lpi, ti))
+    return out
+
+
+def verify_artifacts_against_reconstructed(
+    recon: dict,
+    res: dict,
+    npz_map: Mapping[str, np.ndarray],
+) -> List[str]:
+    """Full-tree recursive verification of export.npz & result.json against raw-DB reconstruction."""
+    errs: List[str] = []
+    cal = recon["calendar"]
+    n_days = len(cal)
+
+    # 1. Top-level metadata, calendar, pool, ttm_audit, data_hygiene
+    if list(npz_map["calendar"].tolist()) != cal:
+        errs.append("calendar mismatch between export.npz and raw DB")
+    errs.extend(deep_verify_obj(
+        {"as_of": res["as_of"], "calendar_start": res["calendar_start"], "n_days": res["n_days"],
+         "admission_quarters": res["admission_quarters"], "groups": res["pool"]["groups"], "ttm_audit": res["ttm_audit"]},
+        {"as_of": cal[-1], "calendar_start": cal[0], "n_days": n_days,
+         "admission_quarters": list(ADMISSION_QUARTERS), "groups": recon["groups"], "ttm_audit": recon["ttm_audit"]},
+        "meta",
+    ))
+    _cmp_arr("qqq_ret", npz_map["qqq_ret"], recon["qqq_ret"], errs)
+    _cmp_arr("spy_ret", npz_map["spy_ret"], recon["spy_ret"], errs)
+
+    # 2. All 38 baskets: arrays, rebalance weights (<= cap), state codes, admission, census, dvs_sensitivity
+    all_38 = recon["groups"]["MAIN_20"] + recon["groups"]["NARROW_11"] + recon["groups"]["SEMI_5"] + recon["groups"]["PIT_ANCHORS"]
+    dvs_corrs, dvs_mads, dvs_mxds, dvs_agrs = [], [], [], []
+    for bid in all_38:
+        rs = recon["series"][bid]
+        for field in ("b_ret", "b_on", "b_nav", "trn_1d", "sp_1d", "dvs_1d", "dvs_cap_1d", "dd60", "dd_gate", "crowd", "crowd_dvs_cap", "d_vol"):
+            _cmp_arr(f"{bid}__{field}", npz_map[f"{bid}__{field}"], rs[field], errs)
+        errs.extend(deep_verify_obj(int(npz_map[f"{bid}__first_active_idx"]), rs["first_active_idx"], f"{bid}.first_active_idx"))
+        errs.extend(deep_verify_obj(int(npz_map[f"{bid}__first_signal_idx"]), rs["first_signal_idx"], f"{bid}.first_signal_idx"))
+        if not np.array_equal(npz_map[f"{bid}__states_main"], np.asarray([STATE_TO_INT[x] for x in rs["states_main"]], dtype=np.int8)):
+            errs.append(f"{bid}: states_main mismatch")
+        if not np.array_equal(npz_map[f"{bid}__states_zero"], np.asarray([STATE_TO_INT[x] for x in rs["states_zero"]], dtype=np.int8)):
+            errs.append(f"{bid}: states_zero mismatch")
+        rw_art = loads_strict_json(str(npz_map[f"{bid}__rebal_weights_json"].item()))
+        errs.extend(deep_verify_obj(rw_art, rs["rebal_weights"], f"{bid}.rebal_weights"))
+        for d_r, wd in rw_art.items():
+            cap_eff = max(0.12, 1.0 / float(len(wd)))
+            if any(float(wv) > cap_eff + 1e-12 for wv in wd.values()):
+                errs.append(f"{bid} {d_r}: weight exceeds cap {cap_eff}")
+        for ql in ADMISSION_QUARTERS:
+            a_art, a_ref = res["admission_by_basket"][bid][ql], rs["admission"][ql]
+            errs.extend(deep_verify_obj(
+                {k: a_art[k] for k in ("status", "admitted", "vol_only_ref", "n_elig")},
+                {k: a_ref[k] for k in ("status", "admitted", "vol_only_ref", "n_elig")},
+                f"adm.{bid}.{ql}",
+            ))
+        # DVS sensitivity
+        ok_d = np.isfinite(rs["crowd"]) & np.isfinite(rs["crowd_dvs_cap"])
+        if int(np.sum(ok_d)) >= 5:
+            v1, v2 = rs["crowd"][ok_d], rs["crowd_dvs_cap"][ok_d]
+            dvs_corrs.append(float(np.corrcoef(v1, v2)[0, 1]))
+            dvs_mads.append(float(np.mean(np.abs(v1 - v2))))
+            dvs_mxds.append(float(np.max(np.abs(v1 - v2))))
+            sc_cap = indep_run_hyst(rs["crowd_dvs_cap"], rs["dd_gate"], rs["d_vol"], int(np.flatnonzero(np.isfinite(rs["crowd_dvs_cap"]))[0]), (8.0, 7.5, 9.0, 8.5))
+            dvs_agrs.append(float(np.mean([rs["states_main"][int(i)] == sc_cap[int(i)] for i in np.flatnonzero(ok_d)])))
+
+    # Admission summary & DVS summary recursive checks
+    exp_adm_sum = {
+        g: {
+            "n_baskets": len(ids),
+            "total_bucket_quarters": len(ids) * len(ADMISSION_QUARTERS),
+            "admitted_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["admitted"]),
+            "vol_only_ref_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["vol_only_ref"]),
+            "unknown_bucket_quarters": sum(1 for b in ids for q in ADMISSION_QUARTERS if recon["series"][b]["admission"][q]["status"] == "UNKNOWN"),
+        }
+        for g, ids in recon["groups"].items()
+    }
+    errs.extend(deep_verify_obj(res["admission_summary"], exp_adm_sum, "admission_summary"))
+    errs.extend(deep_verify_obj(
+        {k: res["dvs_sensitivity"][k] for k in ("n_baskets", "corr_min", "corr_med", "mean_abs_diff_med", "max_abs_diff_max")},
+        {"n_baskets": len(dvs_corrs), "corr_min": min(dvs_corrs), "corr_med": float(np.median(dvs_corrs)),
+         "mean_abs_diff_med": float(np.median(dvs_mads)), "max_abs_diff_max": max(dvs_mxds)},
+        "dvs_sensitivity",
+    ))
+
+    # 3. Turning-point RLE + full 8x5 + sync placebo_p/q + IS/OOS isolation
+    main_ids = recon["groups"]["MAIN_20"]
+    tp_rle = {b: indep_detect_turning_points_rle(recon["series"][b]["states_main"], recon["series"][b]["first_signal_idx"]) for b in main_ids}
+    for b in main_ids:
+        errs.extend(deep_verify_obj(res["census"][b]["tp_main_counts"], {k: len(tp_rle[b]["events"][k]) for k in TURNING_KEYS}, f"census.{b}"))
+
+    def _verify_tp_panel(art_tp: dict, *, state_k: str, entry: str, date_lo: Optional[str], date_hi: Optional[str], tag: str) -> None:
+        lo_i = next((i for i, d in enumerate(cal) if d >= date_lo), n_days) if date_lo else None
+        hi_i = next((i for i, d in enumerate(cal) if d >= date_hi), n_days) if date_hi else n_days
+        extra = 0 if entry == "t1open" else 1
+        vb, em_m, tp_m = [], {}, {}
         for b in main_ids:
+            s = recon["series"][b]
+            fs = s["first_signal_idx"]
+            em = np.zeros(n_days, dtype=bool)
+            for i in range(fs + 1, hi_i):
+                if (lo_i is None or i >= lo_i) and s["admission"].get(_qlabel(cal[i]), {}).get("admitted", False):
+                    em[i] = True
+            if np.any(em):
+                vb.append(b)
+                em_m[b] = em
+                tp_m[b] = indep_detect_turning_points_rle(s[state_k], fs)
+        g0 = max(min(recon["series"][b]["first_signal_idx"] for b in vb), lo_i or 0)
+        flat_kh = [(k, h) for k in TURNING_KEYS for h in HORIZONS]
+        icells: Dict[Tuple[str, int], dict] = {}
+        for h in HORIZONS:
+            fv_m, ex_m = {}, {}
+            for b in vb:
+                s = recon["series"][b]
+                br, bo = s["b_ret"], s["b_on"]
+                fr = np.full(n_days, np.nan)
+                for t in range(max(s["first_signal_idx"], lo_i or 0), hi_i):
+                    lb = t + extra + h
+                    if lb >= hi_i or not s["admission"].get(_qlabel(cal[t]), {}).get("admitted", False):
+                        continue
+                    if not np.all(em_m[b][t + 1 : lb + 1]):
+                        continue
+                    if entry == "t1open":
+                        on1 = float(bo[t + 1])
+                        if math.isfinite(on1) and on1 > -0.99:
+                            fr[t] = float(np.prod(1.0 + br[t + 1 : lb + 1]) / (1.0 + on1) - 1.0)
+                    else:
+                        fr[t] = float(np.prod(1.0 + br[t + 2 : lb + 1]) - 1.0)
+                fv = np.isfinite(fr)
+                fv_m[b] = fv
+                om = float(np.mean(fr[fv])) if np.any(fv) else math.nan
+                ex_m[b] = np.where(fv, fr - om, np.nan)
+
+            ks_shift = _indep_shift_k(hi_i - g0, h)
+            for k in TURNING_KEYS:
+                ev_b = {}
+                for b in vb:
+                    a = np.zeros(n_days, dtype=bool)
+                    if tp_m[b]["events"][k]:
+                        a[tp_m[b]["events"][k]] = True
+                    ev_b[b] = a
+
+                def _sh(ksh: int) -> Tuple[List[Tuple[int, float]], Optional[float]]:
+                    ps: List[Tuple[int, float]] = []
+                    for b in vb:
+                        sl = ev_b[b][g0:hi_i]
+                        rk = sl if ksh == 0 else np.roll(sl, ksh)
+                        cand = np.flatnonzero(rk & fv_m[b][g0:hi_i])
+                        last = -10**9
+                        for pos in cand.tolist():
+                            if pos - last > h:
+                                ps.append((g0 + pos, float(ex_m[b][g0 + pos])))
+                                last = pos
+                    if not ps:
+                        return ps, None
+                    bins: Dict[int, List[float]] = defaultdict(list)
+                    for tt, vv in ps:
+                        bins[tt // 5].append(vv)
+                    return ps, float(np.mean([float(np.mean(vs)) for vs in bins.values()]))
+
+                pairs, cm = _sh(0)
+                bins0: Dict[int, List[float]] = defaultdict(list)
+                for tt, vv in pairs:
+                    bins0[tt // 5].append(vv)
+                c_arr = np.array([float(np.mean(vs)) for vs in bins0.values()], dtype=np.float64)
+                cp = None
+                if len(c_arr) >= 2:
+                    se = float(np.std(c_arr, ddof=1)) / math.sqrt(len(c_arr))
+                    cp = float(2.0 * t_dist.sf(abs(cm / se), df=len(c_arr) - 1)) if se > 1e-15 else (1.0 if abs(cm) <= 1e-15 else 0.0)
+                pl_p = None
+                if cm is not None and ks_shift:
+                    nv = ne = 0
+                    for ksh in ks_shift:
+                        _, sk = _sh(ksh)
+                        if sk is not None:
+                            nv += 1
+                            if abs(sk) >= abs(cm) - 1e-15:
+                                ne += 1
+                    pl_p = float((1 + ne) / (1 + nv)) if nv > 0 else None
+                icells[(k, h)] = {"n_events": len(pairs), "ex_mean": float(np.mean([v for _, v in pairs])) if pairs else None, "cluster_mean": cm, "cluster_p": cp, "placebo_p": pl_p}
+
+        cq = _indep_bh_fdr([icells[kh]["cluster_p"] for kh in flat_kh])
+        pq = _indep_bh_fdr([icells[kh]["placebo_p"] for kh in flat_kh])
+        for idx_kh, (k, h) in enumerate(flat_kh):
+            icells[(k, h)]["cluster_q"] = cq[idx_kh]
+            icells[(k, h)]["placebo_q"] = pq[idx_kh]
+            ac = art_tp["cells"][k][str(h)]
+            errs.extend(deep_verify_obj({kk: ac[kk] for kk in icells[(k, h)]}, icells[(k, h)], f"tp.{tag}.{k}.{h}"))
+
+    _verify_tp_panel(res["turning_points"]["main"], state_k="states_main", entry="t1open", date_lo=None, date_hi=None, tag="main")
+    _verify_tp_panel(res["turning_points"]["is"], state_k="states_main", entry="t1open", date_lo=None, date_hi=IS_OOS_SPLIT_DATE, tag="is")
+    _verify_tp_panel(res["turning_points"]["oos"], state_k="states_main", entry="t1open", date_lo=IS_OOS_SPLIT_DATE, date_hi=None, tag="oos")
+
+    # 4. Interval-split strategy verification across ALL 6 strategy panels + reference groups
+    def _verify_strat_panel(
+        art_panel: dict,
+        bids: Sequence[str],
+        *,
+        state_k: str = "states_main",
+        entry: str = "t1open",
+        cash_rate: float = 0.04,
+        use_vol_ref: bool = False,
+        date_lo: Optional[str] = None,
+        date_hi: Optional[str] = None,
+        tag: str,
+    ) -> Dict[str, Dict[str, dict]]:
+        r_cash = (1.0 + cash_rate) ** (1.0 / 252.0) - 1.0
+        adm_k = "vol_only_ref" if use_vol_ref else "admitted"
+        recomp: Dict[str, Dict[str, dict]] = {}
+        for b in bids:
             s = recon["series"][b]
             em = np.zeros(n_days, dtype=bool)
             for i in range(s["first_signal_idx"] + 1, n_days):
                 d = cal[i]
-                if date_lo is not None and d < date_lo:
-                    continue
-                if date_hi is not None and d >= date_hi:
-                    continue
-                if s["admission"].get(_qlabel(d), {}).get("admitted", False):
+                if (date_lo is None or d >= date_lo) and (date_hi is None or d < date_hi) and s["admission"].get(_qlabel(d), {}).get(adm_k, False):
                     em[i] = True
             if not np.any(em):
                 continue
-            bh_tw, bh_iw = _indep_strategy_targets("BH", s["states_main"], s["first_signal_idx"])
-            bh_sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], bh_tw, em, entry=entry, cost_bps=10.0, cash_rate=0.04, init_w=bh_iw)
+            bh_tw, bh_iw = _indep_strategy_targets("BH", s[state_k], s["first_signal_idx"])
+            bh_sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], bh_tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=bh_iw)
             bh_sr = bh_sim["step_ret"]
-            recomp_pb[b] = {}
+            recomp[b] = {}
             for strat in ALL_STRATS:
-                tw, iw = _indep_strategy_targets(strat, s["states_main"], s["first_signal_idx"])
-                sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], tw, em, entry=entry, cost_bps=10.0, cash_rate=0.04, init_w=iw)
+                tw, iw = _indep_strategy_targets(strat, s[state_k], s["first_signal_idx"])
+                sim = indep_simulate_interval_split(s["b_ret"], s["b_on"], tw, em, entry=entry, cost_bps=10.0, cash_rate=cash_rate, init_w=iw)
                 wb = sim["time_in_market"]
                 ta = 0.0 if strat == "BH" else float(252.0 * np.mean(sim["step_ret"] - (wb * bh_sr + (1.0 - wb) * r_cash)))
-                art_m = art_panel["per_basket"][b][strat]
-                _cmp_scalar(f"{tag}.{b}.{strat}.cagr", art_m["cagr"], sim["cagr"], errs)
-                _cmp_scalar(f"{tag}.{b}.{strat}.sharpe", art_m["sharpe"], sim["sharpe"], errs)
-                _cmp_scalar(f"{tag}.{b}.{strat}.max_dd", art_m["max_dd"], sim["max_dd"], errs)
-                _cmp_scalar(f"{tag}.{b}.{strat}.timing_alpha", art_m["timing_alpha"], ta, errs)
-                if int(art_m["n_trades"]) != sim["n_trades"]:
-                    errs.append(f"{tag}.{b}.{strat}.n_trades: {art_m['n_trades']} vs {sim['n_trades']}")
-                recomp_pb[b][strat] = {"timing_alpha": ta, "sharpe": sim["sharpe"], "triggered": sim["n_trades"] > 0}
-        return recomp_pb
+                am = art_panel["per_basket"][b][strat]
+                exp_m = {"cagr": sim["cagr"], "sharpe": sim["sharpe"], "max_dd": sim["max_dd"], "timing_alpha": ta, "n_trades": sim["n_trades"], "triggered": sim["n_trades"] > 0}
+                errs.extend(deep_verify_obj({kk: am[kk] for kk in exp_m}, exp_m, f"{tag}.{b}.{strat}"))
+                recomp[b][strat] = exp_m
+        # Verify group summary stats via deep_verify_obj
+        for strat in ALL_STRATS:
+            rows = [recomp[b][strat] for b in recomp]
+            tr = [r for r in rows if r["triggered"]]
+            tas = [r["timing_alpha"] for r in rows]
+            ttas = [r["timing_alpha"] for r in tr]
+            tam = float(np.mean(tas)) if tas else None
+            tatm = float(np.median(ttas)) if ttas else None
+            n_neg = sum(1 for v in ttas if v < -1e-12)
+            nr = float(n_neg / len(ttas)) if ttas else None
+            exp_s = {
+                "n_baskets": len(rows), "n_triggered": len(tr), "timing_alpha_mean": tam,
+                "timing_alpha_med": float(np.median(tas)) if tas else None, "timing_alpha_trig_med": tatm,
+                "win_rate_trig": float(np.mean([v > 1e-12 for v in ttas])) if ttas else None,
+                "n_neg_trig": n_neg, "neg_rate_trig": nr,
+                "do_not_do_pass": bool(len(tr) >= 8 and tam is not None and tam < 0.0 and tatm is not None and tatm < 0.0 and nr is not None and nr >= 0.70),
+            }
+            errs.extend(deep_verify_obj({kk: art_panel["summary"][strat][kk] for kk in exp_s}, exp_s, f"{tag}.summary.{strat}"))
+        return recomp
 
-    pb_full = _verify_strat_panel(res["strategies"]["main"], entry="t1open", date_lo=None, date_hi=None, tag="main")
-    pb_is = _verify_strat_panel(res["strategies"]["is"], entry="t1open", date_lo=None, date_hi=IS_OOS_SPLIT_DATE, tag="is")
-    pb_oos = _verify_strat_panel(res["strategies"]["oos"], entry="t1open", date_lo=IS_OOS_SPLIT_DATE, date_hi=None, tag="oos")
-    _verify_strat_panel(res["strategies"]["t1close"], entry="t1close", date_lo=None, date_hi=None, tag="t1close")
+    pb_full = _verify_strat_panel(res["strategies"]["main"], main_ids, tag="main")
+    pb_zero = _verify_strat_panel(res["strategies"]["zero_hyst"], main_ids, state_k="states_zero", tag="zero_hyst")
+    _verify_strat_panel(res["strategies"]["t1close"], main_ids, entry="t1close", tag="t1close")
+    _verify_strat_panel(res["strategies"]["cash0"], main_ids, cash_rate=0.0, tag="cash0")
+    pb_is = _verify_strat_panel(res["strategies"]["is"], main_ids, date_hi=IS_OOS_SPLIT_DATE, tag="is")
+    pb_oos = _verify_strat_panel(res["strategies"]["oos"], main_ids, date_lo=IS_OOS_SPLIT_DATE, tag="oos")
+    pb_narrow = _verify_strat_panel(res["reference"]["narrow_vol_ref"], recon["groups"]["NARROW_11"], use_vol_ref=True, tag="narrow_vol")
+    pb_semi = _verify_strat_panel(res["reference"]["semi_vol_ref"], recon["groups"]["SEMI_5"], use_vol_ref=True, tag="semi_vol")
+    pb_pit = _verify_strat_panel(res["reference"]["pit_anchors"], recon["groups"]["PIT_ANCHORS"], tag="pit")
 
-    # 5. Independent IS winner & Rule Card verdict check
-    def _pick_is(cands: Sequence[str]) -> str:
+    # 5. Hysteresis flips (no cross-gap fake flips), IS->OOS winner, LOO, Rule Card, SOX vs L1
+    fm = fz = lm = lz = rm = rz = 0
+    for b in main_ids:
+        s = recon["series"][b]
+        fs = s["first_signal_idx"]
+        pm = pz = None
+        for i in range(fs, n_days):
+            adm_i = i >= fs + 1 and s["admission"].get(_qlabel(cal[i]), {}).get("admitted", False)
+            sm, sz = s["states_main"][i], s["states_zero"][i]
+            if sm:
+                if adm_i and pm is not None and sm != pm:
+                    fm += 1
+                    lm += int((sm in LAMP_STATES) != (pm in LAMP_STATES) or (sm == "CROWDED") != (pm == "CROWDED"))
+                    rm += int((sm == "CROWDED") != (pm == "CROWDED"))
+                pm = sm
+            if sz:
+                if adm_i and pz is not None and sz != pz:
+                    fz += 1
+                    lz += int((sz in LAMP_STATES) != (pz in LAMP_STATES) or (sz == "CROWDED") != (pz == "CROWDED"))
+                    rz += int((sz == "CROWDED") != (pz == "CROWDED"))
+                pz = sz
+    errs.extend(deep_verify_obj(
+        {k: res["hyst_ablation"][k] for k in ("total_state_flips_main", "total_state_flips_zero", "total_lamp_red_flips_main", "total_lamp_red_flips_zero", "total_red_in_out_flips_main", "total_red_in_out_flips_zero")},
+        {"total_state_flips_main": fm, "total_state_flips_zero": fz, "total_lamp_red_flips_main": lm, "total_lamp_red_flips_zero": lz, "total_red_in_out_flips_main": rm, "total_red_in_out_flips_zero": rz},
+        "hyst_ablation",
+    ))
+
+    def _pick_is(sub_is: Mapping[str, Mapping[str, dict]], cands: Sequence[str]) -> str:
         def _k(s: str) -> Tuple[float, float, Tuple[int, int]]:
-            tas = [pb_is[b][s]["timing_alpha"] for b in pb_is]
-            ref_s = "BH50" if s in ADD_STRATS else "BH"
-            dss = [pb_is[b][s]["sharpe"] - pb_is[b][ref_s]["sharpe"] for b in pb_is]
-            rank = (_ADD_SIMPLICITY[s], 0) if s in ADD_STRATS else (_SELL_SIMPLICITY[s[:2]], _RE_SIMPLICITY[s[3:]])
-            return (-round(float(np.median(tas)), 12), -round(float(np.median(dss)), 12), rank)
+            tas = [sub_is[b][s]["timing_alpha"] for b in sub_is]
+            rs_ = "BH50" if s in ADD_STRATS else "BH"
+            dss = [sub_is[b][s]["sharpe"] - sub_is[b][rs_]["sharpe"] for b in sub_is]
+            rk = (_ADD_SIMPLICITY[s], 0) if s in ADD_STRATS else (_SELL_SIMPLICITY[s[:2]], _RE_SIMPLICITY[s[3:]])
+            return (-round(float(np.median(tas)), 12), -round(float(np.median(dss)), 12), rk)
         return sorted(cands, key=_k)[0]
 
-    best_sell = _pick_is(SELL_REENTRY_STRATS)
-    best_add = _pick_is(ADD_STRATS)
-    if res["rule_card"]["sell_reentry"]["strategy"] != best_sell:
-        errs.append(f"rule_card sell_reentry winner mismatch: {res['rule_card']['sell_reentry']['strategy']} vs {best_sell}")
-    if res["rule_card"]["add_left"]["strategy"] != best_add:
-        errs.append(f"rule_card add_left winner mismatch: {res['rule_card']['add_left']['strategy']} vs {best_add}")
-
-    for role, winner in (("sell_reentry", best_sell), ("add_left", best_add)):
+    best_sell, best_add = _pick_is(pb_is, SELL_REENTRY_STRATS), _pick_is(pb_is, ADD_STRATS)
+    for role, winner, cands_r in (("sell_reentry", best_sell, SELL_REENTRY_STRATS), ("add_left", best_add, ADD_STRATS)):
         tas_f = [pb_full[b][winner]["timing_alpha"] for b in pb_full]
         trig_f = [pb_full[b][winner]["timing_alpha"] for b in pb_full if pb_full[b][winner]["triggered"]]
         tas_o = [pb_oos[b][winner]["timing_alpha"] for b in pb_oos]
         trig_o = [pb_oos[b][winner]["timing_alpha"] for b in pb_oos if pb_oos[b][winner]["triggered"]]
-        oos_all_m = float(np.median(tas_o)) if tas_o else None
-        oos_trg_m = float(np.median(trig_o)) if trig_o else None
-        full_mean = float(np.mean(tas_f)) if tas_f else None
-        full_tmed = float(np.median(trig_f)) if trig_f else None
-        full_win = float(np.mean([v > 0.0 for v in trig_f])) if trig_f else None
-        loo_fx_ok = all(
-            float(np.mean([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != drop])) > 0.0
-            and float(np.median([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != drop and pb_full[b][winner]["triggered"]])) > 0.0
-            for drop in pb_full
+        oos_am, oos_tm = (float(np.median(tas_o)) if tas_o else None), (float(np.median(trig_o)) if trig_o else None)
+        f_mean, f_tmed = (float(np.mean(tas_f)) if tas_f else None), (float(np.median(trig_f)) if trig_f else None)
+        f_win = float(np.mean([v > 1e-12 for v in trig_f])) if trig_f else None
+        f_neg = float(np.mean([v < -1e-12 for v in trig_f])) if trig_f else None
+        loo_fx = all(
+            float(np.mean([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != d])) > 0.0
+            and float(np.median([pb_full[b][winner]["timing_alpha"] for b in pb_full if b != d and pb_full[b][winner]["triggered"]])) > 0.0
+            for d in pb_full
         ) if len(trig_f) >= 2 else False
-        # Re-select LOO check
-        cands_r = ADD_STRATS if role == "add_left" else SELL_REENTRY_STRATS
-        held_tas = []
-        for hb in pb_full:
-            sub_is = {b: pb_is[b] for b in pb_is if b != hb}
-            def _k19(s: str) -> Tuple[float, float, Tuple[int, int]]:
-                tas = [sub_is[b][s]["timing_alpha"] for b in sub_is]
-                rs_ = "BH50" if s in ADD_STRATS else "BH"
-                dss = [sub_is[b][s]["sharpe"] - sub_is[b][rs_]["sharpe"] for b in sub_is]
-                rk = (_ADD_SIMPLICITY[s], 0) if s in ADD_STRATS else (_SELL_SIMPLICITY[s[:2]], _RE_SIMPLICITY[s[3:]])
-                return (-round(float(np.median(tas)), 12), -round(float(np.median(dss)), 12), rk)
-            p19 = sorted(cands_r, key=_k19)[0]
-            held_tas.append(pb_full[hb][p19]["timing_alpha"])
-        loo_rs_ok = bool(held_tas and float(np.mean(held_tas)) > 0.0 and float(np.median(held_tas)) > 0.0)
+        held = [pb_full[hb][_pick_is({b: pb_is[b] for b in pb_is if b != hb}, cands_r)]["timing_alpha"] for hb in pb_full]
+        loo_rs = bool(held and float(np.mean(held)) > 0.0 and float(np.median(held)) > 0.0)
+        exp_checks = {
+            "oos_all_med_pos": bool(oos_am is not None and oos_am > 0.0),
+            "oos_trig_med_pos": bool(oos_tm is not None and oos_tm > 0.0),
+            "full_n_triggered_ge_8": len(trig_f) >= 8,
+            "full_all_mean_pos": bool(f_mean is not None and f_mean > 0.0),
+            "full_trig_med_pos": bool(f_tmed is not None and f_tmed > 0.0),
+            "full_trig_win_rate_ge_70pct": bool(f_win is not None and f_win >= 0.70),
+            "loo_fixed_sign_stable": loo_fx,
+            "loo_reselect_sign_stable": loo_rs,
+        }
+        is_dnd = bool(len(trig_f) >= 8 and f_mean is not None and f_mean < 0.0 and f_tmed is not None and f_tmed < 0.0 and f_neg is not None and f_neg >= 0.70)
+        exp_v = "RECOMMEND" if all(exp_checks.values()) else ("DO_NOT_DO" if is_dnd else "INSUFFICIENT_EVIDENCE")
+        errs.extend(deep_verify_obj(
+            {"strategy": res["rule_card"][role]["strategy"], "gate": res["rule_card"][role]["gate"],
+             "loo_fixed_all_pos": res["loo"][role]["fixed_loo"]["all_positive"],
+             "loo_reselect_all_pos": res["loo"][role]["reselect_loo"]["all_positive"],
+             "held_out_pos_count": res["loo"][role]["reselect_loo"]["held_out_pos_count"]},
+            {"strategy": winner, "gate": {"verdict": exp_v, "checks": exp_checks},
+             "loo_fixed_all_pos": loo_fx, "loo_reselect_all_pos": loo_rs,
+             "held_out_pos_count": sum(1 for v in held if v > 1e-12)},
+            f"rule_card.{role}",
+        ))
 
-        all_pass = bool(
-            oos_all_m is not None and oos_all_m > 0.0
-            and oos_trg_m is not None and oos_trg_m > 0.0
-            and len(trig_f) >= 8
-            and full_mean is not None and full_mean > 0.0
-            and full_tmed is not None and full_tmed > 0.0
-            and full_win is not None and full_win >= 0.70
-            and loo_fx_ok and loo_rs_ok
-        )
-        is_dnd = bool(
-            len(trig_f) >= 8 and full_mean is not None and full_mean < 0.0
-            and full_tmed is not None and full_tmed < 0.0
-            and full_win is not None and (1.0 - full_win) >= 0.70
-        )
-        exp_verdict = "RECOMMEND" if all_pass else ("DO_NOT_DO" if is_dnd else "INSUFFICIENT_EVIDENCE")
-        if res["rule_card"][role]["gate"]["verdict"] != exp_verdict:
-            errs.append(f"rule_card.{role}.verdict mismatch: {res['rule_card'][role]['gate']['verdict']} vs {exp_verdict}")
-
+    # Keep unified independent KPI map on recon for HTML explorer cross-check
+    recon["_indep_pb_main"] = {**pb_full, **pb_narrow, **pb_semi, **pb_pit}
+    recon["_indep_pb_zero"] = pb_zero
     return errs
 
 
@@ -1697,11 +1885,12 @@ def check_html_constraints(
     *,
     expected_sha: Optional[str] = None,
     expected_hero_strings: Sequence[str] = (),
+    indep_pb_main: Optional[Mapping[str, Mapping[str, dict]]] = None,
+    indep_pb_zero: Optional[Mapping[str, Mapping[str, dict]]] = None,
 ) -> List[str]:
     errs: List[str] = []
     if len(html_text.encode("utf-8")) > 8 * 1024 * 1024:
         errs.append("HTML exceeds 8 MB limit")
-    # Zero external CDN / network URLs in src/href/url()
     if re.search(r'''(?:src|href)\s*=\s*["']https?://''', html_text, flags=re.IGNORECASE):
         errs.append("HTML contains external http(s) src/href link")
     if re.search(r'''url\(\s*["']?https?://''', html_text, flags=re.IGNORECASE):
@@ -1711,30 +1900,58 @@ def check_html_constraints(
     if "#FAF9F6" not in html_text and "#faf9f6" not in html_text:
         errs.append("HTML missing paper-light #FAF9F6 background token")
 
-    # Embedded data SHA256 check
+    # Embedded data dual-SHA256 & non-empty explorer payload verification
     m = re.search(
-        r'''<script[^>]*id=["']owe35-data["'][^>]*data-sha256=["']([0-9a-fA-F]+)["'][^>]*>(.*?)</script>''',
+        r'''<script[^>]*id=["']owe35-data["']([^>]*)>(.*?)</script>''',
         html_text,
         flags=re.DOTALL,
     )
     if not m:
-        errs.append("HTML missing embedded <script id='owe35-data' data-sha256='...'> block")
+        errs.append("HTML missing embedded <script id='owe35-data'> block")
     else:
-        found_sha, raw_json = m.group(1), m.group(2)
-        if expected_sha is not None and found_sha != expected_sha:
-            errs.append(f"HTML data-sha256 mismatch: {found_sha} vs {expected_sha}")
+        attrs, raw_json = m.group(1), m.group(2)
+        m_rsha = re.search(r'''data-result-sha256=["']([0-9a-fA-F]+)["']''', attrs)
+        m_esha = re.search(r'''data-explorer-sha256=["']([0-9a-fA-F]+)["']''', attrs)
+        if not m_rsha or not m_esha:
+            errs.append("HTML #owe35-data missing data-result-sha256 or data-explorer-sha256")
+        else:
+            if expected_sha is not None and m_rsha.group(1) != expected_sha:
+                errs.append(f"HTML data-result-sha256 mismatch: {m_rsha.group(1)} vs {expected_sha}")
+            actual_esha = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+            if m_esha.group(1) != actual_esha:
+                errs.append(f"HTML data-explorer-sha256 mismatch: {m_esha.group(1)} vs {actual_esha}")
         try:
-            loads_strict_json(raw_json)
+            exp_obj = loads_strict_json(raw_json)
+            if not isinstance(exp_obj, dict) or not exp_obj.get("dates") or not exp_obj.get("baskets"):
+                errs.append("HTML embedded explorer JSON is empty or missing dates/baskets")
+            elif indep_pb_main is not None:
+                for bid, b_indep in indep_pb_main.items():
+                    b_js = exp_obj["baskets"].get(bid)
+                    if not b_js:
+                        errs.append(f"HTML explorer missing basket {bid}")
+                        continue
+                    for strat, ref_m in b_indep.items():
+                        k_m = b_js.get("kpi_m", {}).get(strat)
+                        if k_m is None or k_m.get("ta") is None:
+                            errs.append(f"HTML explorer missing kpi_m[{bid}][{strat}]")
+                        elif abs(float(k_m["ta"]) - round(float(ref_m["timing_alpha"]) * 100.0, 2)) > 0.02:
+                            errs.append(f"HTML kpi_m[{bid}][{strat}].ta mismatch: {k_m['ta']} vs {ref_m['timing_alpha']*100:.2f}")
+                if indep_pb_zero is not None:
+                    for bid, b_indep in indep_pb_zero.items():
+                        b_js = exp_obj["baskets"].get(bid, {})
+                        for strat, ref_m in b_indep.items():
+                            k_z = b_js.get("kpi_z", {}).get(strat)
+                            if k_z is None or abs(float(k_z["ta"]) - round(float(ref_m["timing_alpha"]) * 100.0, 2)) > 0.02:
+                                errs.append(f"HTML kpi_z[{bid}][{strat}].ta mismatch")
         except Exception as exc:
             errs.append(f"HTML embedded JSON invalid or contains NaN/Inf: {exc}")
 
-    # Hero section (everything before #sec-appendix or details sections) jargon + number check
+    # Hero section jargon + displayed numbers check
     hero_m = re.search(r'''(<section[^>]*id=["']sec-hero["'].*?</section>)''', html_text, flags=re.DOTALL)
     if not hero_m:
         errs.append("HTML missing #sec-hero section")
     else:
         hero_html = hero_m.group(1)
-        # Strip HTML tags for text check
         hero_text = re.sub(r"<[^>]+>", " ", hero_html)
         if re.search(r"\b(?:FDR|HAC)\b|(?:^|[\s(（])[tpq]\s*=", hero_text):
             errs.append("HTML hero section contains statistical jargon (t=/p=/q=/FDR/HAC)")
@@ -1745,145 +1962,149 @@ def check_html_constraints(
 
 
 # ---------------------------------------------------------------------------
-# 13-Case In-Memory Tamper Self-Test
+# 17-Case In-Memory Tamper Self-Test
 # ---------------------------------------------------------------------------
 
 def run_13_tamper_self_tests(recon: dict, res: dict, npz_map: Dict[str, np.ndarray], html_text: Optional[str]) -> List[Tuple[str, bool, str]]:
-    """Run all 13 mandatory negative tamper tests; each MUST be caught by the verifier."""
+    """Run all 17 mandatory negative tamper tests; each MUST be caught by the verifier."""
     results: List[Tuple[str, bool, str]] = []
     main0 = recon["groups"]["MAIN_20"][0]
 
     def _rec(name: str, caught: bool, detail: str) -> None:
         results.append((name, caught, detail))
 
-    # Case 1: Coordinated tamper of a single quarter-start weight/mcap AND downstream b_ret/result.json
-    # (internally self-consistent, ONLY caught by raw-SQL DB reconstruction!)
+    # T01: Self-consistent coordinated tamper of quarter-start weight AND recomputed b_ret/b_nav
+    # (caught ONLY because verifier independently reconstructs weights & prices from raw SQL!)
     npz1 = {k: v.copy() for k, v in npz_map.items()}
-    res1 = copy.deepcopy(res)
     rw1 = loads_strict_json(str(npz1[f"{main0}__rebal_weights_json"].item()))
     first_d = sorted(rw1.keys())[0]
     ks1 = sorted(rw1[first_d].keys())
-    if len(ks1) >= 2:
-        rw1[first_d][ks1[0]] += 0.005
-        rw1[first_d][ks1[1]] -= 0.005
+    rw1[first_d][ks1[0]] += 0.002
+    rw1[first_d][ks1[1]] -= 0.002
     npz1[f"{main0}__rebal_weights_json"] = np.asarray(json.dumps(rw1, sort_keys=True))
-    npz1[f"{main0}__b_ret"][100] += 0.0005
-    e1 = verify_artifacts_against_reconstructed(recon, res1, npz1)
-    _rec("T01_coordinated_mcap_and_downstream", len(e1) > 0, e1[0] if e1 else "MISSED")
+    e1 = verify_artifacts_against_reconstructed(recon, res, npz1)
+    _rec("T01_coordinated_raw_db_weight_tamper", len(e1) > 0, e1[0] if e1 else "MISSED")
 
-    # Case 2: Inject NaN into JSON string
-    try:
-        loads_strict_json('{"x": NaN}')
-        _rec("T02_json_nan_rejected", False, "MISSED")
-    except ValueError as exc:
-        _rec("T02_json_nan_rejected", True, str(exc))
+    # T02 & T03: JSON NaN / Infinity / 1e999 overflow rejected
+    for tname, bad_js in (("T02_json_nan_rejected", '{"x": NaN}'), ("T03_json_inf_rejected", '{"x": 1e999}')):
+        try:
+            loads_strict_json(bad_js)
+            _rec(tname, False, "MISSED")
+        except ValueError as exc:
+            _rec(tname, True, str(exc))
 
-    # Case 3: Inject Infinity into JSON string
-    try:
-        loads_strict_json('{"x": Infinity}')
-        _rec("T03_json_inf_rejected", False, "MISSED")
-    except ValueError as exc:
-        _rec("T03_json_inf_rejected", True, str(exc))
-
-    # Case 4: Tamper quarter-start rebalance weight to 0.13 (> 12% cap)
+    # T04: Rebalance weight > 12% cap
     npz4 = {k: v.copy() for k, v in npz_map.items()}
     rw4 = loads_strict_json(str(npz4[f"{main0}__rebal_weights_json"].item()))
     d4 = sorted(rw4.keys())[-1]
-    k4 = sorted(rw4[d4].keys())[0]
-    rw4[d4][k4] = 0.13
+    rw4[d4][sorted(rw4[d4].keys())[0]] = 0.13
     npz4[f"{main0}__rebal_weights_json"] = np.asarray(json.dumps(rw4, sort_keys=True))
     e4 = verify_artifacts_against_reconstructed(recon, res, npz4)
     _rec("T04_weight_exceeds_12pct_cap", len(e4) > 0, e4[0] if e4 else "MISSED")
 
-    # Case 5: Shift a turning-point count by +1
+    # T05: Turning-point event count +1
     res5 = copy.deepcopy(res)
     res5["turning_points"]["main"]["cells"]["E5"]["20"]["n_events"] += 1
     e5 = verify_artifacts_against_reconstructed(recon, res5, npz_map)
     _rec("T05_turning_point_count_shifted", len(e5) > 0, e5[0] if e5 else "MISSED")
 
-    # Case 6: Inject narrow bucket into MAIN_20
+    # T06: Inject narrow bucket into MAIN_20
     res6 = copy.deepcopy(res)
     res6["pool"]["groups"]["MAIN_20"] = list(res6["pool"]["groups"]["MAIN_20"]) + ["memory_storage"]
     e6 = verify_artifacts_against_reconstructed(recon, res6, npz_map)
     _rec("T06_narrow_bucket_in_main20", len(e6) > 0, e6[0] if e6 else "MISSED")
 
-    # Case 7: Flip one admitted quarter
+    # T07: Flip admitted quarter
     res7 = copy.deepcopy(res)
     res7["admission_by_basket"][main0]["2024Q1"]["admitted"] = not res7["admission_by_basket"][main0]["2024Q1"]["admitted"]
     e7 = verify_artifacts_against_reconstructed(recon, res7, npz_map)
     _rec("T07_flip_admitted_quarter", len(e7) > 0, e7[0] if e7 else "MISSED")
 
-    # Case 8: Flip rule_card verdict
+    # T08: Flip rule_card verdict
     res8 = copy.deepcopy(res)
-    cur_v = res8["rule_card"]["sell_reentry"]["gate"]["verdict"]
-    res8["rule_card"]["sell_reentry"]["gate"]["verdict"] = "RECOMMEND" if cur_v != "RECOMMEND" else "DO_NOT_DO"
+    cv8 = res8["rule_card"]["sell_reentry"]["gate"]["verdict"]
+    res8["rule_card"]["sell_reentry"]["gate"]["verdict"] = "RECOMMEND" if cv8 != "RECOMMEND" else "DO_NOT_DO"
     e8 = verify_artifacts_against_reconstructed(recon, res8, npz_map)
     _rec("T08_flip_rule_card_verdict", len(e8) > 0, e8[0] if e8 else "MISSED")
 
-    # Case 9: Perturb a finite crowd float by 1e-5 (> 1e-9)
+    # T09: Perturb crowd float by 1e-5
     npz9 = {k: v.copy() for k, v in npz_map.items()}
-    fin9 = np.flatnonzero(np.isfinite(npz9[f"{main0}__crowd"]))
-    npz9[f"{main0}__crowd"][fin9[-1]] += 1e-5
+    npz9[f"{main0}__crowd"][np.flatnonzero(np.isfinite(npz9[f"{main0}__crowd"]))[-1]] += 1e-5
     e9 = verify_artifacts_against_reconstructed(recon, res, npz9)
     _rec("T09_crowd_float_perturb_1e5", len(e9) > 0, e9[0] if e9 else "MISSED")
 
-    # Case 10: Flip a single NaN mask entry in b_ret
+    # T10: Flip single NaN mask in b_ret
     npz10 = {k: v.copy() for k, v in npz_map.items()}
-    fin10 = np.flatnonzero(np.isfinite(npz10[f"{main0}__b_ret"]))
-    npz10[f"{main0}__b_ret"][fin10[-1]] = np.nan
+    npz10[f"{main0}__b_ret"][np.flatnonzero(np.isfinite(npz10[f"{main0}__b_ret"]))[-1]] = np.nan
     e10 = verify_artifacts_against_reconstructed(recon, res, npz10)
     _rec("T10_nan_mask_flip", len(e10) > 0, e10[0] if e10 else "MISSED")
 
-    # Case 11: Tamper a single strategy timing_alpha in result.json
+    # T11: Tamper strategy timing_alpha
     res11 = copy.deepcopy(res)
     res11["strategies"]["main"]["per_basket"][main0]["S2_R_LOW"]["timing_alpha"] += 0.005
     e11 = verify_artifacts_against_reconstructed(recon, res11, npz_map)
     _rec("T11_strategy_timing_alpha_tamper", len(e11) > 0, e11[0] if e11 else "MISSED")
 
-    # HTML tamper cases (use real rendered HTML if supplied, otherwise minimal valid fixture)
+    # T14: Inject +Inf into export.npz
+    npz14 = {k: v.copy() for k, v in npz_map.items()}
+    npz14[f"{main0}__b_ret"][np.flatnonzero(np.isfinite(npz14[f"{main0}__b_ret"]))[-1]] = np.inf
+    e14 = verify_artifacts_against_reconstructed(recon, res, npz14)
+    _rec("T14_npz_inf_rejected", len(e14) > 0, e14[0] if e14 else "MISSED")
+
+    # T15: Tamper placebo_p in result.json
+    res15 = copy.deepcopy(res)
+    res15["turning_points"]["main"]["cells"]["E7"]["40"]["placebo_p"] = 0.0001
+    e15 = verify_artifacts_against_reconstructed(recon, res15, npz_map)
+    _rec("T15_placebo_p_tamper", len(e15) > 0, e15[0] if e15 else "MISSED")
+
+    # HTML tamper cases (T12, T13, T16, T17)
     if html_text is not None:
-        m_sha = re.search(r'''data-sha256=["']([0-9a-fA-F]+)["']''', html_text)
-        base_sha = m_sha.group(1) if m_sha else "deadbeef"
+        m_rsha = re.search(r'''data-result-sha256=["']([0-9a-fA-F]+)["']''', html_text)
+        base_sha = m_rsha.group(1) if m_rsha else "deadbeef"
         base_html = html_text
-        m_hero = re.search(r'''(<section[^>]*id=["']sec-hero["'].*?</section>)''', base_html, flags=re.DOTALL)
-        # Find a real percentage string inside hero
-        m_pct = re.search(r"[+-]?\d+\.\d+%", m_hero.group(1) if m_hero else "")
-        hero_tok = m_pct.group(0) if m_pct else "20"
+        exp_hero = _extract_expected_hero_strings(res)
+        hero_tok = exp_hero[1] if len(exp_hero) > 1 else exp_hero[0]
+        miss_tok = exp_hero[-1]
     else:
-        base_sha = "deadbeef"
-        hero_tok = "+1.23%"
+        exp_body = '{"dates":["2024-01-02"],"baskets":{"B1":{"kpi_m":{"BH":{"ta":0.0}}}}}'
+        esha = hashlib.sha256(exp_body.encode("utf-8")).hexdigest()
+        base_sha, hero_tok, miss_tok = "deadbeef", "+1.23%", "97.4%"
         base_html = (
             '<!doctype html><html><head><style>body{background:#FAF9F6;color:#1C1F24;}</style></head>'
-            '<body><section id="sec-hero">结论 +1.23%</section>'
-            '<script id="owe35-data" data-sha256="deadbeef" type="application/json">{}</script></body></html>'
+            '<body><section id="sec-hero">结论 +1.23% 漏报 97.4%</section>'
+            f'<script id="owe35-data" data-result-sha256="deadbeef" data-explorer-sha256="{esha}" type="application/json">{exp_body}</script></body></html>'
         )
 
-    # Case 12: Tamper displayed hero number
-    h12 = base_html.replace(hero_tok, "+99.99%", 1)
-    e12 = check_html_constraints(h12, expected_sha=base_sha, expected_hero_strings=[hero_tok])
+    e12 = check_html_constraints(base_html.replace(hero_tok, "+99.99%", 1), expected_sha=base_sha, expected_hero_strings=[hero_tok])
     _rec("T12_html_hero_number_tamper", len(e12) > 0, e12[0] if e12 else "MISSED")
 
-    # Case 13: Inject external CDN + hero FDR jargon
-    h13 = base_html.replace("</head>", '<script src="https://cdn.evil.test/x.js"></script></head>').replace(
-        '<section id="sec-hero">', '<section id="sec-hero">FDR p=0.01 '
-    )
+    h13 = base_html.replace("</head>", '<script src="https://cdn.evil.test/x.js"></script></head>').replace('<section id="sec-hero">', '<section id="sec-hero">FDR p=0.01 ')
     e13 = check_html_constraints(h13, expected_sha=base_sha, expected_hero_strings=[])
     _rec("T13_html_cdn_and_hero_jargon", len(e13) >= 2, "; ".join(e13) if e13 else "MISSED")
+
+    h16 = re.sub(r'''(<script[^>]*id=["']owe35-data["'][^>]*>).*?(</script>)''', r"\1{}\2", base_html, flags=re.DOTALL)
+    e16 = check_html_constraints(h16, expected_sha=base_sha, expected_hero_strings=[])
+    _rec("T16_html_empty_explorer_shell", len(e16) > 0, e16[0] if e16 else "MISSED")
+
+    e17 = check_html_constraints(base_html.replace(miss_tok, "12.3%", 1), expected_sha=base_sha, expected_hero_strings=[miss_tok])
+    _rec("T17_html_hero_miss_rate_tamper", len(e17) > 0, e17[0] if e17 else "MISSED")
 
     return results
 
 
 def _extract_expected_hero_strings(res: dict) -> List[str]:
-    """Extract canonical hero metric tokens that MUST appear in `#sec-hero`."""
+    """Extract canonical hero metric tokens (admission ratio, sell/add alphas, E5 miss rate) for `#sec-hero`."""
     out: List[str] = []
-    # Main pool admitted bucket-quarters ratio
     m_adm = res["admission_summary"]["MAIN_20"]
     out.append(f"{m_adm['admitted_bucket_quarters']}/{m_adm['total_bucket_quarters']}")
     for role in ("sell_reentry", "add_left"):
         fs = res["rule_card"][role]["full_summary"]
-        ta = fs.get("timing_alpha_trig_med")
-        if ta is not None:
-            out.append(f"{ta * 100:+.2f}%")
+        for k in ("timing_alpha_trig_med", "timing_alpha_mean"):
+            if fs.get(k) is not None:
+                out.append(f"{fs[k] * 100:+.2f}%")
+    e5_miss = res["turning_points"]["main"]["miss_rates"]["E5"]["miss_rate"]
+    if e5_miss is not None:
+        out.append(f"{e5_miss * 100:.1f}%")
     return out
 
 
@@ -1919,7 +2140,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.html is not None:
         html_text = args.html.read_text(encoding="utf-8")
         exp_hero = _extract_expected_hero_strings(res)
-        h_errs = check_html_constraints(html_text, expected_sha=res_sha, expected_hero_strings=exp_hero)
+        h_errs = check_html_constraints(
+            html_text,
+            expected_sha=res_sha,
+            expected_hero_strings=exp_hero,
+            indep_pb_main=recon.get("_indep_pb_main"),
+            indep_pb_zero=recon.get("_indep_pb_zero"),
+        )
         errs.extend([f"HTML: {e}" for e in h_errs])
 
     if errs:

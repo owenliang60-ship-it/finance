@@ -83,3 +83,30 @@ def test_cli_guard_and_code_version() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod._guard_env(REPO_ROOT / "data" / "market.db") == "4c9da30bd5001102"
+
+
+def test_report_plain_language_hero_and_shared_scale() -> None:
+    res_path = ARTIFACTS_DIR / "result.json"
+    npz_path = ARTIFACTS_DIR / "export.npz"
+    if not res_path.is_file() or not npz_path.is_file():
+        pytest.skip("Live artifacts not yet generated")
+    res_raw = res_path.read_text(encoding="utf-8")
+    res_sha = hashlib.sha256(res_raw.encode("utf-8")).hexdigest()
+    res = json.loads(res_raw)
+    html = render_single_bucket_html(res, npz_path, result_json_sha256=res_sha)
+
+    # Hero & findings must contain ZERO raw engineering strategy/event codes
+    hero_m = re.search(r'<section id="sec-hero">.*?</section>', html, flags=re.DOTALL)
+    find_m = re.search(r'<section id="sec-findings">.*?</section>', html, flags=re.DOTALL)
+    assert hero_m and find_m
+    top_txt = re.sub(r"<[^>]+>", " ", hero_m.group(0) + find_m.group(0))
+    for code in ("S2_R_LOW", "S4_R_HV", "S4_R_COLD", "S4_R_F20", "R_HV", "R_COLD", "C_Y", "X1", "E7", "E8"):
+        assert not re.search(rf"\b{code}\b", top_txt), f"Raw code {code} leaked into hero/findings!"
+
+    # No left accent thick border on hero-headline
+    assert "border-left: 4px" not in html
+    # Dual SHA256 attributes on owe35-data
+    assert 'data-result-sha256="' in html and 'data-explorer-sha256="' in html
+    # Shared Y-axis scale across all 8 turning-point small multiples
+    scales = re.findall(r'data-tp-scale="([0-9.]+)"', html)
+    assert len(scales) == 8 and len(set(scales)) == 1

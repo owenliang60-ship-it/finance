@@ -339,3 +339,49 @@ def test_is_selection_tiebreak_and_rule_card_gate() -> None:
         loo_reselect_all_pos=False,
     )
     assert g_bad["verdict"] == "DO_NOT_DO"
+
+
+def test_rf20_strict_cooldown_is_oos_isolation_and_neg_rate_gate() -> None:
+    # 1. R_F20 must NOT be interrupted by E1 on day 2 of cooldown, and resets on re-sell
+    # idx 0: NEUTRAL, 1: WARM, 2: NEUTRAL (E6 -> S4 cuts at idx 2), 3: NEUTRAL, 4: WARM (E1! must NOT re-enter!)
+    states = ["NEUTRAL", "WARM", "NEUTRAL", "NEUTRAL", "WARM"] + ["WARM"] * 22
+    sf = build_strategy_target_series("S4_R_F20", states, first_signal_idx=0)
+    assert sf["n_fallback_reentries"] == 0
+    assert np.all(sf["target_w"][2:22] == 0.5)
+    assert sf["target_w"][22] == 1.0
+
+    # Re-sell during cooldown resets 20-day timer: E6 at idx 2, then E1 at idx 4, E6 again at idx 5 -> stays 0.5 until idx 25!
+    states_re = ["NEUTRAL", "WARM", "NEUTRAL", "NEUTRAL", "WARM", "NEUTRAL"] + ["NEUTRAL"] * 25
+    sf2 = build_strategy_target_series("S4_R_F20", states_re, first_signal_idx=0)
+    assert sf2["n_fallback_reentries"] == 0
+    assert np.all(sf2["target_w"][2:25] == 0.5)
+    assert sf2["target_w"][25] == 1.0
+
+    # 2. OOS fwd_valid min_start_idx strictly excludes split_idx - 1 (June 30)
+    cal = _weekdays(date(2025, 6, 16), 30)
+    n = len(cal)
+    split_i = next(i for i, d in enumerate(cal) if d >= "2025-07-01")
+    adm = {"2025Q2": {"admitted": True}, "2025Q3": {"admitted": True}}
+    br = np.full(n, 0.001)
+    br[0] = np.nan
+    bo = np.zeros(n)
+    em_oos = build_earn_mask(cal, adm, first_signal_idx=0, b_ret=br, date_lo="2025-07-01")
+    fv_oos, _ = build_fwd_valid_mask(
+        cal, adm, em_oos, br, bo, first_signal_idx=0, horizon=5, entry="t1open", min_start_idx=split_i
+    )
+    assert not fv_oos[split_i - 1]
+    assert fv_oos[split_i]
+
+    # 3. Negative gate uses strict neg_rate (ta < 0), NOT 1 - win_rate (so ta == 0 is NOT counted negative!)
+    g_zero_not_neg = evaluate_rule_card_gate(
+        oos_all_med=-0.01,
+        oos_trig_med=-0.01,
+        full_n_triggered=10,
+        full_all_mean=-0.01,
+        full_trig_med=-0.01,
+        full_trig_win_rate=0.20,
+        full_trig_neg_rate=0.50,  # 2 pos, 3 zero, 5 neg -> neg_rate=50% < 70%, must NOT be DO_NOT_DO!
+        loo_fixed_all_pos=False,
+        loo_reselect_all_pos=False,
+    )
+    assert g_zero_not_neg["verdict"] == "INSUFFICIENT_EVIDENCE"

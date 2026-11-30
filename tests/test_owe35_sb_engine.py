@@ -427,3 +427,51 @@ def test_load_pool_real_db_and_tamper_rejection(tmp_path: Path) -> None:
     bad_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(ValueError, match="manifest|mismatch|sha256"):
         load_pool(MARKET_DB, manifest_path=bad_path)
+
+
+def test_unit_break_repair_and_corrupt_vintage_fail_closed() -> None:
+    import sqlite3
+    from backtest.theme_crowding.sb_engine import _collect_ttm_audit_counts, repair_unit_breaks_causal
+
+    cal = ["2026-08-25", "2026-08-26", "2026-08-27", "2026-08-28", "2026-08-31"]
+    # Case A: 2-for-1 unaligned split on day 2 (raw close 100->50, raw mcap stays 100B, ok[2]=False)
+    rc_split = np.array([100.0, 100.0, 50.0, 51.0, 52.0])
+    ok_split = np.array([True, True, False, True, True])
+    cac_split = np.array([100.0, 100.0, np.nan, 51.0, 52.0])
+    mc_split = {0: 100e9, 1: 100e9, 2: 100e9, 3: 102e9, 4: 104e9}
+    star_s, breaks_s = repair_unit_breaks_causal(rc_split, ok_split, cac_split, mc_split)
+    assert breaks_s == [2]
+    # Break day flat-carries at 100.0; next day 51/50 = +2% -> 102.0!
+    assert star_s[2] == pytest.approx(100.0, abs=1e-12)
+    assert star_s[3] == pytest.approx(102.0, abs=1e-12)
+    assert star_s[4] == pytest.approx(104.0, abs=1e-12)
+
+    # Case B: True 2.5x jump (raw close 100->250 AND raw mcap 10B->25B, ok[2]=False) -> NOT a unit break!
+    rc_true = np.array([100.0, 100.0, 250.0, 260.0, 260.0])
+    ok_true = np.array([True, True, False, True, True])
+    cac_true = np.array([100.0, 100.0, np.nan, 260.0, 260.0])
+    mc_true = {0: 10e9, 1: 10e9, 2: 25e9, 3: 26e9, 4: 26e9}
+    star_t, breaks_t = repair_unit_breaks_causal(rc_true, ok_true, cac_true, mc_true)
+    assert breaks_t == []
+    assert np.isnan(star_t[2])
+    assert star_t[3] == pytest.approx(260.0, abs=1e-12)
+
+    # Case C: Halt 100 -> NaN -> 120 -> NOT a unit break, preserves exact 1.20x recovery!
+    rc_halt = np.array([100.0, 100.0, np.nan, 120.0, 120.0])
+    ok_halt = np.array([True, True, False, True, True])
+    cac_halt = np.array([100.0, 100.0, np.nan, 120.0, 120.0])
+    star_h, breaks_h = repair_unit_breaks_causal(rc_halt, ok_halt, cac_halt, {0: 10e9, 1: 10e9, 3: 12e9})
+    assert breaks_h == []
+    assert np.isnan(star_h[2])
+    assert star_h[3] == pytest.approx(120.0, abs=1e-12)
+
+    # Corrupt fundamental_vintage JSON must raise ValueError (fail-closed)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE fundamental_current_archive (symbol TEXT, original_date TEXT, source_table TEXT, reason TEXT)")
+    conn.execute("CREATE TABLE fmp_earnings (symbol TEXT, fiscal_date TEXT, announce_date TEXT)")
+    conn.execute("CREATE TABLE fundamental_vintage (symbol TEXT, fiscal_date TEXT, observed_at TEXT, filing_date TEXT, accepted_date TEXT, statement TEXT, payload TEXT)")
+    conn.execute("CREATE TABLE income_quarterly (symbol TEXT, date TEXT, filing_date TEXT, accepted_date TEXT, revenue REAL)")
+    conn.execute("INSERT INTO fundamental_vintage VALUES ('AAPL', '2025-03-31', '2025-05-01', '2025-05-01', '2025-05-01', 'income', '{corrupt json')")
+    with pytest.raises(ValueError, match="Corrupt fundamental_vintage"):
+        _collect_ttm_audit_counts(conn, ["AAPL"], "2026-11-27")
+    conn.close()

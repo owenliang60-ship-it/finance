@@ -238,12 +238,13 @@ def find_major_drawdowns(
     nav: np.ndarray,
     start_idx: int,
     *,
+    end_idx: Optional[int] = None,
     dd_thresh: float = 0.15,
     rebound_thresh: float = 0.10,
 ) -> List[dict]:
     """Deterministic dual-state machine extracting >=15% peak-to-trough drawdown episodes."""
     arr = np.asarray(nav, dtype=float)
-    n = len(arr)
+    n = len(arr) if end_idx is None else min(len(arr), int(end_idx))
     if start_idx >= n:
         return []
 
@@ -343,12 +344,14 @@ def build_fwd_valid_mask(
     horizon: int,
     entry: str = "t1open",
     use_vol_only_ref: bool = False,
+    min_start_idx: Optional[int] = None,
     max_last_bar_exclusive: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute forward returns and strictly intra-segment valid start mask `fwd_valid`."""
     fwd_ret, _ = forward_metrics(b_ret, b_on, horizon=horizon, entry=entry)
     n = len(calendar)
     adm_key = "vol_only_ref" if use_vol_only_ref else "admitted"
+    lo_t = max(int(first_signal_idx), 0 if min_start_idx is None else int(min_start_idx))
     limit = n if max_last_bar_exclusive is None else min(n, int(max_last_bar_exclusive))
 
     # Prefix sum of earn_mask for O(1) range-all-True check
@@ -357,7 +360,7 @@ def build_fwd_valid_mask(
 
     fv = np.zeros(n, dtype=bool)
     extra = 0 if entry == "t1open" else 1
-    for t in range(int(first_signal_idx), n):
+    for t in range(lo_t, limit):
         q_info = admission.get(quarter_label(calendar[t]))
         if not (q_info and bool(q_info.get(adm_key, False))):
             continue
@@ -455,13 +458,14 @@ def run_sync_shift_placebo(
     *,
     g0: int,
     horizon: int,
+    end_idx: Optional[int] = None,
     cluster_days: int = CLUSTER_DAYS,
 ) -> dict:
-    """Synchronous circular shift placebo on `[g0, T-1]`: roll raw bool -> mask fwd_valid -> deoverlap -> cluster."""
+    """Synchronous circular shift placebo on `[g0, end_idx-1]`: roll raw bool -> mask fwd_valid -> deoverlap -> cluster."""
     baskets = sorted(ev_bool_by_b.keys())
     if not baskets:
         return {"obs_cluster_mean": None, "stat0": None, "placebo_p": None, "n_shifts": 0}
-    n_total = len(ev_bool_by_b[baskets[0]])
+    n_total = len(ev_bool_by_b[baskets[0]]) if end_idx is None else min(len(ev_bool_by_b[baskets[0]]), int(end_idx))
     l_cal = n_total - int(g0)
 
     ev_slice = {b: np.asarray(ev_bool_by_b[b][g0:n_total], dtype=bool) for b in baskets}
@@ -529,7 +533,11 @@ def run_turning_point_panel(
     """Run full turning-point study across `basket_ids` and `HORIZONS`."""
     calendar = sb_data["calendar"]
     n_days = sb_data["n_days"]
-    max_last_bar_excl = None
+    min_start_idx: Optional[int] = None
+    if date_lo is not None:
+        lo_pos = [i for i, d in enumerate(calendar) if d >= date_lo]
+        min_start_idx = lo_pos[0] if lo_pos else n_days
+    max_last_bar_excl = n_days
     if date_hi is not None:
         hi_pos = [i for i, d in enumerate(calendar) if d >= date_hi]
         max_last_bar_excl = hi_pos[0] if hi_pos else n_days
@@ -553,12 +561,18 @@ def run_turning_point_panel(
         valid_baskets.append(bid)
         em_by_b[bid] = em
         tp_by_b[bid] = detect_turning_points(s[state_key], fs)
-        dd_by_b[bid] = find_major_drawdowns(s["b_nav"], fs, dd_thresh=0.15, rebound_thresh=0.10)
+        dd_start = max(int(fs), 0 if min_start_idx is None else min_start_idx)
+        dd_by_b[bid] = find_major_drawdowns(
+            s["b_nav"], dd_start, end_idx=max_last_bar_excl, dd_thresh=0.15, rebound_thresh=0.10
+        )
 
     if not valid_baskets:
         return {"cells": {}, "extended_cells": {}, "g0": None}
 
-    g0 = min(int(sb_data["series"][b]["first_signal_idx"]) for b in valid_baskets)
+    g0 = max(
+        min(int(sb_data["series"][b]["first_signal_idx"]) for b in valid_baskets),
+        0 if min_start_idx is None else min_start_idx,
+    )
 
     # Precompute fwd_valid, fwd_ret, own_mean, excess_fwd per (b, h)
     fv_bh: Dict[Tuple[str, int], np.ndarray] = {}
@@ -580,6 +594,7 @@ def run_turning_point_panel(
                 first_signal_idx=fs,
                 horizon=h,
                 entry=entry,
+                min_start_idx=min_start_idx,
                 max_last_bar_exclusive=max_last_bar_excl,
             )
             fv_bh[(bid, h)] = fv
@@ -608,7 +623,12 @@ def run_turning_point_panel(
             em = em_by_b[bid]
             adm = sb_data["admission"][bid]
             evs_raw = tp_by_b[bid][ev_field][key] if key in TURNING_POINT_KEYS else tp_by_b[bid][ext_field][key]
-            evs_adm = [e for e in evs_raw if adm.get(quarter_label(calendar[e]), {}).get("admitted", False)]
+            evs_adm = [
+                e for e in evs_raw
+                if (min_start_idx is None or e >= min_start_idx)
+                and e < max_last_bar_excl
+                and adm.get(quarter_label(calendar[e]), {}).get("admitted", False)
+            ]
             for ep in dd_by_b[bid]:
                 anchor = ep["trough_idx"] if is_buy else ep["peak_idx"]
                 if not em[anchor]:
@@ -664,7 +684,9 @@ def run_turning_point_panel(
                             own_vals.append(float(om))
 
             cl = _clustered_mean_and_t(obs_pairs, cluster_days=CLUSTER_DAYS)
-            pl = run_sync_shift_placebo(ev_bool_by_b, fv_map, ex_map, g0=g0, horizon=h, cluster_days=CLUSTER_DAYS)
+            pl = run_sync_shift_placebo(
+                ev_bool_by_b, fv_map, ex_map, g0=g0, horizon=h, end_idx=max_last_bar_excl, cluster_days=CLUSTER_DAYS
+            )
             if cl["cluster_mean"] is not None and pl["stat0"] is not None:
                 if abs(cl["cluster_mean"] - pl["stat0"]) >= 1e-12:
                     raise RuntimeError(
@@ -887,12 +909,16 @@ def build_strategy_target_series(
         if in_cut:
             reentered = False
             if re_code == "R_F20":
-                days_in_cut += 1
-                if days_in_cut >= 20:
-                    in_cut = False
+                if sell_fire:
                     days_in_cut = 0
-                    norm_re_idxs.append(t)
-                    reentered = True
+                    sell_idxs.append(t)
+                else:
+                    days_in_cut += 1
+                    if days_in_cut >= 20:
+                        in_cut = False
+                        days_in_cut = 0
+                        norm_re_idxs.append(t)
+                        reentered = True
             else:
                 if (
                     (re_code == "R_LOW" and st in LOW_STATES)
@@ -904,22 +930,14 @@ def build_strategy_target_series(
                     norm_re_idxs.append(t)
                     reentered = True
                 elif is_e1:
-                    # Fallback re-entry on next fresh lamp cycle E1
                     in_cut = False
                     days_in_cut = 0
                     fb_re_idxs.append(t)
                     reentered = True
-            # If F20 also hits a fresh E1 while still cooling down, check fallback:
-            if in_cut and re_code == "R_F20" and is_e1:
-                in_cut = False
-                days_in_cut = 0
-                fb_re_idxs.append(t)
-                reentered = True
-            # Note: if not reentered and still in_cut, stay at w_cut; if reentered, don't re-sell same bar unless valid
-            if reentered and sell_fire:
-                in_cut = True
-                days_in_cut = 0
-                sell_idxs.append(t)
+                if reentered and sell_fire:
+                    in_cut = True
+                    days_in_cut = 0
+                    sell_idxs.append(t)
         else:
             if sell_fire:
                 in_cut = True
@@ -1256,6 +1274,7 @@ def evaluate_rule_card_gate(
     full_trig_win_rate: Optional[float],
     loo_fixed_all_pos: bool,
     loo_reselect_all_pos: bool,
+    full_trig_neg_rate: Optional[float] = None,
 ) -> dict:
     """Pre-locked hard gate determining RECOMMEND / INSUFFICIENT_EVIDENCE / DO_NOT_DO."""
     checks = {
@@ -1269,21 +1288,19 @@ def evaluate_rule_card_gate(
         "loo_reselect_sign_stable": bool(loo_reselect_all_pos),
     }
     all_pass = all(checks.values())
+    neg_rate = full_trig_neg_rate if full_trig_neg_rate is not None else (
+        None if full_trig_win_rate is None else (1.0 - full_trig_win_rate)
+    )
     is_do_not_do = bool(
         full_n_triggered >= 8
         and full_all_mean is not None
         and full_all_mean < 0.0
         and full_trig_med is not None
         and full_trig_med < 0.0
-        and full_trig_win_rate is not None
-        and (1.0 - full_trig_win_rate) >= 0.70
+        and neg_rate is not None
+        and neg_rate >= 0.70
     )
-    if all_pass:
-        verdict = "RECOMMEND"
-    elif is_do_not_do:
-        verdict = "DO_NOT_DO"
-    else:
-        verdict = "INSUFFICIENT_EVIDENCE"
+    verdict = "RECOMMEND" if all_pass else ("DO_NOT_DO" if is_do_not_do else "INSUFFICIENT_EVIDENCE")
     return {"verdict": verdict, "checks": checks}
 
 
@@ -1299,12 +1316,10 @@ def run_strategy_matrix_for_group(
     use_vol_only_ref: bool = False,
     date_lo: Optional[str] = None,
     date_hi: Optional[str] = None,
-    keep_curves: bool = False,
 ) -> dict:
     """Run single-bucket strategy matrix for a group of baskets and compute group summaries."""
     calendar = sb_data["calendar"]
     per_basket: Dict[str, Dict[str, dict]] = {}
-    curves: Dict[str, Dict[str, dict]] = {}
 
     for bid in basket_ids:
         s = sb_data["series"][bid]
@@ -1355,8 +1370,6 @@ def run_strategy_matrix_for_group(
         bh50_m = bh50_sim["metrics"]
 
         per_basket[bid] = {}
-        if keep_curves:
-            curves[bid] = {}
 
         for strat in strategies:
             if strat == "BH":
@@ -1429,19 +1442,9 @@ def run_strategy_matrix_for_group(
             m["quarter_timing_alpha"] = sim["quarter_timing_alpha"]
 
             per_basket[bid][strat] = m
-            if keep_curves:
-                curves[bid][strat] = {
-                    "full_eq": sim["full_eq"],
-                    "trades": sim["trades"],
-                    "normal_reentry_idxs": [x for x in tinfo["normal_reentry_idxs"] if (x + 1) in seg_set],
-                    "fallback_reentry_idxs": [x for x in tinfo["fallback_reentry_idxs"] if (x + 1) in seg_set],
-                }
 
     summary = summarize_strategy_panel(per_basket, strategies)
-    out = {"per_basket": per_basket, "summary": summary, "n_baskets_active": len(per_basket)}
-    if keep_curves:
-        out["curves"] = curves
-    return out
+    return {"per_basket": per_basket, "summary": summary, "n_baskets_active": len(per_basket)}
 
 
 def summarize_strategy_panel(
@@ -1470,6 +1473,17 @@ def summarize_strategy_panel(
         n_fb_tot = sum(int(r.get("n_fallback_reentries_adm", 0)) for r in rows)
         tot_re = n_norm_tot + n_fb_tot
 
+        ta_mean_v = _mean_finite(tas_all)
+        ta_tmed_v = _median_finite(tas_trig)
+        n_neg_t = sum(1 for v in tas_trig if float(v) < -1e-12)
+        neg_rate_t = float(n_neg_t / len(tas_trig)) if tas_trig else None
+        dnd_pass = bool(
+            len(trig_rows) >= 8
+            and ta_mean_v is not None and ta_mean_v < 0.0
+            and ta_tmed_v is not None and ta_tmed_v < 0.0
+            and neg_rate_t is not None and neg_rate_t >= 0.70
+        )
+
         out[strat] = {
             "strategy": strat,
             "label_zh": STRATEGY_META[strat]["label_zh"],
@@ -1477,12 +1491,15 @@ def summarize_strategy_panel(
             "init_w": STRATEGY_META[strat]["init_w"],
             "n_baskets": int(len(rows)),
             "n_triggered": int(len(trig_rows)),
-            "timing_alpha_mean": _mean_finite(tas_all),
+            "timing_alpha_mean": ta_mean_v,
             "timing_alpha_med": _median_finite(tas_all),
             "timing_alpha_trig_mean": _mean_finite(tas_trig),
-            "timing_alpha_trig_med": _median_finite(tas_trig),
-            "win_rate_all": float(np.mean([v > 0.0 for v in tas_all])) if tas_all else None,
-            "win_rate_trig": float(np.mean([v > 0.0 for v in tas_trig])) if tas_trig else None,
+            "timing_alpha_trig_med": ta_tmed_v,
+            "win_rate_all": float(np.mean([v > 1e-12 for v in tas_all])) if tas_all else None,
+            "win_rate_trig": float(np.mean([v > 1e-12 for v in tas_trig])) if tas_trig else None,
+            "n_neg_trig": int(n_neg_t),
+            "neg_rate_trig": neg_rate_t,
+            "do_not_do_pass": dnd_pass,
             "quarter_n_active": int(len(q_tas)),
             "quarter_win_rate": float(np.mean([v > 0.0 for v in q_tas])) if q_tas else None,
             "cagr_med": _median_finite([r["cagr"] for r in rows]),
@@ -1510,44 +1527,47 @@ def summarize_strategy_panel(
 def _compute_hysteresis_ablation(sb_data: dict, main_ids: Sequence[str], strat_main: dict, strat_zero: dict) -> dict:
     """Compare 0.5-pt hysteresis (8.0/7.5, 9.0/8.5) vs 0.0-pt zero hysteresis (8.0/8.0, 9.0/9.0)."""
     calendar = sb_data["calendar"]
-    flips_main = 0
-    flips_zero = 0
-    lamp_flips_main = 0
-    lamp_flips_zero = 0
+    flips_main = flips_zero = lamp_flips_main = lamp_flips_zero = red_flips_main = red_flips_zero = 0
     per_bucket_flips: Dict[str, dict] = {}
 
     for bid in main_ids:
         s = sb_data["series"][bid]
-        fs = s["first_signal_idx"]
+        fs = int(s["first_signal_idx"])
         adm = sb_data["admission"][bid]
-        fm = fz = lm = lz = 0
+        em = build_earn_mask(calendar, adm, first_signal_idx=fs, b_ret=s["b_ret"])
+        fm = fz = lm = lz = rm = rz = 0
         prev_m = prev_z = None
-        for i in range(int(fs), len(calendar)):
-            if not adm.get(quarter_label(calendar[i]), {}).get("admitted", False):
-                continue
-            sm = s["states_main"][i]
-            sz = s["states_zero"][i]
+        for i in range(fs, len(calendar)):
+            sm, sz = s["states_main"][i], s["states_zero"][i]
             if sm:
-                if prev_m is not None and sm != prev_m:
+                if em[i] and prev_m is not None and sm != prev_m:
                     fm += 1
                     if (sm in LAMP_STATES) != (prev_m in LAMP_STATES) or (sm == "CROWDED") != (prev_m == "CROWDED"):
                         lm += 1
+                    if (sm == "CROWDED") != (prev_m == "CROWDED"):
+                        rm += 1
                 prev_m = sm
             if sz:
-                if prev_z is not None and sz != prev_z:
+                if em[i] and prev_z is not None and sz != prev_z:
                     fz += 1
                     if (sz in LAMP_STATES) != (prev_z in LAMP_STATES) or (sz == "CROWDED") != (prev_z == "CROWDED"):
                         lz += 1
+                    if (sz == "CROWDED") != (prev_z == "CROWDED"):
+                        rz += 1
                 prev_z = sz
         flips_main += fm
         flips_zero += fz
         lamp_flips_main += lm
         lamp_flips_zero += lz
+        red_flips_main += rm
+        red_flips_zero += rz
         per_bucket_flips[bid] = {
             "state_flips_main": fm,
             "state_flips_zero": fz,
             "lamp_red_flips_main": lm,
             "lamp_red_flips_zero": lz,
+            "red_in_out_flips_main": rm,
+            "red_in_out_flips_zero": rz,
         }
 
     strat_diffs: Dict[str, dict] = {}
@@ -1556,21 +1576,9 @@ def _compute_hysteresis_ablation(sb_data: dict, main_ids: Sequence[str], strat_m
             continue
         sm = strat_main["summary"][strat]
         sz = strat_zero["summary"][strat]
-        ta_diff = (
-            None
-            if (sm["timing_alpha_med"] is None or sz["timing_alpha_med"] is None)
-            else float(sm["timing_alpha_med"] - sz["timing_alpha_med"])
-        )
-        cagr_diff = (
-            None
-            if (sm["delta_cagr_ref_med"] is None or sz["delta_cagr_ref_med"] is None)
-            else float(sm["delta_cagr_ref_med"] - sz["delta_cagr_ref_med"])
-        )
-        cost_diff = (
-            None
-            if (sm["total_cost_mean"] is None or sz["total_cost_mean"] is None)
-            else float(sm["total_cost_mean"] - sz["total_cost_mean"])
-        )
+        ta_mean_diff = None if (sm["timing_alpha_mean"] is None or sz["timing_alpha_mean"] is None) else float(sm["timing_alpha_mean"] - sz["timing_alpha_mean"])
+        ta_tm_diff = None if (sm["timing_alpha_trig_med"] is None or sz["timing_alpha_trig_med"] is None) else float(sm["timing_alpha_trig_med"] - sz["timing_alpha_trig_med"])
+        cost_diff = None if (sm["total_cost_mean"] is None or sz["total_cost_mean"] is None) else float(sm["total_cost_mean"] - sz["total_cost_mean"])
         strat_diffs[strat] = {
             "strategy": strat,
             "label_zh": STRATEGY_META[strat]["label_zh"],
@@ -1580,12 +1588,12 @@ def _compute_hysteresis_ablation(sb_data: dict, main_ids: Sequence[str], strat_m
             "total_cost_main": sm["total_cost_mean"],
             "total_cost_zero": sz["total_cost_mean"],
             "cost_diff": cost_diff,
-            "timing_alpha_med_main": sm["timing_alpha_med"],
-            "timing_alpha_med_zero": sz["timing_alpha_med"],
-            "timing_alpha_med_diff": ta_diff,
-            "delta_cagr_ref_med_main": sm["delta_cagr_ref_med"],
-            "delta_cagr_ref_med_zero": sz["delta_cagr_ref_med"],
-            "delta_cagr_diff": cagr_diff,
+            "timing_alpha_mean_main": sm["timing_alpha_mean"],
+            "timing_alpha_mean_zero": sz["timing_alpha_mean"],
+            "timing_alpha_mean_diff": ta_mean_diff,
+            "timing_alpha_trig_med_main": sm["timing_alpha_trig_med"],
+            "timing_alpha_trig_med_zero": sz["timing_alpha_trig_med"],
+            "timing_alpha_trig_med_diff": ta_tm_diff,
             "win_rate_trig_main": sm["win_rate_trig"],
             "win_rate_trig_zero": sz["win_rate_trig"],
         }
@@ -1595,6 +1603,8 @@ def _compute_hysteresis_ablation(sb_data: dict, main_ids: Sequence[str], strat_m
         "total_state_flips_zero": int(flips_zero),
         "total_lamp_red_flips_main": int(lamp_flips_main),
         "total_lamp_red_flips_zero": int(lamp_flips_zero),
+        "total_red_in_out_flips_main": int(red_flips_main),
+        "total_red_in_out_flips_zero": int(red_flips_zero),
         "per_bucket_flips": per_bucket_flips,
         "by_strategy": strat_diffs,
     }
@@ -1682,11 +1692,15 @@ def _compute_dual_loo(
     held_oos_tas: List[float] = []
     winner_counts: Dict[str, int] = defaultdict(int)
 
+    subset19_all_pos = True
     for held_b in active_ids:
         train_ids = [b for b in active_ids if b != held_b and b in is_per_basket]
         s_is_19 = summarize_strategy_panel(is_per_basket, candidates, basket_subset=train_ids)
         pick = select_best_strategy_is(s_is_19, candidates)
         winner_counts[pick] += 1
+        rem_full = summarize_strategy_panel(full_per_basket, (pick,), basket_subset=[b for b in active_ids if b != held_b])[pick]
+        if not (rem_full["timing_alpha_mean"] is not None and rem_full["timing_alpha_mean"] > 0.0 and rem_full["timing_alpha_trig_med"] is not None and rem_full["timing_alpha_trig_med"] > 0.0):
+            subset19_all_pos = False
         ta_full = full_per_basket[held_b][pick]["timing_alpha"]
         ta_oos = oos_per_basket[held_b][pick]["timing_alpha"] if held_b in oos_per_basket else None
         if ta_full is not None:
@@ -1696,6 +1710,7 @@ def _compute_dual_loo(
         reselect_folds.append(
             {
                 "held_out": held_b,
+                "n_is_active_baskets": int(len(train_ids)),
                 "selected_on_19_is": pick,
                 "held_full_timing_alpha": ta_full,
                 "held_oos_timing_alpha": ta_oos,
@@ -1706,6 +1721,7 @@ def _compute_dual_loo(
     reselect_full_med = _median_finite(held_full_tas)
     reselect_oos_mean = _mean_finite(held_oos_tas)
     reselect_oos_med = _median_finite(held_oos_tas)
+    held_out_pos_cnt = int(sum(1 for v in held_full_tas if v > 1e-12))
     reselect_all_pos = bool(
         reselect_full_mean is not None
         and reselect_full_mean > 0.0
@@ -1723,6 +1739,9 @@ def _compute_dual_loo(
         },
         "reselect_loo": {
             "all_positive": reselect_all_pos,
+            "subset_19_all_positive": bool(subset19_all_pos),
+            "held_out_pos_count": held_out_pos_cnt,
+            "held_out_total": int(len(held_full_tas)),
             "winner_counts": dict(winner_counts),
             "held_full_mean": reselect_full_mean,
             "held_full_med": reselect_full_med,
@@ -1791,28 +1810,24 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
     )
 
     # 3. Single-bucket strategy matrices on MAIN_20 (primary + ablations + IS/OOS)
-    strat_main = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", keep_curves=True
-    )
-    strat_zero = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_zero", keep_curves=True
-    )
-    strat_t1close = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1close", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main"
-    )
-    strat_cash0 = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.0, state_key="states_main"
-    )
-    strat_is = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", date_hi=IS_OOS_SPLIT_DATE
-    )
-    strat_oos = run_strategy_matrix_for_group(
-        sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", date_lo=IS_OOS_SPLIT_DATE
-    )
+    strat_main = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main")
+    strat_zero = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_zero")
+    strat_t1close = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1close", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main")
+    strat_cash0 = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.0, state_key="states_main")
+    strat_is = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", date_hi=IS_OOS_SPLIT_DATE)
+    strat_oos = run_strategy_matrix_for_group(sb_data, main_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", date_lo=IS_OOS_SPLIT_DATE)
 
     # 4. Pre-locked IS -> OOS winner selection & dual LOO & Rule Card
     is_best_sell = select_best_strategy_is(strat_is["summary"], SELL_REENTRY_STRATEGIES)
     is_best_add = select_best_strategy_is(strat_is["summary"], ADD_STRATEGIES)
+
+    def _is_tiebreak(winner: str, cands: Sequence[str]) -> bool:
+        wm = strat_is["summary"][winner]
+        wk = (round(float(wm["timing_alpha_med"] or -1e9), 12), round(float(wm["delta_sharpe_med"] or -1e9), 12))
+        return sum(
+            1 for c in cands
+            if (round(float(strat_is["summary"][c]["timing_alpha_med"] or -1e9), 12), round(float(strat_is["summary"][c]["delta_sharpe_med"] or -1e9), 12)) == wk
+        ) > 1
 
     loo_sell = _compute_dual_loo(
         strat_main["per_basket"], strat_is["per_basket"], strat_oos["per_basket"],
@@ -1823,7 +1838,7 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
         main_ids, ADD_STRATEGIES, is_best_add,
     )
 
-    def _gate_for(strat: str, loo: dict) -> dict:
+    def _gate_for(strat: str, loo: dict, cands: Sequence[str]) -> dict:
         fs = strat_main["summary"][strat]
         os_ = strat_oos["summary"][strat]
         gate = evaluate_rule_card_gate(
@@ -1833,22 +1848,40 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
             full_all_mean=fs["timing_alpha_mean"],
             full_trig_med=fs["timing_alpha_trig_med"],
             full_trig_win_rate=fs["win_rate_trig"],
+            full_trig_neg_rate=fs["neg_rate_trig"],
             loo_fixed_all_pos=loo["fixed_loo"]["all_positive"],
             loo_reselect_all_pos=loo["reselect_loo"]["all_positive"],
         )
         return {
             "strategy": strat,
             "label_zh": STRATEGY_META[strat]["label_zh"],
+            "selected_by_tiebreak": _is_tiebreak(strat, cands),
             "is_summary": strat_is["summary"][strat],
             "oos_summary": os_,
             "full_summary": fs,
             "gate": gate,
         }
 
-    sell_card = _gate_for(is_best_sell, loo_sell)
-    add_card = _gate_for(is_best_add, loo_add)
+    sell_card = _gate_for(is_best_sell, loo_sell, SELL_REENTRY_STRATEGIES)
+    add_card = _gate_for(is_best_add, loo_add, ADD_STRATEGIES)
 
-    # Evaluate static counter-examples for DO_NOT_DO card
+    # Actual drawdown coverage of IS-selected sell strategy (reduced exposure w < 0.99 in [p-20, p+10])
+    dd_tot_s = dd_cov_s = 0
+    for bid in main_ids:
+        s = sb_data["series"][bid]
+        fs = int(s["first_signal_idx"])
+        em = build_earn_mask(sb_data["calendar"], sb_data["admission"][bid], first_signal_idx=fs, b_ret=s["b_ret"])
+        tw = build_strategy_target_series(is_best_sell, s["states_main"], fs)["target_w"]
+        for ep in find_major_drawdowns(s["b_nav"], fs, dd_thresh=0.15, rebound_thresh=0.10):
+            p = ep["peak_idx"]
+            if not em[p]:
+                continue
+            dd_tot_s += 1
+            seg = tw[max(fs, p - 20) : min(len(tw), p + 11)]
+            if np.any(np.isfinite(seg) & (seg < 0.99)):
+                dd_cov_s += 1
+    sell_card["actual_dd15_covered"] = {"n_covered": int(dd_cov_s), "n_drawdowns": int(dd_tot_s)}
+
     counter_cards: Dict[str, dict] = {}
     for xk in STATIC_COUNTER_STRATEGIES:
         fs = strat_main["summary"][xk]
@@ -1860,6 +1893,7 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
             full_all_mean=fs["timing_alpha_mean"],
             full_trig_med=fs["timing_alpha_trig_med"],
             full_trig_win_rate=fs["win_rate_trig"],
+            full_trig_neg_rate=fs["neg_rate_trig"],
             loo_fixed_all_pos=False,
             loo_reselect_all_pos=False,
         )
@@ -1876,33 +1910,16 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
         "add_left": add_card,
         "static_counters": counter_cards,
         "is_split_date": IS_OOS_SPLIT_DATE,
+        "n_is_active_baskets": int(strat_is["n_baskets_active"]),
+        "n_oos_active_baskets": int(strat_oos["n_baskets_active"]),
     }
 
     # 5. Reference groups (STRICTLY separate from MAIN_20 statistics!)
-    ref_narrow_formal = run_strategy_matrix_for_group(
-        sb_data, narrow_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=False, keep_curves=True
-    )
-    ref_narrow_vol = run_strategy_matrix_for_group(
-        sb_data, narrow_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=True, keep_curves=True
-    )
-    ref_narrow_vol_zero = run_strategy_matrix_for_group(
-        sb_data, narrow_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_zero", use_vol_only_ref=True, keep_curves=True
-    )
-    ref_semi_formal = run_strategy_matrix_for_group(
-        sb_data, semi_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=False, keep_curves=True
-    )
-    ref_semi_vol = run_strategy_matrix_for_group(
-        sb_data, semi_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=True, keep_curves=True
-    )
-    ref_semi_vol_zero = run_strategy_matrix_for_group(
-        sb_data, semi_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_zero", use_vol_only_ref=True, keep_curves=True
-    )
-    ref_pit_main = run_strategy_matrix_for_group(
-        sb_data, pit_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", keep_curves=True
-    )
-    ref_pit_zero = run_strategy_matrix_for_group(
-        sb_data, pit_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_zero", keep_curves=True
-    )
+    ref_narrow_formal = run_strategy_matrix_for_group(sb_data, narrow_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=False)
+    ref_narrow_vol = run_strategy_matrix_for_group(sb_data, narrow_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=True)
+    ref_semi_formal = run_strategy_matrix_for_group(sb_data, semi_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=False)
+    ref_semi_vol = run_strategy_matrix_for_group(sb_data, semi_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main", use_vol_only_ref=True)
+    ref_pit_main = run_strategy_matrix_for_group(sb_data, pit_ids, entry="t1open", cost_bps=10.0, cash_rate_annual=0.04, state_key="states_main")
 
     # SOX vs l1_semiconductor overlap alignment comparison
     sox_s = sb_data["series"]["SOX"]
@@ -1958,8 +1975,8 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
             "oos": tp_oos,
         },
         "strategies": {
-            "main": {k: v for k, v in strat_main.items() if k != "curves"},
-            "zero_hyst": {k: v for k, v in strat_zero.items() if k != "curves"},
+            "main": strat_main,
+            "zero_hyst": strat_zero,
             "t1close": strat_t1close,
             "cash0": strat_cash0,
             "is": strat_is,
@@ -1969,11 +1986,11 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
         "loo": {"sell_reentry": loo_sell, "add_left": loo_add},
         "rule_card": rule_card,
         "reference": {
-            "narrow_formal": {k: v for k, v in ref_narrow_formal.items() if k != "curves"},
-            "narrow_vol_ref": {k: v for k, v in ref_narrow_vol.items() if k != "curves"},
-            "semi_formal": {k: v for k, v in ref_semi_formal.items() if k != "curves"},
-            "semi_vol_ref": {k: v for k, v in ref_semi_vol.items() if k != "curves"},
-            "pit_anchors": {k: v for k, v in ref_pit_main.items() if k != "curves"},
+            "narrow_formal": ref_narrow_formal,
+            "narrow_vol_ref": ref_narrow_vol,
+            "semi_formal": ref_semi_formal,
+            "semi_vol_ref": ref_semi_vol,
+            "pit_anchors": ref_pit_main,
             "sox_vs_l1_semiconductor": sox_vs_l1,
         },
         "dvs_sensitivity": dvs_sens,
@@ -1983,18 +2000,6 @@ def run_full_single_bucket_study(sb_data: dict) -> dict:
             "n_bad_open_rows": int(sb_data["n_bad_open_rows"]),
             "pit_basis_theme_36": "backfill_approximate",
             "price_adjustment_note": "split-adjusted prices only; cash dividends excluded",
-        },
-        "_curves_main": {
-            **strat_main.get("curves", {}),
-            **ref_narrow_vol.get("curves", {}),
-            **ref_semi_vol.get("curves", {}),
-            **ref_pit_main.get("curves", {}),
-        },
-        "_curves_zero": {
-            **strat_zero.get("curves", {}),
-            **ref_narrow_vol_zero.get("curves", {}),
-            **ref_semi_vol_zero.get("curves", {}),
-            **ref_pit_zero.get("curves", {}),
         },
     }
 

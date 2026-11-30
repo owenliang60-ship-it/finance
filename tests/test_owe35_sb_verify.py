@@ -107,13 +107,16 @@ def test_verifier_strict_json_rejects_nan_inf() -> None:
 
 
 def test_verifier_html_gate_checks() -> None:
+    import hashlib
     mod = _load_verifier_module()
-    good_html = """<!doctype html><html><head><style>body{background:#FAF9F6;color:#1C1F24;}</style></head>
+    body = '{"dates":["2024-01-02"],"baskets":{"B1":{"kpi_m":{"BH":{"ta":0.0}}}}}'
+    esha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    good_html = f"""<!doctype html><html><head><style>body{{background:#FAF9F6;color:#1C1F24;}}</style></head>
     <body>
     <section id="sec-hero"><div class="card">大白话结论：二次退红减半，年化择时贡献 +2.50%</div></section>
     <section id="sec-explorer">交互复盘器</section>
     <section id="sec-appendix">附录 t=2.1 p=0.03 FDR q=0.04</section>
-    <script id="owe35-data" data-sha256="abc123" type="application/json">{"hero_numbers": {"sell_ta": "+2.50%"}}</script>
+    <script id="owe35-data" data-result-sha256="abc123" data-explorer-sha256="{esha}" type="application/json">{body}</script>
     </body></html>"""
     errs = mod.check_html_constraints(good_html, expected_sha="abc123", expected_hero_strings=["+2.50%"])
     assert errs == []
@@ -129,3 +132,33 @@ def test_verifier_html_gate_checks() -> None:
     # Tampered hero number must fail
     bad_num = good_html.replace("+2.50%", "+9.99%", 1)
     assert mod.check_html_constraints(bad_num, expected_sha="abc123", expected_hero_strings=["+2.50%"])
+
+
+def test_deep_verify_obj_strict_types_inf_and_html_explorer_sha() -> None:
+    mod = _load_verifier_module()
+
+    # deep_verify_obj rejects Inf, float-vs-int truncation, bool-vs-int, missing keys
+    assert mod.deep_verify_obj({"a": 1, "b": 1.0, "c": True}, {"a": 1, "b": 1.0 + 1e-10, "c": True}) == []
+    assert mod.deep_verify_obj({"a": 11.9}, {"a": 11})  # float vs int must fail!
+    assert mod.deep_verify_obj({"a": True}, {"a": 1})   # bool vs int must fail!
+    assert mod.deep_verify_obj({"a": float("inf")}, {"a": float("inf")})  # Inf must ALWAYS fail!
+    assert mod.deep_verify_obj({"a": 1}, {"a": 1, "b": 2})  # missing key must fail!
+
+    # _cmp_arr must reject +Inf even if both sides have Inf!
+    errs_inf: list[str] = []
+    mod._cmp_arr("x", np.array([1.0, np.inf]), np.array([1.0, np.inf]), errs_inf)
+    assert errs_inf, "_cmp_arr must reject Inf!"
+
+    # HTML gate must reject empty `{}` explorer payload and verify explorer sha256
+    import hashlib
+    exp_body = '{"dates":["2024-01-02"],"baskets":{"B1":{"kpi_m":{"BH":{"ta":0.0}}}}}'
+    exp_sha = hashlib.sha256(exp_body.encode("utf-8")).hexdigest()
+    good = (
+        '<!doctype html><html><head><style>body{background:#FAF9F6;}</style></head>'
+        '<body><section id="sec-hero">结论 +1.23%</section>'
+        f'<script id="owe35-data" data-result-sha256="ab1234" data-explorer-sha256="{exp_sha}" type="application/json">{exp_body}</script>'
+        '</body></html>'
+    )
+    assert mod.check_html_constraints(good, expected_sha="ab1234", expected_hero_strings=["+1.23%"]) == []
+    bad_empty = good.replace(exp_body, "{}")
+    assert mod.check_html_constraints(bad_empty, expected_sha="ab1234", expected_hero_strings=["+1.23%"])

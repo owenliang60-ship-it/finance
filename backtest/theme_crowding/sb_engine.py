@@ -337,8 +337,10 @@ def _collect_ttm_audit_counts(
         f10 = fdate[:10]
         try:
             pl = json.loads(payload_str)
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"Corrupt fundamental_vintage payload: {sym} {f10} {obs_at}") from exc
+        if not isinstance(pl, dict):
+            raise ValueError(f"Corrupt fundamental_vintage payload (non-dict): {sym} {f10} {obs_at}")
         vintage_by_qf[(sym, f10)].append(((obs_at or "")[:10], fil_d, acc_d, pl.get("revenue")))
 
     q_rows = conn.execute(
@@ -402,6 +404,45 @@ def _collect_ttm_audit_counts(
     }
 
 
+def repair_unit_breaks_causal(
+    raw_close: np.ndarray,
+    ok_arr: np.ndarray,
+    cac_arr: np.ndarray,
+    raw_mc_by_idx: Mapping[int, float],
+) -> Tuple[np.ndarray, List[int]]:
+    """Causally stitch unaligned split / dirty-quote unit breaks while preserving true moves & halts."""
+    n = len(raw_close)
+    cac_star = np.full(n, np.nan, dtype=float)
+    breaks: List[int] = []
+    prev_t: Optional[int] = None
+    prev_rc = math.nan
+    split_mult = 1.0
+    j_mult = 1.0
+    for t in range(n):
+        rc_t = float(raw_close[t])
+        if not (math.isfinite(rc_t) and rc_t > 0.0):
+            continue
+        if bool(ok_arr[t]) and math.isfinite(float(cac_arr[t])) and float(cac_arr[t]) > 0.0:
+            split_mult = float(cac_arr[t]) / rc_t
+            cac_star[t] = float(cac_arr[t]) * j_mult
+        elif prev_t is not None:
+            mc_t = raw_mc_by_idx.get(t)
+            mc_p = raw_mc_by_idx.get(prev_t)
+            is_true = (
+                mc_t is not None
+                and mc_p is not None
+                and mc_t > 0.0
+                and mc_p > 0.0
+                and abs(math.log((mc_t / mc_p) / (rc_t / prev_rc))) <= 0.10
+            )
+            if not is_true:
+                j_mult *= prev_rc / rc_t
+                cac_star[t] = rc_t * split_mult * j_mult
+                breaks.append(t)
+        prev_t, prev_rc = t, rc_t
+    return cac_star, breaks
+
+
 def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
     """Load strictly causal shared matrices for all 36+2 buckets (read-only).
 
@@ -441,9 +482,10 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
         ok_map: Dict[str, np.ndarray] = shared["causal_prev_close_ok"]
         cac_map: Dict[str, np.ndarray] = shared["causal_adj_close_matrix"]
 
-        # 1. Purely causal DV matrix (using causal_prev_close_ok, zero PriceBook future suspect_dates)
+        # 1. Purely causal DV matrix & raw_close (using causal_prev_close_ok, zero PriceBook future suspect_dates)
         sym_marks = ",".join("?" for _ in all_syms)
         causal_dv: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
+        raw_close_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         causal_suspect_dates: Dict[str, Set[str]] = defaultdict(set)
         for sym, d, c, v in conn.execute(
             f"SELECT symbol, date, close, volume FROM daily_price WHERE symbol IN ({sym_marks})",
@@ -454,6 +496,7 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
                 continue
             if c is None or not math.isfinite(float(c)) or float(c) <= 0:
                 continue
+            raw_close_mat[sym][idx] = float(c)
             if not bool(ok_map[sym][idx]):
                 causal_suspect_dates[sym].add(d)
                 continue
@@ -463,25 +506,48 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
         mkt_dv_map = load_market_daily_dv(conn, set(calendar), causal_suspect_dates)
         mkt_tot_dv = np.array([mkt_dv_map.get(d, (0.0, 0))[0] for d in calendar], dtype=float)
 
-        # 2. Unbridged cleaned raw mcap observation dates (for 15-calendar-day freshness gate)
+        # 2. Repair unit breaks into continuous `cac_star` and rebuild sanitized + bridged causal_mcap
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
+        raw_mc_by_idx: Dict[str, Dict[int, float]] = defaultdict(dict)
         for sym, d, mc in conn.execute(
             f"SELECT symbol, date, market_cap FROM historical_market_cap "
             f"WHERE symbol IN ({sym_marks}) AND market_cap > 0 ORDER BY symbol, date",
             tuple(all_syms),
         ).fetchall():
-            mcap_raw[sym].append((d, float(mc)))
+            fmc = float(mc)
+            mcap_raw[sym].append((d, fmc))
+            if d in cal_idx:
+                raw_mc_by_idx[sym][cal_idx[d]] = fmc
 
+        cac_star_map: Dict[str, np.ndarray] = {}
+        unit_breaks_map: Dict[str, List[str]] = {}
+        for sym in all_syms:
+            star, brks = repair_unit_breaks_causal(raw_close_mat[sym], ok_map[sym], cac_map[sym], raw_mc_by_idx.get(sym, {}))
+            cac_star_map[sym] = star
+            if brks:
+                unit_breaks_map[sym] = [calendar[b] for b in brks]
+
+        rebuilt_mcap: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_mcap_set: Dict[str, Set[str]] = {s: set() for s in all_syms}
         for sym, pts in mcap_raw.items():
-            cac_sym = cac_map[sym]
-            cac_by_date = {calendar[i]: float(cac_sym[i]) for i in range(n_days) if math.isfinite(float(cac_sym[i]))}
-            c_pts = sanitize_symbol_mcap_series(pts, cac_by_date)
-            for d, _mc in c_pts:
-                if d in cal_idx:
+            cs = cac_star_map[sym]
+            cs_by_d = {calendar[i]: float(cs[i]) for i in range(n_days) if math.isfinite(float(cs[i]))}
+            for d, mc_v in sanitize_symbol_mcap_series(pts, cs_by_d):
+                idx = cal_idx.get(d)
+                if idx is not None:
+                    rebuilt_mcap[sym][idx] = mc_v
                     raw_mcap_set[sym].add(d)
 
-        # Propagate unbridged raw mcap dates symmetrically across dual-class fill map (matching fill_map)
+        for prim, secs in fill_map_dict.items():
+            if prim not in rebuilt_mcap:
+                continue
+            pa = rebuilt_mcap[prim]
+            for sec in secs:
+                if sec in rebuilt_mcap:
+                    sa = rebuilt_mcap[sec]
+                    fm = np.isnan(pa) & (~np.isnan(sa))
+                    pa[fm] = sa[fm]
+
         raw_mcap_dates: Dict[str, List[str]] = {}
         for sym in all_syms:
             dset = set(raw_mcap_set[sym])
@@ -489,13 +555,22 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
                 if sec in raw_mcap_set:
                     dset |= raw_mcap_set[sec]
             raw_mcap_dates[sym] = sorted(dset)
+            arr, cs = rebuilt_mcap[sym], cac_star_map[sym]
+            lv_i: Optional[int] = None
+            lv_mc = math.nan
+            for i, d in enumerate(calendar):
+                if math.isfinite(float(arr[i])):
+                    lv_i, lv_mc = i, float(arr[i])
+                elif lv_i is not None and math.isfinite(float(cs[i])) and math.isfinite(float(cs[lv_i])) and float(cs[lv_i]) > 0:
+                    if 0 < _days_between(d, calendar[lv_i]) <= RAW_MCAP_MAX_AGE_DAYS:
+                        arr[i] = lv_mc * (float(cs[i]) / float(cs[lv_i]))
 
         # 3. Purely causal SPY and QQQ ETF returns
-        spy_c = cac_map["SPY"]
+        spy_c = cac_star_map["SPY"]
         spy_ret = np.full(n_days, np.nan)
         spy_ret[1:] = spy_c[1:] / spy_c[:-1] - 1.0
 
-        qqq_c = cac_map["QQQ"]
+        qqq_c = cac_star_map["QQQ"]
         qqq_ret = np.full(n_days, np.nan)
         qqq_ret[1:] = qqq_c[1:] / qqq_c[:-1] - 1.0
 
@@ -503,6 +578,9 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
     finally:
         conn.close()
 
+    shared["causal_adj_close_matrix"] = cac_star_map
+    shared["causal_mcap_matrix"] = rebuilt_mcap
+    shared["unit_breaks"] = unit_breaks_map
     shared["dv_matrix"] = causal_dv
     shared["mkt_tot_dv"] = mkt_tot_dv
     shared["raw_mcap_dates"] = raw_mcap_dates
