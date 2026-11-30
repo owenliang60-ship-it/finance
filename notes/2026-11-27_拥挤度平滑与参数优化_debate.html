@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拥挤度指标平滑方式与回看周期优化 · 双脑辩论报告</title>
+<style>
+:root{
+  --bg:#FAF9F6; --panel:#FFFFFF; --panel2:#F4F3EF; --line:#E3E1DA;
+  --text:#1C1F24; --muted:#5F6672;
+  --amber:#A86400; --green:#1E7A55; --blue:#2463A6; --red:#B83A32;
+  --ag:var(--blue); --cl:var(--amber); --final:var(--green); --open:var(--red);
+  --serif:"Songti SC","Noto Serif SC",Georgia,serif;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB",sans-serif;
+  --mono:"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.75 var(--sans);-webkit-font-smoothing:antialiased}
+.wrap{max-width:1180px;margin:0 auto;padding:0 28px}
+p{margin:0 0 10px}
+
+/* 页头 */
+.masthead{padding:56px 0 30px;border-bottom:1px solid var(--line)}
+.kicker{font:12px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+h1{font:600 38px/1.25 var(--serif);margin:14px 0 18px;letter-spacing:.01em}
+h2{font:600 26px/1.3 var(--serif);margin:0}
+h3{font:600 18px/1.45 var(--serif);margin:0 0 12px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 22px;font:12.5px/1.7 var(--mono);color:var(--muted)}
+.meta b{color:var(--text);font-weight:500}
+.mode{display:inline-block;padding:1px 10px;border:1px solid var(--line);border-radius:3px;color:var(--text);background:var(--panel2)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:16px;font-size:13px;color:var(--muted)}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;vertical-align:1px}
+
+/* 锚点导航 */
+nav.toc{position:sticky;top:0;z-index:10;background:rgba(250,249,246,.94);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+nav.toc .wrap{display:flex;gap:2px;overflow-x:auto}
+nav.toc a{padding:13px 14px;color:var(--muted);text-decoration:none;font-size:13.5px;white-space:nowrap;border-bottom:2px solid transparent}
+nav.toc a:hover,nav.toc a:focus{color:var(--text);border-bottom-color:var(--final)}
+
+/* 区块 */
+section{padding:52px 0 10px;scroll-margin-top:50px}
+.sec-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 14px;margin-bottom:22px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.sec-no{font:12px/1 var(--mono);color:var(--muted)}
+.sec-sub{color:var(--muted);font-size:13.5px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:22px 24px}
+.sub-title{margin-top:30px}
+
+/* 终局裁决 */
+.verdict-lead{border-left:3px solid var(--final)}
+.verdict-lead .lead{font:500 19px/1.75 var(--serif);margin:0}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:16px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:14px 16px}
+.stat .num{display:block;font:600 30px/1.1 var(--mono);color:var(--text)}
+.stat .lbl{display:block;margin-top:6px;font-size:12.5px;color:var(--muted)}
+.stat-fuse .num{color:var(--final)}
+.stat-open .num{color:var(--open)}
+.claims,.falsify{margin:0;padding-left:22px}
+.claims li,.falsify li{margin:0 0 10px;padding-left:4px}
+.conf{font:12px/1 var(--mono);color:var(--muted);margin-left:6px;white-space:nowrap}
+
+/* 来源标签与立场标签 */
+.tag,.stance{display:inline-block;font:12px/1.4 var(--mono);padding:2px 7px;border:1px solid;border-radius:3px;white-space:nowrap;margin-right:6px}
+.tag-ag{color:var(--ag);border-color:rgba(36,99,166,.35);background:rgba(36,99,166,.08)}
+.tag-cl{color:var(--cl);border-color:rgba(168,100,0,.35);background:rgba(168,100,0,.08)}
+.tag-fuse{color:var(--final);border-color:rgba(30,122,85,.35);background:rgba(30,122,85,.08)}
+.tag-open{color:var(--open);border-color:rgba(184,58,50,.4);background:rgba(184,58,50,.08)}
+.stance-hold{color:var(--text);border-color:var(--line);background:var(--panel)}
+.stance-partial{color:var(--muted);border-color:var(--muted);border-style:dashed;background:var(--panel)}
+.stance-accept{color:var(--final);border-color:rgba(30,122,85,.45);background:rgba(30,122,85,.08)}
+
+/* 争点矩阵 */
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
+table.matrix{width:100%;min-width:860px;border-collapse:collapse;font-size:14px;background:var(--panel)}
+.matrix th{font:500 12.5px/1.4 var(--mono);color:var(--muted);text-align:left;padding:12px 14px;background:var(--panel2);border-bottom:1px solid var(--line)}
+.matrix th.th-ag{color:var(--ag)}
+.matrix th.th-cl{color:var(--cl)}
+.matrix td{padding:13px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+.matrix tr:last-child td{border-bottom:none}
+.matrix td.crux{font-weight:600;width:16%}
+.matrix td.trail{font:12.5px/1.7 var(--mono);color:var(--muted)}
+
+/* 交锋实录 */
+.crux-card{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:22px 24px;margin-bottom:16px}
+.round{display:grid;grid-template-columns:44px 1fr;gap:14px;padding-top:14px;margin-top:14px;border-top:1px solid var(--line)}
+.round-no{font:600 13px/1 var(--mono);color:var(--muted);padding-top:12px}
+.turns,.blind-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.turn{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:12px 14px}
+.turn-ag{border-left:3px solid var(--ag)}
+.turn-cl{border-left:3px solid var(--cl)}
+.who{font:500 13px/1.6 var(--mono);margin-bottom:6px}
+.turn-ag .who,.orig-ag .who{color:var(--ag)}
+.turn-cl .who,.orig-cl .who{color:var(--cl)}
+.early-stop .blind-grid{margin:14px 0}
+.prior-warn{color:var(--muted);font-size:13.5px;border-left:3px solid var(--open);padding-left:12px;margin:0}
+
+/* 双脑原始看法全文：双栏并排，默认全展开 */
+.originals-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+.orig-col{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.orig-ag{border-top:3px solid var(--ag)}
+.orig-cl{border-top:3px solid var(--cl)}
+.orig-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;padding:12px 18px;background:var(--panel2);border-bottom:1px solid var(--line)}
+.orig-head .who{margin:0}
+.orig-meta{font:12px/1.6 var(--mono);color:var(--muted)}
+.orig-body{padding:18px;white-space:pre-wrap;word-break:break-word;font-size:14.5px;line-height:1.85}
+
+footer{margin-top:56px;padding:22px 0 40px;border-top:1px solid var(--line);font:12px/1.7 var(--mono);color:var(--muted)}
+
+@media(max-width:860px){
+  .wrap{padding:0 18px}
+  h1{font-size:30px}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .turns,.blind-grid{grid-template-columns:1fr}
+  .round{grid-template-columns:1fr;gap:6px}
+  .round-no{padding-top:0}
+  .originals-grid{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <div class="kicker">Debate Report · 双脑思辨</div>
+    <h1>美股主题拥挤度指标：是否增加均线平滑 &amp; 参数/回看周期是否调参优化</h1>
+    <div class="meta">
+      <span>日期 <b>2026-11-27</b></span>
+      <span>模式 <span class="mode">异构双脑</span></span>
+      <span>主控 <b>Antigravity</b></span>
+      <span>Claude 辩手 <b>devin/claude-fable-5-2[1m]</b></span>
+      <span>辩论轮数 <b>1 轮（R1 实测碰撞后全面收敛）</b></span>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--ag)"></i>Antigravity</span>
+      <span><i style="background:var(--cl)"></i>Claude (Fable)</span>
+      <span><i style="background:var(--final)"></i>终局综合</span>
+      <span><i style="background:var(--open)"></i>保留分歧</span>
+    </div>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="wrap">
+    <a href="#verdict">终局裁决</a>
+    <a href="#crux-matrix">争点矩阵</a>
+    <a href="#rounds">交锋实录</a>
+    <a href="#originals">双脑原始看法全文</a>
+  </div>
+</nav>
+
+<main class="wrap">
+
+<section id="verdict">
+  <div class="sec-head"><span class="sec-no">01</span><h2>终局裁决</h2><span class="sec-sub">碰撞后的综合结论，一屏读完</span></div>
+  <div class="panel verdict-lead">
+    <p class="lead">
+      <strong>问题 1（平滑）裁决：加，且加在「分位后的 5 个子项分与总分上（统一套用 EMA3，半衰期 1 天）+ 状态灯双门槛迟滞（进 8.0 亮 / 退 7.5 灭）」，同时保留浅灰色未平滑原线备查。</strong>实测证明分位前平滑消除不了经验分位数的阶梯跳变（仍残留 72 次单日 &ge;1 分大跳），而线性 EMA3 把单日 &ge;1 分大跳从 136 天砍至 12 天（降幅 91%）、进偏热中位零滞后，且严格保证「子项均分 = 总分」。<br>
+      <strong>问题 2（调参与 500 日周期）裁决：坚决不做面向收益的网格搜索调参，全部量价数字参数（MA200 / 20日波动 / 5%–20%门控 / 5日量 / 三等权 / 量价 500 日窗）经 ±25% 微扰检验（翻转率 &lt;2.3%）全部冻结；唯一按机制调整的一处是将「估值 SP 回看窗口」单独升级为「最少 500 日、封顶 1,000 日的自适应有界窗口」</strong>，消除两年 AI 牛市把 8.8 倍市销率判成 0.1 分最便宜的“水涨船高”失真。<br>
+      <strong>对 Boss 的动作含义</strong>：<strong>采纳执行</strong>「分位后五子项线性 EMA3 + 8.0/7.5 迟滞灯 + 估值 500..1000 日有界长窗 + 放量下跌低分标签区分」四项定稿规则；<strong>不做</strong>任何基于历史前瞻收益的参数寻优。<br>
+      <span style="font-size:14px;color:var(--muted);">（主控自我修正计数：本轮主控共被 Claude/Fable 修正 <strong>4 处</strong>——① 平滑窗由 EMA5 收紧至更敏捷的 EMA3 并引入 8.0/7.5 双门槛迟滞；② 修正“全维度锁死 500 日”，承认估值水涨船高失真，并在 R1 修正“硬卡 1000 日砍断 2024 历史”的写法漏洞，采纳 min=500/max=1000 封顶扩展窗；③ 撤回未实测的“成交量 5 日缩 3 日”提议；④ 采纳低分桶在门控归零但高量能时单列“放量回调而非冷清”标签。对方亦据全样本实测撤回了初判的“分位前 SMA5”与“无上限估值窗”。）</span>
+    </p>
+  </div>
+  <div class="stats">
+    <div class="stat"><span class="num">1</span><span class="lbl">辩论轮数</span></div>
+    <div class="stat stat-fuse"><span class="num">2</span><span class="lbl">共识互补数</span></div>
+    <div class="stat stat-fuse"><span class="num">4</span><span class="lbl">碰撞修正数</span></div>
+    <div class="stat stat-open"><span class="num">0</span><span class="lbl">保留分歧数</span></div>
+  </div>
+  <h3 class="sub-title">逐条结论</h3>
+  <ol class="claims">
+    <li><span class="tag tag-fuse">[碰撞融合]</span><strong>平滑方案定稿为「底层算法不动 + 分位后五子项统一线性 EMA3 + 状态灯进 8.0 亮 / 退 7.5 灭」</strong>：利用 EMA 线性算子性质，展示平滑后子项时严格满足「子项均分 = 总分」；全样本单日 &ge;1.0 分跳变从 136 天降至 12 天（-91%），SOX 三次进偏热实测无实质滞后，主图辅以浅色细线保留未平滑瞬时值。<span class="conf">置信度 高</span></li>
+    <li><span class="tag tag-fuse">[碰撞融合]</span><strong>回看周期改为「量价波动 500 日 + 估值 SP 封顶扩展窗（最少 500 日，上限 1,000 日）」</strong>：既完整保住当前 762 天历史序列（不丢失 2024 年样本），又把 SOX 最新估值分从假便宜的 0.08 修正回合理的 2.77、QQQ 从 2.42 修正回 6.21，并将 QQQ 估值与动量的同向冗余相关系数从 0.74 大幅压降至 0.24。<span class="conf">置信度 高</span></li>
+    <li><span class="tag tag-ag">[采自 Antigravity]</span><strong>拒绝网格搜索调参，其余全部数字参数冻结</strong>：只有约 12 个独立季度窗口面对 7+ 参数做收益寻优必属过拟合；8 组 ±25% 参数微扰实测平均相关系数达 0.985–0.999、偏热状态翻转率仅 0.28%–2.23%，证明现有先验整数参数高度稳健。<span class="conf">置信度 高</span></li>
+    <li><span class="tag tag-cl">[采自 Claude]</span><strong>低分区状态标签增加「放量下跌」语义区分（不改公式只改标签）</strong>：当总分 &lt;5.0 但交易量维度高企且回撤门控为 0 时（如当前 SOX 跌 35%、交易量 9.85 分、总分 3.3–4.1），看板显式标注「放量回调换手（非缩量冷清）」，防止误读为无人问津的安全冰点。<span class="conf">置信度 高</span></li>
+  </ol>
+  <h3 class="sub-title">可证伪条件</h3>
+  <ul class="falsify">
+    <li>若未来实盘或新增样本中发现 EMA3 在闪电逼空尖顶上频繁把原始 &ge;9.0 脉冲削平至 8.0 以下且漏报紧随其后的 >15% 急跌，则取消 EMA3 曲线平滑，仅保留「原始值 + 8.0/7.5 双门槛迟滞状态灯」。</li>
+    <li>若未来积累满 8–10 年真实无幸存者偏差的周频 PIT 篮子历史（&ge;35 个独立季度窗口），且预先注册的滚动样本外检验（Walk-Forward OOS）证明某组异构窗口在跨行业回撤预警上稳定胜出，再解冻参数重标定。</li>
+  </ul>
+</section>
+
+<section id="crux-matrix">
+  <div class="sec-head"><span class="sec-no">02</span><h2>争点矩阵</h2><span class="sec-sub">每个争点从初判到终局的全景对照</span></div>
+  <div class="table-wrap">
+    <table class="matrix">
+      <thead>
+        <tr><th>争点</th><th class="th-ag">Antigravity 初判 (A0)</th><th class="th-cl">Claude/Fable 初判 (C0)</th><th>碰撞轨迹</th><th>终局处理</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="crux">C1 · 平滑加在分位前还是分位后？用什么窗口？</td>
+          <td>分位前平滑治不了分位数阶梯跳变；主张在最终总分后套 <code>EMA5</code>，悬停保留原始值。</td>
+          <td>反对平滑总分（认为破坏子项加总可解释性、成交量被平滑两次）；主张分位前对乖离率、SP、回撤统一取 <code>SMA5</code>，配 8.0/7.5 迟滞灯。</td>
+          <td class="trail">R1 Antigravity [部分修正] 实测全样本并指出线性 EMA 保可加性 → R1 Claude [接受修正] 撤回分位前 SMA5，提议五子项统一 EMA3 + 迟滞灯 → 收敛</td>
+          <td><span class="tag tag-fuse">[碰撞融合]</span>底层保持不动（成交量留 5 日），分位后五子项统一套 <code>EMA3</code>（线性等价于总分 EMA3，单日 &ge;1 分大跳砍掉 91%），配 8.0/7.5 迟滞灯与浅色原值参考线。</td>
+        </tr>
+        <tr>
+          <td class="crux">C2 · 500 日回看周期是否对所有维度一刀切适用？</td>
+          <td>主张全部维度统一锁死 <code>500</code> 日（约 2 年），认为再短会温水煮青蛙钝化，再长会砍展示期且受产业中枢漂移卡死。</td>
+          <td>量价保留 <code>500</code> 日；但质疑慢变估值在 2 年牛市里“水涨船高”（SOX P/S 8.83x 被判最便宜 1%），设可证伪条件验证更长窗口。</td>
+          <td class="trail">R1 Antigravity [部分修正] 实测 5.8 年全库证实 SOX 真实分位在 51.1%（4.89分）并提 1000 日窗 → R1 Claude [部分修正] 指出硬卡 1000 日会砍掉 2024 历史，改为 min=500/max=1000 封顶扩展窗 → 主控补测核实定案</td>
+          <td><span class="tag tag-fuse">[碰撞融合]</span>量价维持 <code>500</code> 日；估值 SP 单独采用「最少 500 日、上限 1,000 日」有界窗口（保住全部 762 天序列，且将 QQQ 估值与动量相关性从 0.74 压至 0.24）。</td>
+        </tr>
+        <tr>
+          <td class="crux">C3 · 是否需要调参寻优或拆改三维度结构？</td>
+          <td>坚决反对面向收益做调参寻优（仅 ~12 个独立 60 日窗必过拟合），主张直接冻结现有先验整数参数与结构。</td>
+          <td>同样反对按收益调参；但要求先测 ±25% 微扰翻转率是否超 15%–20%，并质疑门控一把尺与放量下跌落入 &lt;5.0 冷清桶易误导。</td>
+          <td class="trail">R1 Antigravity [维持] 跑完 8 组 ±25% 微扰实测（翻转率仅 0.28%–2.23%）→ R1 Claude [接受修正] 确认数字参数冻结并撤回门控异议，仅保留估值窗口（并入 C2）与低分放量标签说明</td>
+          <td><span class="tag tag-fuse">[碰撞融合]</span>严禁网格调参，除估值窗口按 C2 定稿外其余参数全部冻结；当总分 &lt;5.0 且门控归零但交易量高企时，UI 标签区分显示「放量回调换手（非缩量冷清）」。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="rounds">
+  <div class="sec-head"><span class="sec-no">03</span><h2>交锋实录</h2><span class="sec-sub">按争点展示 R1 双方回应、全样本实测对拍与立场标签</span></div>
+
+  <article class="crux-card">
+    <h3>C1 · 平滑位置与机制：分位前 SMA5 vs 分位后线性 EMA3 + 双门槛迟滞</h3>
+    <div class="round">
+      <div class="round-no">R1</div>
+      <div class="turns">
+        <div class="turn turn-ag">
+          <div class="who">Antigravity <span class="stance stance-partial">[部分修正]</span></div>
+          <p>接受对方关于「看板子项均分必须严格等于总分」及「8.0/7.5 双门槛迟滞灯」的设计。但在全部 7 个篮子 × 757 天上实跑对方的「分位前统一 SMA5」发现：单日 &ge;1.0 分大跳仅从 136 天降至 72 天（未减半），上穿 8.0 仍有 67 次（3 日内假突破 21 次），因为全样本中已做 5 日均值的成交量在 5/7 个篮子里仍是日波动最大来源——经验分位数 <code>Pctile_500</code> 的非线性阶梯跳变无法靠分位前平滑根除。利用线性算子恒等式对分位后五子项统一套 <code>EMA3</code>（或 <code>EMA5</code>），子项加总 100% 等于总分，且单日 &ge;1.0 大跳骤降至 12 天（EMA3）/ 2 天（EMA5），峰值零天滞后。</p>
+        </div>
+        <div class="turn turn-cl">
+          <div class="who">Claude (Fable) <span class="stance stance-accept">[接受修正]</span></div>
+          <p>撤回「分位前 SMA5」，改为认可「分位后五子项统一 EMA3」。理由：① 自设的可证伪条件已触发（大跳 136→72 未减半），此前仅看 SOX 8 次大跳存在样本偏差；② EMA 是线性算子，展示平滑后子项即可保证加总严格等于总分。手算核实 SOX 历史上三次进入 8.0 偏热（2024-01-11、2024-05-23、2026-05-06）在 EMA3 下不仅滤掉单日假突破，且站稳当日或次日即同步确认，通过滞后检验。同时指出对方顺带提的“把成交量 5 日缩成 3 日”无实测且与冻结矛盾，应保持成交量 5 日不动 + 五子项分位后 EMA3 + 8.0/7.5 迟滞灯 + 留浅色原始线备查。</p>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <article class="crux-card">
+    <h3>C2 · 估值维度（SP）回看窗口：统一 500 日 vs 500..1000 日封顶有界长窗</h3>
+    <div class="round">
+      <div class="round-no">R1</div>
+      <div class="turns">
+        <div class="turn turn-ag">
+          <div class="who">Antigravity <span class="stance stance-partial">[部分修正]</span></div>
+          <p>按对方 C0 的可证伪条件实测了 SOX 在 2026-11-25（P/S = 8.83x）在全库 5.8 年完整历史下的分位：全库便宜分位为 51.1%（对应估值拥挤分 4.89 分，正处中位），证实 500 日窗口因过去两年全处 AI 高估值期而把 8.83x 错判为 0.1 分假便宜。但反驳对方的“无上限最长窗口”（行业商业模式永久高毛利化后会把估值分永久焊死在 9–10 分），提议量价保持 500 日、估值改用 1,000 日（约 4 年库存周期）有界长窗。</p>
+        </div>
+        <div class="turn turn-cl">
+          <div class="who">Claude (Fable) <span class="stance stance-partial">[部分修正]</span></div>
+          <p>承认「有界窗口优于无上限窗口」，撤回无上限表述。但指出对方直接写“硬性 1,000 日滚动”存在工程漏洞：当前库长 1,456 天，若硬性要求满 1,000 日才出分，有效序列会从 762 天缩水至约 460 天，2024 年全部历史（含 SOX 三次偏热事件）会被砍掉。提出精确写法：估值分位采用「最少 500 日、最多 1,000 日的有界扩展窗」，并要求核实该口径下 SOX 读数与估值-动量相关系数变化。（注：主控会后立即实测核实——该写法 100% 保留全部 762 天序列，SOX 最新估值分由 0.08 修正至 2.77，QQQ 由 2.42 修正至 6.21，且 QQQ 估值与动量相关系数由 0.74 骤降至 0.24，定案采纳。）</p>
+        </div>
+      </div>
+    </div>
+  </article>
+
+  <article class="crux-card">
+    <h3>C3 · 参数调优禁令、微扰稳健性与低分放量标签</h3>
+    <div class="round">
+      <div class="round-no">R1</div>
+      <div class="turns">
+        <div class="turn turn-ag">
+          <div class="who">Antigravity <span class="stance stance-hold">[维持]</span></div>
+          <p>跑完 7 个篮子全样本 8 组 ±25% 参数微扰实测（分位窗 375/625、MA 150/250、波动窗 15/25、门控上限 15%/25%）：与基准平均相关系数高达 0.9848–0.9990，&ge;8.0 状态翻转天数占比仅 0.28%–2.23%，远低于对方设定的 15%–20% 脆弱红线。同时说明成交量不加回撤门控是为了区分“放量暴跌半山腰”与“缩地量真冰点”，主张冻结参数与三维度结构。</p>
+        </div>
+        <div class="turn turn-cl">
+          <div class="who">Claude (Fable) <span class="stance stance-accept">[接受修正]</span></div>
+          <p>确认 8 组 ±25% 微扰翻转率（即使按偏热日作分母也仅约 13% 以内）通过稳健性检验，同意全部数字参数冻结，并撤回“门控一把尺”与“成交量改公式加门控”两条意见。同时补充两项审慎提醒：① 小幅浮动稳定看不到冷端窗口设定偏差，故估值窗口仍须按 C2 修正；② 为防止总分 &lt;5.0 但成交量高达 9.8 分（如当前 SOX 大跌放量）被字面误读为“冷清安全”，不改计算，仅在看板状态文案上当「交易量高且回撤门控为 0」时标注“放量下跌，不是冷清”。</p>
+        </div>
+      </div>
+    </div>
+  </article>
+
+</section>
+
+<section id="originals">
+  <div class="sec-head"><span class="sec-no">04</span><h2>双脑原始看法全文</h2><span class="sec-sub">立论阶段封存的原文，逐字直出，未删改</span></div>
+  <div class="originals-grid">
+    <article class="orig-col orig-ag">
+      <div class="orig-head"><span class="who">Antigravity</span><span class="orig-meta">A0.md · 封存于 12:28</span></div>
+      <div class="orig-body">### 1. 核心判断
+
+- **问题 1（是否加均线平滑）**：**应该加，但应当加在「最终合成总分之后」做轻度指数平滑（推荐 `EMA5`，半衰期约 2 天），并在图表悬停/细线中保留当日未平滑瞬时值（`Raw`）**；不应继续拉长底层子指标平滑窗口，更不应使用 `SMA10/20` 等长周期均线。
+- **问题 2（打分参数与 500 日回看周期是否调参优化）**：**坚决不该做面向历史收益或回撤的“调参寻优（网格搜索优化）”**。当前参数（`MA200` / `20日波动` / `5%–20%回撤门控` / `5日量均值` / `三等权`）与 **`500`（或美股标准两年 `504`）交易日回看周期**应作为先验整数直接锁定；唯一合理的操作是做“参数微扰稳健性检查（看 `400/500/600` 日结果是否一致）”，而非挑一组历史表现最好看的数字。
+
+### 2. 关键论据与因果链
+
+1. **[事实 | 置信度：高] 未平滑总分存在严重的阈值拉锯毛刺，而 `EMA5` 可在不引入峰值滞后的前提下砍掉四分之三假突破**：基于 `crowding_results.json` 全部 7 个篮子 × 762 个有效交易日实测，当前未平滑 V2.1 总分共上穿 `8.0` 偏热线 **90 次**，其中 **42 次（46.7%）在 3 个交易日内立刻跌回 `8.0` 下方**；单日最大跳变达 `1.71–3.00` 分。对最终总分施加 `EMA5` 后，日均绝对跳变从 `0.281` 降至 `0.144`，3 日内拉锯假突破从 **42 次骤降至 10 次（减少 76%）**，而在 `2026-06-30` 半导体设备见顶日 `EMA5` 读数仍高达 `9.88`（较原值 `9.98` 仅衰减 `0.10` 分，峰值滞后 `0 天`）。
+2. **[事实 | 置信度：高] “上蹿下跳”的数学根源是分位数阶梯效应，单靠底层子指标平滑无法根治**：方差拆解显示，即便交易量维度已做 `5日均值` 平滑，其对总分单日变动的标准差贡献（`0.21–0.33`）依然高于或接近收益率维度（`0.17–0.23`）。原因在于经验分位数 `Pctile_500(X)` 是非线性阶梯函数——当过去 500 天历史值在窄区间密集堆积时，底层指标跨过密集区一个微小步长就会跃迁几十个百分位点。因此，只在分位前平滑治标不治本，必须在总分合成后加一层极短窗 `EMA3–EMA5` 抚平阶梯跳变；但绝不能用 `EMA10+` 或长窗 `SMA`，否则一来均值回归会压缩极值（破坏 `8.0 / 9.0` 阈值定标），二来暴跌初期会出现严重退烧滞后。
+3. **[事实 | 置信度：高] 有效独立样本仅约 12 个季度窗口，做参数寻优必陷严重过拟合**：本地 `market.db` 自 `2021-02` 起共 1,456 个交易日，扣除 `MA200 + 500` 日预热后仅剩 762 天（约 **12 个不重叠的 60 日独立观察窗**），且 `2026-07` 前的 ETF 篮子仍属固定快照回放。用 6–7 个自由度（均线窗、波动窗、门控区间、分位窗、维度权重）去拟合 12 个独立样本，统计上必然沦为对单次 AI/存储周期的曲线拟合——本交易台此前大盘择时 10 信号 × 12 参数扫描全军覆没已是明证。
+4. **[推演 | 置信度：高] `500` 交易日（约 2 年）处于“防高位适应钝化”与“防结构性中枢漂移”之间的最优折中带**：若缩短至 `250` 日（1 年），美股一轮主流叙事或库存周期常持续 12–18 个月，主升浪进入第 2 年最危险阶段时，过去 250 天全是高换手高估值，分位读数反而“温水煮青蛙”钝化回落；若拉长至 `756+` 日（3 年以上），不仅在当前 1,456 天库长下把可展示历史砍掉三分之一（仅剩 506 天），还会把产业结构永久扩容（如半导体占美股成交比重中枢上移）长期钉死在 9 分以上失去波段分辨率。
+
+### 3. 我最可能错在哪
+
+- **关于问题 1 的最脆弱前提**：我对 `EMA5` 极值衰减很小的验证主要基于持续数周的典型圆弧/双顶（如 2026 年 6 月芯片顶）；若某次极端拥挤属于仅持续 1–2 天的脉冲式逼空尖顶（V 型反转），`EMA5` 可能会把原本刚好触及 `9.0` 的单日尖顶削平到 `8.3–8.5`，从而漏掉最高级别红灯（这也是为什么我主张保留当日 `Raw` 原值作为辅助读数）。
+- **关于问题 2 的最脆弱前提**：我假设所有主题篮子共用同一个 `500` 日回看窗口即可；但如果不同赛道的自然周期长度差异极大（例如纯概念题材炒作周期仅 3–6 个月，而半导体资本开支周期长达 3–4 年），单一 `500` 日窗口在快题材上可能偏钝，在慢周期上仍可能在长达两年的超级牛市末期出现一定程度的高位适应。
+
+### 4. 可证伪条件
+
+- **推翻问题 1 判断的证据**：如果在全部历史拐点复盘中发现，`EMA5` 相比未平滑序列在真实暴跌发生前普遍将首次越过 `8.0 / 9.0` 预警线的时间推迟超过 3 个交易日，或漏掉了超过三分之一的真实高危顶部脉冲，则应放弃对总分做均线平滑，改用迟滞双阈值（Hysteresis，如上穿 `8.2` 报警、跌破 `7.5` 解除）来消除拉锯。
+- **推翻问题 2 判断的证据**：如果未来积累满 8–10 年无幸存者偏差的真实 PIT 篮子历史（≥40 个独立季度窗口），且严格的样本外滚动验证（Walk-Forward OOS）证明另一组回看周期（如 `252` 日或 `756` 日）在跨行业样本外显著且稳定地提升尾部回撤预警区分度，则应推翻“不调参”结论并切换参数。
+</div>
+    </article>
+    <article class="orig-col orig-cl">
+      <div class="orig-head"><span class="who">Claude</span><span class="orig-meta">model_used: devin/claude-fable-5-2[1m] · session a65922b1</span></div>
+      <div class="orig-body">Boss，结论先说：**问题 1 要加平滑，但加在子指标的原始值上，不加在总分上；问题 2 现在不该调参，500 日回看也不动。**
+
+说明：我只有只读工具，没法重跑脚本。下面的数字来自脚本、统计 JSON、SOX 全部 762 天序列和 XLF 的 220 天切片；其余 5 个篮子的逐日序列没看。平滑后的效果都是推演，没有实测。
+
+## 1. 核心判断
+
+- **问题 1**：加。乖离率、估值（营收/市值）先取 5 日均值再算分位，回撤门控改用 5 日平均回撤；用 5 日简单均线，和成交量已有的 5 日一致。总分不做均线。
+- **状态灯**：8 分和 9 分的灯改成进出两道门槛（例如进 8 亮、退到 7.5 以下才灭），这比平滑更直接解决来回闪。
+- **问题 2**：不调。每个篮子只有约 12 个互不重叠的 60 日窗口，却有 7 个以上参数可调，优化出来的只会是噪音。
+- **500 日回看**：保留。它是数据长度逼出来的折中：再长，有效序列只剩约 2 年；再短，分位只跟最近一年比。
+- **要动的话**：按道理改结构（见论据 6），不按未来收益去拟合数字。
+
+## 2. 关键论据与因果链
+
+1. **[事实·高] 大跳动几乎都是单日大涨大跌带出来的。** SOX 单日变动 ≥1.0 分的约 14 天（人工数的，有少量误差）。我抽了其中 8 天，7 天篮子当日涨跌超过 4%。
+
+2. **[事实·中] 价格通过三条路同时推总分，门控是最大放大器。** 8 次大跳的拆分如下（样本是我挑的最大跳动，不是全样本分解）：
+
+   | 来源 | 名义权重 | 占大跳的份额 |
+   |---|---|---|
+   | 门控后的超额波动分 | 1/6 | 约 40% |
+   | 估值分 | 1/3 | 约 29% |
+   | 乖离率分 | 1/6 | 约 18% |
+   | 两个成交量分（已做 5 日平滑） | 1/3 | 约 13% |
+
+   门控在回撤 5%–20% 之间从 1 线性降到 0，价格每动 1%，波动分最多动 0.67 分。
+
+3. **[事实·高] 跳动多数几天内回吐，并造成门槛来回闪。**
+   - 2025-09-10 从 5.03 跳到 6.37，6 天后回到 4.91。
+   - 2024 年 4–5 月，SOX 在 13 天内 4 次穿越 8.0。
+   - XLF 这种低波动篮子也有单日 +2.55，说明不是半导体特有。
+
+4. **[推演·中] 平滑总分是治标。**
+   - 门控的陡坡还在，只是被盖住。
+   - 成交量会被平滑两次，各子项滞后不一致。
+   - 子项分数加起来不再等于总分，看板没法解释。
+   - 极端值被压扁，8 和 9 两道门槛要重新校准。
+   - 5 日均线滞后约 2 天，相对 60 日的观察期可以接受。
+
+5. **[事实·高] 现有信号在篮子间方向不一致，没有可供优化的稳定目标。** 偏热区之后 60 日收益相对各自基线：5 个篮子为负（−3.6 到 −7.1 个百分点），存储 +14.05，半导体设备 +2.73。偏热区之后回撤超 15% 的概率，4 个篮子高于基线，3 个低于基线（如超大规模云 0% 对 26.8%）。SOX 全程只有 4 次独立的进入偏热事件。7 个篮子里 6 个是科技，样本基本是同一轮 AI 行情。
+
+6. **[事实+推演·中] 真正的问题在结构，不在数字。**
+   - **等权并不等**：6 个篮子里估值分和乖离率分的相关系数在 0.58–0.80，基本是同一个价格信息算了两遍。
+   - **成交量没有方向门控**：SOX 最新总分 3.32 几乎全部来自成交量分 9.85，而此时它离 60 日高点已跌 35%。晨报的成交集中度设计把“高集中+下行”单独标为恐慌，不算拥挤，两处口径不一致。
+   - **门控对所有篮子用同一把尺**：XLF 的 60 日内回撤超 15% 的基线概率是 6%，存储是 65%。
+   - **500 日窗口会水涨船高**（低置信）：SOX 市销率 8.83 倍被读成 500 日内最便宜的 1%，因为窗口里全是更贵的日子。数据从 2021 年才开始，我无法核实它在更长历史里的位置。
+
+## 3. 我最可能错在哪
+
+- **最脆弱的前提是“单日价格冲击对拥挤度是噪音”。** 如果拥挤踩踏就是 1–3 天完成的，5 日平滑会让降温读数晚 2 天左右；若你用它做当日决策，这是实打实的代价。
+- **归因样本太小。** 只看了 SOX 的 8 个最大跳动。如果全样本的日常波动主要来自别的子项，平滑的对象就选错了。
+- **“改结构”和“调参”的界线并不干净。** 看过结果再挑结构改法，同样有事后挑选的风险。
+- **“不调参”默认了现有参数大致合理**，这一点我没有验证过。
+
+## 4. 可证伪条件
+
+**问题 1 改判：**
+- 重跑后，单日 ≥1.0 分的天数没有减半，或穿越 8.0 的次数没有明显下降，说明我的诊断错了。
+- 平滑版在历史上的进入偏热日（如 2024-02-22、2024-05-23）中位晚 3 个交易日以上，或 4 个有效篮子的回撤区分度明显变差，则退回“原值 + 两道门槛”。
+- 全样本分解显示三条价格通道占总分日波动不到一半，则平滑对象要重选。
+
+**问题 2 改判：**
+- 把各参数上下浮动约 25%，若 15%–20% 以上的日子状态灯翻转，说明现有参数脆弱，需要重做结构（仍不是优化）。
+- 拿到 10 年以上历史，每个篮子有 8–10 次独立的偏热事件，并且事先写定规则的滚动样本外检验显示某组参数在多数篮子上稳定更好，我支持调参。
+- 更长历史显示 SOX 当前市销率处于偏贵区间，而 500 日分位说最便宜，我会改判为估值分换用最长可得窗口。</div>
+    </article>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">由 debate skill 生成 · 2026-11-27 · 异构双脑 · 辩论文件目录 /var/folders/2l/zx_jrc9x1011qzy728_j6l5w0000gn/T/debate.Grzf0pvF7n</div>
+</footer>
+
+</body>
+</html>
