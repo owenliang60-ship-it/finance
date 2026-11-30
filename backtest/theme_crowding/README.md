@@ -119,9 +119,32 @@ tests/
 
 ---
 
-## 7. 已知边界与后续扩展点
+## 7. 新版 `theme_baskets` 跨桶定型回测与独立原表复算（`OWE-35`）
 
-1. **代理回放边界**：`IGV` 与 `XLF` 在 `2026-07-13` 前库内无历史季报持仓，采用首期周快照名单回放，历史前瞻统计带有成分留存偏差，看板已显式标注分界。
+对接 `P-OWE-10` 股票主题分类（`terminal/theme_baskets.py`），采用**单票 `12%` 封顶季度定股数漂移**、**每季初事前准入（`N_elig >= 8` 且 `Vol_252 >= max(QQQ, 20%)`）**与**`20` 个股票零重叠主测试桶 + `16` 个窄桶参照 + 真历史披露 `SOX/QQQ`**（冻结清单 `backtest/theme_crowding/owe35_pool_manifest.json`），完成全周期 8 拐点与 22 组策略定型回测。完整结论与索引见 `docs/research/2026-11-30-theme-crowding-single-bucket-final.md`。
+
+```bash
+# 1. 运行单桶定型回测并生成数据包 + 纸白浅色交互 HTML 报告（内置独立复算门禁）
+.venv/bin/python scripts/owe35_single_bucket.py \
+  --market-db data/market.db \
+  --artifacts-dir backtest/new/owe35_single_bucket_20261130 \
+  --html notes/2026-11-30_单主题拥挤度信号策略定型回测.html
+
+# 2. 单独运行零共享代码独立原表复算校验器（直连 SQLite 原表异构重算 + 17 项篡改负例自检）
+.venv/bin/python scripts/verify_owe35_single_bucket.py \
+  --market-db data/market.db \
+  --artifacts-dir backtest/new/owe35_single_bucket_20261130 \
+  --html notes/2026-11-30_单主题拥挤度信号策略定型回测.html \
+  --self-test-tamper
+
+# 3. 运行全套拥挤度与单桶定型单元测试（58 项）
+.venv/bin/pytest tests/test_theme_crowding*.py tests/test_owe35_sb_*.py -q
+```
+
+---
+
+## 8. 已知边界与实盘使用定位
+
+1. **代理回放边界**：7 篮子看板中 `IGV` 与 `XLF` 在 `2026-07-13` 前库内无历史季报持仓，采用首期周快照名单回放；`OWE-35` 跨桶回测已标注静态活跃成员回放假设与 `SOX/QQQ` 真历史披露对照（`12%` 封顶 `l1_semiconductor` 与真 PIT `SOX` 重叠 558 天拥挤度相关性 `0.9920`）。
 2. **财报版本起点**：`fundamental_vintage` 自 `2026-08-22` 起采集，更早日期使用 `income_quarterly` 当前表数值。
-3. **使用定位**：拥挤度是 **情绪与赔率温度计**（辅助判断追高风险、止盈节奏或放量回调换手 vs 缩量冷清低位），分档 60 日重叠窗口仅为描述性统计，不作为单因子机械做空或抄底触发器。
-4. **对接新主题池（`P-OWE-10`）**：待 `股票主题分类` 新架构落地后，只需在 `engine.py:load_baskets_pit()` 新增对应主题成员快照源，即可零改动复用整套打分与看板管线。
+3. **定型实盘定位（`OWE-35` 实操规则卡）**：拥挤度应作为**日常风险温度计 + `<5.0` 低分放量急跌（`E7`，`d_vol >= 7.0`）时的人工左侧加仓提示器**（反弹重入黄灯 `>=8.0` 兑现加仓筹码），**不做高位自动清仓开关**（二次退红 `E5` 对大跌漏报率达 `97.4%`，静态红灯清仓牛市踏空严重），且维持 `0.5` 分出灯回差防抖。
