@@ -184,18 +184,33 @@ class TestMarketDbPull:
         assert run(bad).returncode != 0
 
 
-def test_prosperity_pull_failure_does_not_abort_remaining_pull(tmp_path):
-    """A failed prosperity pull keeps the local copy and lets fundamental/universe/health run."""
+def test_market_db_pull_uses_4kb_blocks_and_timeout():
+    """SQLite 4KB pages require --block-size=4096 to avoid ~6x rsync amplification."""
     text = SCRIPT_PATH.read_text(encoding="utf-8")
-    start = text.index("    # Result DB and immutable freeze evidence travel together.")
-    block = text[start:text.index("    # 3. rsync fundamental/", start)]
-    fake = tmp_path / "python"
-    fake.write_text("#!/bin/sh\nexit 1\n")
-    fake.chmod(0o755)
-    script = ("set -e\nwarn() { echo \"[WARN] $1\"; }\n"
-              f"PYTHON={fake}\nSCRIPT_DIR=/x\nREMOTE_HOST=h\nREMOTE_DIR=/r\nLOCAL_DIR=/l\nLSOF=/l\n"
-              + block + "echo REACHED_NEXT_STEP\n")
-    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert "REACHED_NEXT_STEP" in result.stdout
-    assert "[WARN]" in result.stdout
+    dl = text[text.index("download_market_db() {"):text.index("\n# ── Pull:")]
+    assert "--block-size=4096" in dl
+    assert "--timeout=120" in dl
+    assert '"$REMOTE_HOST:$_REMOTE_SNAP" "$_LOCAL_PULL_TMP"' in dl
+
+
+def test_daily_pull_excludes_prosperity_and_exposes_separate_command():
+    """Weekly 639MB prosperity.db must not block daily market.db pull."""
+    text = SCRIPT_PATH.read_text(encoding="utf-8")
+    pull_fn = text[text.index("pull_from_cloud() {"):text.index("\n# ── Push:")]
+    assert "sync_prosperity.py" not in pull_fn
+    assert "--pull-prosperity)" in text
+    assert "sync_prosperity.py" in text[text.index("pull_prosperity() {"):]
+
+
+def test_pull_and_push_use_distinct_lock_files():
+    """624KB company.db push must not be blocked by a slow market.db pull."""
+    text = SCRIPT_PATH.read_text(encoding="utf-8")
+    head = text[:text.index("acquire_lock() {")]
+    def resolve_lock(arg: str) -> str:
+        script = f'set -- {arg}\n' + head + '\necho "$LOCK_FILE"\n'
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+    pull_lock = resolve_lock("--pull")
+    push_lock = resolve_lock("--push")
+    assert pull_lock != push_lock
+    assert pull_lock.endswith(".lock") and push_lock.endswith(".lock")

@@ -35,8 +35,12 @@ info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
 error() { echo -e "${RED}[ERROR]${NC} $1"; }
 
-# ── 文件锁 (防止并发 sync) ──
+# ── 文件锁 (防止并发 sync；pull 与 push 拆锁解耦) ──
 LOCK_FILE="/tmp/finance-companydb-sync.lock"
+case "${1:-}" in
+    --pull|--pull-prosperity) LOCK_FILE="/tmp/finance-marketdb-pull.lock" ;;
+    --push)                   LOCK_FILE="/tmp/finance-companydb-push.lock" ;;
+esac
 
 acquire_lock() {
     if [ -f "$LOCK_FILE" ]; then
@@ -217,7 +221,8 @@ download_market_db() {
     if [ -f "$LOCAL_DIR/data/market.db" ]; then
         cp -c "$LOCAL_DIR/data/market.db" "$_LOCAL_PULL_TMP" 2>/dev/null || rm -f "$_LOCAL_PULL_TMP"
     fi
-    rsync -az "$REMOTE_HOST:$_REMOTE_SNAP" "$_LOCAL_PULL_TMP"
+    # 4KB block matches SQLite page size (avoids ~6x write amplification of default ~39KB blocks)
+    rsync -az --block-size=4096 --timeout=120 --stats "$REMOTE_HOST:$_REMOTE_SNAP" "$_LOCAL_PULL_TMP"
     _PULL_DOWNLOADED=1
     if ssh "$REMOTE_HOST" "rm -f '$_REMOTE_SNAP' '$_REMOTE_SNAP-wal' '$_REMOTE_SNAP-shm'"; then
         _REMOTE_SNAP=""
@@ -263,18 +268,9 @@ pull_from_cloud() {
     # 2. 快照下载 → sha256 + quick_check → 原子替换本地 market.db
     download_market_db
 
-    # Result DB and immutable freeze evidence travel together. The helper sends
-    # its snapshot implementation over SSH stdin; no new remote script is needed.
-    # Failure keeps the previous valid local copy and must not skip the steps below.
-    if ! "$PYTHON" "$SCRIPT_DIR/scripts/sync_prosperity.py" \
-        --host "$REMOTE_HOST" --remote-db "$REMOTE_DIR/data/prosperity.db" \
-        --db "$LOCAL_DIR/data/prosperity.db" --lsof "$LSOF"; then
-        warn "prosperity.db 拉取失败，保留本地旧副本；其余 pull 步骤继续"
-    fi
-
     # 3. rsync fundamental/ 云端→本地 (--delete 清理云端已删除的过期文件)
     info "拉取 fundamental/..."
-    rsync -avz --delete "$REMOTE/data/fundamental/" "$LOCAL_DIR/data/fundamental/"
+    rsync -avz --timeout=120 --delete "$REMOTE/data/fundamental/" "$LOCAL_DIR/data/fundamental/"
 
     # 4. universe.json merge: 云端→本地
     info "合并 universe.json (云端→本地)..."
@@ -318,7 +314,7 @@ print('company.db WAL checkpoint OK')
     local remote_tmp="/tmp/finance-companydb-sync-$$.db"
     local expected_sha
     expected_sha=$(shasum -a 256 "$LOCAL_DIR/data/company.db" | awk '{print $1}')
-    rsync -avz "$LOCAL_DIR/data/company.db" "$REMOTE_HOST:$remote_tmp"
+    rsync -avz --timeout=120 "$LOCAL_DIR/data/company.db" "$REMOTE_HOST:$remote_tmp"
     ssh "$REMOTE_HOST" "python3 - '$remote_tmp' '$expected_sha' <<'PY'
 import hashlib, sqlite3, sys
 path, expected = sys.argv[1:]
@@ -431,16 +427,26 @@ print(f'  company.db: {cdb_size:.1f}MB')
     info "=== 状态查询完成 ==="
 }
 
+# ── Pull Prosperity: 独立按需拉取周频景气库（不阻塞每日 market.db pull） ──
+pull_prosperity() {
+    info "=== Pull Prosperity: 拉取周频 prosperity.db ==="
+    "$PYTHON" "$SCRIPT_DIR/scripts/sync_prosperity.py" \
+        --host "$REMOTE_HOST" --remote-db "$REMOTE_DIR/data/prosperity.db" \
+        --db "$LOCAL_DIR/data/prosperity.db" --lsof "$LSOF"
+    info "=== Pull Prosperity 完成 ==="
+}
+
 # ── 帮助 ──
 show_help() {
     echo "Finance 云端同步 (P3 所有权模型)"
     echo ""
-    echo "用法: ./sync_to_cloud.sh [--pull|--push|--sync|--status]"
+    echo "用法: ./sync_to_cloud.sh [--pull|--pull-prosperity|--push|--sync|--status]"
     echo ""
-    echo "  --pull    从云端拉取 market.db + fundamental/ + 合并 universe.json"
-    echo "  --push    推送 company.db + 合并 universe.json 到云端"
-    echo "  --sync    先 pull 再 push，完整双向同步"
-    echo "  --status  显示双端状态 (池数量、market.db 日期)"
+    echo "  --pull             从云端拉取 market.db + fundamental/ + 合并 universe.json"
+    echo "  --pull-prosperity  独立按需拉取周频 prosperity.db（不阻塞每日 pull）"
+    echo "  --push             推送 company.db + 合并 universe.json 到云端"
+    echo "  --sync             先 pull 再 push，完整双向同步"
+    echo "  --status           显示双端状态 (池数量、market.db 日期)"
     echo ""
     echo "所有权规则:"
     echo "  company.db    本地 -> 云端 (push)"
@@ -455,6 +461,9 @@ show_help() {
 case "${1:-}" in
     --pull)
         pull_from_cloud
+        ;;
+    --pull-prosperity)
+        pull_prosperity
         ;;
     --push)
         push_to_cloud
