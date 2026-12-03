@@ -214,3 +214,59 @@ def test_pull_and_push_use_distinct_lock_files():
     push_lock = resolve_lock("--push")
     assert pull_lock != push_lock
     assert pull_lock.endswith(".lock") and push_lock.endswith(".lock")
+
+
+def test_pull_prosperity_skips_when_remote_stamp_matches():
+    text = SCRIPT_PATH.read_text(encoding="utf-8")
+    fn = text[text.index("pull_prosperity() {"):text.index("\n# ── 帮助")]
+    assert ".prosperity-pull-stamp" in fn
+    assert "未变化" in fn
+    assert "sync_prosperity.py" in fn
+
+
+def test_scheduled_pull_caffeinate_and_failure_telegram_alert(tmp_path):
+    sched = Path(__file__).resolve().parents[1] / "scripts" / "scheduled_pull.sh"
+    assert subprocess.run(["bash", "-n", str(sched)], capture_output=True).returncode == 0
+
+    fake_caf = tmp_path / "caffeinate"
+    caf_args = tmp_path / "caf_args.txt"
+    fake_caf.write_text(f"#!/bin/bash\necho \"$1\" > '{caf_args}'\nshift\nexec \"$@\"\n")
+    fake_caf.chmod(0o755)
+
+    fake_ssh = tmp_path / "ssh"
+    ssh_stdin = tmp_path / "ssh_stdin.txt"
+    fake_ssh.write_text(f"#!/bin/bash\ncat > '{ssh_stdin}'\nexit 0\n")
+    fake_ssh.chmod(0o755)
+
+    fake_sync = tmp_path / "sync.sh"
+    fake_sync.write_text("#!/bin/bash\necho 'ok'\nexit 0\n")
+    fake_sync.chmod(0o755)
+
+    base_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "FINANCE_WORK_DIR": str(tmp_path),
+        "FINANCE_PULL_LOCKDIR": str(tmp_path / "pull.lock"),
+        "FINANCE_PULL_LOG": str(tmp_path / "pull.log"),
+        "FINANCE_SYNC_SCRIPT": str(fake_sync),
+        "FINANCE_CAFFEINATE_BIN": str(fake_caf),
+        "FINANCE_SSH_BIN": str(fake_ssh),
+        "FINANCE_REMOTE_HOST": "aliyun",
+    }
+    ok = subprocess.run(["bash", str(sched)], env=base_env, capture_output=True, text=True)
+    assert ok.returncode == 0
+    assert caf_args.read_text().strip() == "-i"
+    assert not ssh_stdin.exists()
+
+    # Failure sends UTF-8 plain text to SSH stdin and preserves original non-zero exit code
+    fake_sync.write_text("#!/bin/bash\necho '中文报错_with_underscores'\nexit 42\n")
+    bad = subprocess.run(["bash", str(sched)], env=base_env, capture_output=True, text=True)
+    assert bad.returncode == 42
+    msg = ssh_stdin.read_bytes().decode("utf-8", errors="strict")
+    assert "[Finance Sync Failed]" in msg
+    assert "Exit Code: 42" in msg
+    assert "中文报错_with_underscores" in msg
+
+    # Even if SSH alert fails, original sync exit code is preserved
+    fake_ssh.write_text("#!/bin/bash\nexit 255\n")
+    bad2 = subprocess.run(["bash", str(sched)], env=base_env, capture_output=True, text=True)
+    assert bad2.returncode == 42

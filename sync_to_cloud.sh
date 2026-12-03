@@ -427,12 +427,44 @@ print(f'  company.db: {cdb_size:.1f}MB')
     info "=== 状态查询完成 ==="
 }
 
-# ── Pull Prosperity: 独立按需拉取周频景气库（不阻塞每日 market.db pull） ──
+# ── Pull Prosperity: 独立按需拉取周频景气库（未变化自动跳过，不阻塞每日 market.db pull） ──
 pull_prosperity() {
-    info "=== Pull Prosperity: 拉取周频 prosperity.db ==="
+    info "=== Pull Prosperity: 检查周频 prosperity.db ==="
+    local stamp_file="$LOCAL_DIR/data/.prosperity-pull-stamp"
+    local remote_stamp
+    remote_stamp=$(ssh "$REMOTE_HOST" "python3 - '$REMOTE_DIR/data/prosperity.db' <<'PY'
+import os, sys
+p = sys.argv[1]
+if not os.path.isfile(p):
+    print('MISSING')
+    sys.exit(0)
+st = os.stat(p)
+wal = p + '-wal'
+wst = os.stat(wal) if os.path.isfile(wal) else None
+state_dir = p + '.state'
+state_max = 0
+state_cnt = 0
+if os.path.isdir(state_dir):
+    for root, _, files in os.walk(state_dir):
+        for fn in files:
+            state_cnt += 1
+            m = int(os.stat(os.path.join(root, fn)).st_mtime)
+            if m > state_max:
+                state_max = m
+print(f'{st.st_size}:{int(st.st_mtime)}:{wst.st_size if wst else 0}:{int(wst.st_mtime) if wst else 0}:{state_cnt}:{state_max}')
+PY")
+    if [ "$remote_stamp" = "MISSING" ]; then
+        info "[SKIP] prosperity.db 云端未部署，跳过拉取"
+        return 0
+    fi
+    if [ -f "$LOCAL_DIR/data/prosperity.db" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file" 2>/dev/null)" = "$remote_stamp" ]; then
+        info "[SKIP] prosperity.db 未变化（$remote_stamp），跳过拉取"
+        return 0
+    fi
     "$PYTHON" "$SCRIPT_DIR/scripts/sync_prosperity.py" \
         --host "$REMOTE_HOST" --remote-db "$REMOTE_DIR/data/prosperity.db" \
         --db "$LOCAL_DIR/data/prosperity.db" --lsof "$LSOF"
+    printf '%s\n' "$remote_stamp" > "$stamp_file"
     info "=== Pull Prosperity 完成 ==="
 }
 
