@@ -1,3 +1,5 @@
+> **[ARCHIVED]** 三指数 PE 估值模块已于 2026-10-25 删除，仅个股 FMP forward 与 ETF 成分快照保留。本文档仅留历史参考，勿作为当前实现依据。
+
 # FMP Forward EPS 估值体系 — 设计 Spec
 
 > **状态**: ✅ Boss review round 1–3 + writing-plans technical hardening + plan review round 4/5 完成 → 进入最终审批

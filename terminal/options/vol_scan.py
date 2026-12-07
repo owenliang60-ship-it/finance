@@ -59,6 +59,8 @@ def _exp_key(value: Any) -> str:
 
 
 def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         f = float(value)
     except (TypeError, ValueError):

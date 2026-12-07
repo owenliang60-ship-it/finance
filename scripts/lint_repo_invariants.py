@@ -80,6 +80,13 @@ LOCAL_GUARD_HINTS: Tuple[str, ...] = (
     "allow_local", "require_cloud_env", "chain_dir", "no_chain",
 )
 
+# L-13 & L-14 constants (derived empirically from 18-run blinded ablation)
+ROOT_CLAUDE_MAX_BYTES = 2000
+HOST_PATH_RX = re.compile(r"/Users/[A-Za-z0-9_.-]+/")
+WORKFLOW_DUP_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"git\s+worktree", re.IGNORECASE),
+)
+
 # Paths starting with these repo prefixes inside backticks are validated by L-01
 DOC_PATH_PREFIXES: Tuple[str, ...] = (
     "src/", "terminal/", "scripts/", "knowledge/", "portfolio/",
@@ -495,16 +502,62 @@ def check_gates_fail_closed(root: Path, gate_paths: Sequence[str] = GATE_MODULES
     return violations
 
 
+# ---------------------------------------------------------------------------
+# L-13: Forbid hardcoded host paths (/Users/<name>/) in root docs (prevents sandbox leaks)
+# ---------------------------------------------------------------------------
+
+def check_no_host_path_in_root_docs(root: Path, doc_relpaths: Sequence[str] = ("CLAUDE.md", "README.md")) -> List[Violation]:
+    violations: List[Violation] = []
+    for rel in doc_relpaths:
+        p = root / rel
+        if not p.exists():
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if HOST_PATH_RX.search(line):
+                violations.append(Violation(
+                    "L-13", rel, lineno,
+                    "Hardcoded host path `/Users/.../` forbidden in root repo doc (causes sandbox leak)"
+                ))
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# L-14: Keep root CLAUDE.md within empirically validated budget & free of workflow duplication
+# ---------------------------------------------------------------------------
+
+def check_root_claude_budget(root: Path, max_bytes: int = ROOT_CLAUDE_MAX_BYTES) -> List[Violation]:
+    violations: List[Violation] = []
+    p = root / "CLAUDE.md"
+    if not p.exists():
+        return violations
+    sz = p.stat().st_size
+    if sz > max_bytes:
+        violations.append(Violation(
+            "L-14", "CLAUDE.md", 0,
+            f"CLAUDE.md is {sz} B (> {max_bytes} B empirical ablation budget); move rules to lints/tests or on-demand skills"
+        ))
+    for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        for pat in WORKFLOW_DUP_PATTERNS:
+            if pat.search(line):
+                violations.append(Violation(
+                    "L-14", "CLAUDE.md", lineno,
+                    "Do not duplicate `git worktree` workflow prose in repo CLAUDE.md (enforced by outer runner; breaks isolated sandboxes)"
+                ))
+    return violations
+
+
 def run_all(
     root: Path = DEFAULT_ROOT,
     *,
-    check_docs: bool = False,
+    check_docs: bool = True,
     check_skill_sync: bool = False,
     check_root_fs: bool = True,
 ) -> List[Violation]:
     violations: List[Violation] = []
     if check_docs:
         violations.extend(check_doc_references(root))
+        violations.extend(check_no_host_path_in_root_docs(root))
+        violations.extend(check_root_claude_budget(root))
     violations.extend(check_sheets_readonly(root))
     violations.extend(check_no_market_db_vacuum(root))
     violations.extend(check_wal_safe_backup(root))
@@ -522,7 +575,8 @@ def run_all(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Check Finance repository invariants (zero external deps).")
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Repository root to inspect")
-    parser.add_argument("--check-docs", action="store_true", help="Also verify L-01 active doc path/symbol references")
+    parser.add_argument("--check-docs", action="store_true", default=True, help="Verify L-01/L-13/L-14 doc invariants (default: on)")
+    parser.add_argument("--no-docs", action="store_true", help="Skip L-01/L-13/L-14 doc checks")
     parser.add_argument("--check-skill-sync", action="store_true", help="Also verify L-10 docs/skills vs ~/.claude/skills parity")
     parser.add_argument("--no-root-fs", action="store_true", help="Skip filesystem check for root shell market.db/company.db")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -530,7 +584,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     violations = run_all(
         args.root.resolve(),
-        check_docs=args.check_docs,
+        check_docs=not args.no_docs,
         check_skill_sync=args.check_skill_sync,
         check_root_fs=not args.no_root_fs,
     )

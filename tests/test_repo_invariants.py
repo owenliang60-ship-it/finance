@@ -25,8 +25,8 @@ EXPECTED_PROSPERITY_CODE_VERSION = "4c9da30bd5001102"
 # Live repository invariants
 # ---------------------------------------------------------------------------
 
-def test_live_repo_code_invariants_pass():
-    violations = linter.run_all(REPO_ROOT, check_docs=False, check_skill_sync=False)
+def test_live_repo_invariants_and_docs_pass():
+    violations = linter.run_all(REPO_ROOT, check_docs=True, check_skill_sync=False)
     assert violations == [], f"Unexpected repo invariant violations: {violations}"
 
 
@@ -191,3 +191,35 @@ def test_l11_catches_fails_open_patterns_in_gate(tmp_path: Path):
     vs = linter.check_gates_fail_closed(tmp_path, ("gate.py",))
     assert len(vs) == 2
     assert all(v.rule == "L-11" for v in vs)
+
+
+def test_l13_catches_host_path_leak_in_root_docs(tmp_path: Path):
+    (tmp_path / "CLAUDE.md").write_text("Read /Users/owen/.claude/memory/MEMORY.md\n", encoding="utf-8")
+    vs = linter.check_no_host_path_in_root_docs(tmp_path)
+    assert len(vs) == 1 and vs[0].rule == "L-13"
+
+
+def test_l14_catches_claude_md_bloat_and_worktree_prose(tmp_path: Path):
+    (tmp_path / "CLAUDE.md").write_text(("x" * 2100) + "\nAlways use git worktree for edits.\n", encoding="utf-8")
+    vs = linter.check_root_claude_budget(tmp_path, max_bytes=2000)
+    assert len(vs) == 2 and all(v.rule == "L-14" for v in vs)
+
+
+def test_recurring_failure_vol_scan_num_rejects_bool():
+    from terminal.options import vol_scan as vs
+    assert vs._num(True) is None
+    assert vs._num(False) is None
+    assert vs._num(float("nan")) is None
+    assert vs._num(0.25) == pytest.approx(0.25)
+
+
+def test_recurring_failure_data_health_unknown_fails_closed():
+    from src.data.data_health import CheckResult, HealthReport
+    res = CheckResult("split_guard", "UNKNOWN", "missing table fmp_stock_splits")
+    assert "[??]" in str(res)
+    rpt = HealthReport()
+    rpt.add(CheckResult("ok_check", "PASS", "clean"))
+    assert rpt.level == "PASS"
+    rpt.add(res)
+    assert rpt.level == "WARN"
+    assert "UNKNOWN" in res.status and "missing table" in rpt.summary()

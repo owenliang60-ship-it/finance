@@ -1,3 +1,5 @@
+> **[ARCHIVED]** Concept Registry 已于 2026-11-28 M7（4dfdc448）整体退役并由 `terminal/theme_baskets.py` 替代。本文档仅留历史参考，勿作为当前实现依据。
+
 # Concept Taxonomy v2 — Design Spec
 
 **Date**: 2026-05-13

@@ -64,11 +64,11 @@ THEME_SYNC_STALE_DAYS = 14
 @dataclass
 class CheckResult:
     name: str
-    status: str  # "PASS", "WARN", "FAIL"
+    status: str  # "PASS", "WARN", "FAIL", "UNKNOWN"
     detail: str
 
     def __str__(self):
-        icon = {"PASS": "OK", "WARN": "!!", "FAIL": "XX"}[self.status]
+        icon = {"PASS": "OK", "WARN": "!!", "FAIL": "XX", "UNKNOWN": "??"}.get(self.status, "??")
         return f"[{icon}] {self.name}: {self.detail}"
 
 
@@ -79,10 +79,10 @@ class HealthReport:
 
     def add(self, result: CheckResult):
         self.checks.append(result)
-        # Escalate overall level
+        # Escalate overall level (UNKNOWN fails-closed to WARN, never silent PASS)
         if result.status == "FAIL":
             self.level = "FAIL"
-        elif result.status == "WARN" and self.level != "FAIL":
+        elif result.status in ("WARN", "UNKNOWN") and self.level != "FAIL":
             self.level = "WARN"
 
     def summary(self) -> str:
