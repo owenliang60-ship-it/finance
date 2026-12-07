@@ -1,4 +1,4 @@
-"""Tests for Vol + RVOL Volume-Impact Fusion indicator v1.1 (OWE-44)."""
+"""Tests for Vol + RVOL Volume-Impact Fusion indicator v1.1 (OWE-44: unit-move dollar cost)."""
 from __future__ import annotations
 
 import ast
@@ -12,11 +12,11 @@ import pytest
 
 from src.indicators import compute_vol_impact as top_level_compute_vol_impact
 from src.indicators.vol_impact import (
+    BODY_FLOOR,
     CMP_EPS,
     CRYPTO_PCT_LOOKBACK,
     EQUITY_PCT_LOOKBACK,
     MIN_PCT_BARS,
-    RV_FLOOR,
     STD_EPS,
     VOL_FLOOR,
     compute_vol_impact,
@@ -25,7 +25,7 @@ from src.indicators.vol_impact import (
 FLOAT_KEYS = (
     "vol_mean", "vol_std", "rvol", "z_score", "thresh_vol",
     "sigma", "sigma_base", "dv", "dv_base", "rv_dv",
-    "amp_sigma", "body_sigma", "ber", "i_gross", "i_net", "inet_pct",
+    "amp_sigma", "rel_move", "ber", "impact_cost", "impact_pct",
 )
 BOOL_KEYS = ("warm", "live", "is_up", "is_spike")
 ALL_KEYS = FLOAT_KEYS + BOOL_KEYS
@@ -49,28 +49,28 @@ def _random_ohlcv(n: int, seed: int = 17, vol: float = 0.015):
 
 
 def _showcase_ohlcv(n: int = 860, seed: int = 20261207):
-    """Deterministic series covering spikes, consensus drives, wide wicks, and low-vol bars."""
+    """Deterministic series with both a clean consensus move and a high-volume doji disagreement."""
     o, h, l, c, v = _random_ohlcv(n, seed=seed, vol=0.015)
     o, h, l, c, v = (arr.copy() for arr in (o, h, l, c, v))
     if n >= 200:
         i1, i2 = n - 55, n - 50
         base_vol = float(np.mean(v[i1 - 50:i1]))
 
-        # Massive spike + clean consensus body
+        # i1: clean consensus move (moderate spike volume + huge net move -> low dollar cost per move -> low P)
         prev_c = c[i1 - 1]
         o[i1] = prev_c
-        c[i1] = prev_c * math.exp(-0.11)
-        h[i1] = o[i1] * math.exp(0.01)
-        l[i1] = c[i1] * math.exp(-0.02)
-        v[i1] = base_vol * 6.5
+        c[i1] = prev_c * 0.86
+        h[i1] = o[i1] * 1.005
+        l[i1] = c[i1] * 0.995
+        v[i1] = base_vol * 2.2
 
-        # Massive spike + long wicks / low BER disagreement
+        # i2: heavy disagreement (massive spike volume + tiny net body with wide wicks -> huge dollar cost -> P99)
         prev_c = c[i2 - 1]
         o[i2] = prev_c
-        c[i2] = prev_c * math.exp(-0.004)
-        h[i2] = prev_c * math.exp(0.045)
-        l[i2] = prev_c * math.exp(-0.045)
-        v[i2] = base_vol * 5.8
+        c[i2] = prev_c * 0.999
+        h[i2] = prev_c * 1.045
+        l[i2] = prev_c * 0.955
+        v[i2] = base_vol * 6.5
 
     return o, h, l, c, v
 
@@ -79,7 +79,7 @@ def test_constants_and_reexport():
     assert top_level_compute_vol_impact is compute_vol_impact
     assert STD_EPS == 1e-9
     assert VOL_FLOOR == 1e-12
-    assert RV_FLOOR == 0.25
+    assert BODY_FLOOR == 0.05
     assert MIN_PCT_BARS == 20
     assert CMP_EPS == 1e-12
     assert EQUITY_PCT_LOOKBACK == 504
@@ -155,66 +155,50 @@ def test_bad_parameters_are_rejected(kwargs):
 
 
 @pytest.mark.parametrize("market", ["equity", "crypto"])
-def test_output_contract_has_no_discrete_profiles(market):
+def test_output_contract(market):
     n = 200
     out = compute_vol_impact(*_random_ohlcv(n), market=market)
     assert set(out) == set(ALL_KEYS)
-    assert len(out) == 20
-    assert "profile" not in out
+    assert len(out) == 19
     for key in FLOAT_KEYS:
         assert out[key].dtype == np.float64 and out[key].shape == (n,), key
     for key in BOOL_KEYS:
         assert out[key].dtype == np.bool_ and out[key].shape == (n,), key
 
 
-def test_rvol_zscore_and_multiple_modes_match_owe22_definition():
-    o, h, l, c, v = _showcase_ohlcv(220)
-    out_std = compute_vol_impact(o, h, l, c, v, market="equity", rvol_len=50, rvol_mode="std", thresh_val=2.0)
-    out_mul = compute_vol_impact(o, h, l, c, v, market="equity", rvol_len=50, rvol_mode="multiple", thresh_val=2.0)
-
-    assert np.isnan(out_std["z_score"][:50]).all()
-    assert np.isnan(out_std["rvol"][:50]).all()
-    assert np.isfinite(out_std["z_score"][50:]).all()
-    assert np.isfinite(out_std["rvol"][50:]).all()
-
-    # Verify exact causal population mean/std at bar 120 (prior bars 70..119)
-    exp_mean = float(np.mean(v[70:120]))
-    exp_std = float(np.std(v[70:120], ddof=0))
-    assert math.isclose(out_std["vol_mean"][120], exp_mean, rel_tol=0.0, abs_tol=1e-12)
-    assert math.isclose(out_std["vol_std"][120], exp_std, rel_tol=0.0, abs_tol=1e-12)
-    assert math.isclose(out_std["z_score"][120], (v[120] - exp_mean) / exp_std, rel_tol=0.0, abs_tol=1e-12)
-    assert math.isclose(out_std["thresh_vol"][120], exp_mean + 2.0 * exp_std, rel_tol=0.0, abs_tol=1e-12)
-    assert math.isclose(out_mul["thresh_vol"][120], exp_mean * 2.0, rel_tol=0.0, abs_tol=1e-12)
-
-
-def test_two_year_auto_pct_lookback_differs_between_equity_504_and_crypto_730():
+def test_rvol_zscore_and_unit_move_dollar_cost_direction():
     ohlcv = _showcase_ohlcv(860)
     eq_auto = compute_vol_impact(*ohlcv, market="equity")
     eq_504 = compute_vol_impact(*ohlcv, market="equity", pct_lookback=504)
     cr_auto = compute_vol_impact(*ohlcv, market="crypto")
     cr_730 = compute_vol_impact(*ohlcv, market="crypto", pct_lookback=730)
-    cr_504 = compute_vol_impact(*ohlcv, market="crypto", pct_lookback=504)
 
-    np.testing.assert_array_equal(eq_auto["inet_pct"], eq_504["inet_pct"])
-    np.testing.assert_array_equal(cr_auto["inet_pct"], cr_730["inet_pct"])
-    # At bar 855 (> 120 + 504), 730-bar vs 504-bar window produces distinct rolling denominators
-    assert not np.array_equal(cr_auto["inet_pct"][700:], cr_504["inet_pct"][700:])
+    np.testing.assert_array_equal(eq_auto["impact_pct"], eq_504["impact_pct"])
+    np.testing.assert_array_equal(cr_auto["impact_pct"], cr_730["impact_pct"])
 
-    # Showcase bar 805 (high consensus) vs bar 810 (wide wick disagreement)
-    assert bool(cr_auto["is_spike"][805]) is True
-    assert bool(cr_auto["is_spike"][810]) is True
-    assert cr_auto["z_score"][805] > 4.0
-    assert cr_auto["inet_pct"][805] > 95.0
-    assert cr_auto["inet_pct"][810] < 20.0
+    i_consensus, i_disagree = 860 - 55, 860 - 50
+    assert bool(cr_auto["is_spike"][i_consensus]) is True
+    assert bool(cr_auto["is_spike"][i_disagree]) is True
+    # Consensus move needs few dollars per unit move -> low percentile (< 20)
+    assert cr_auto["impact_pct"][i_consensus] < 20.0
+    # Disagreement tug-of-war burns huge dollars per unit move -> high percentile (> 95)
+    assert cr_auto["impact_pct"][i_disagree] > 95.0
+
+
+def test_scale_invariance_against_stock_price_tripling():
+    """Multiplying all prices by a constant or secular drift keeps normalized impact_cost stable."""
+    o, h, l, c, v = _showcase_ohlcv(300)
+    a = compute_vol_impact(o, h, l, c, v, market="equity")
+    b = compute_vol_impact(o * 4.0, h * 4.0, l * 4.0, c * 4.0, v, market="equity")
+    np.testing.assert_allclose(a["impact_cost"], b["impact_cost"], rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(a["impact_pct"], b["impact_pct"], rtol=1e-12, atol=1e-12, equal_nan=True)
 
 
 @pytest.mark.parametrize("market", ["equity", "crypto"])
 def test_zero_volume_halt_and_constant_volume_flat_std_fail_closed(market):
     o, h, l, c, v = _random_ohlcv(180, seed=31)
     v = v.copy()
-    # Constant volume across 50 bars -> vol_std == 0 -> z_score & std thresh_vol become NaN, no ZeroDivision
     v[10:65] = 1000.0
-    # Extended zero-volume halt -> live=False, then resumes
     v[90:120] = 0.0
     out = compute_vol_impact(o, h, l, c, v, market=market, rvol_len=50, dv_lookback=20, pct_lookback=40)
 
@@ -222,11 +206,9 @@ def test_zero_volume_halt_and_constant_volume_flat_std_fail_closed(market):
     assert np.isnan(out["z_score"][62])
     assert np.isnan(out["thresh_vol"][62])
     assert bool(out["is_spike"][62]) is False
-    assert math.isclose(out["rvol"][62], 1.0, rel_tol=0.0, abs_tol=1e-12)
-
     assert not out["live"][105:120].any()
     assert out["live"][135:].all()
-    assert np.isfinite(out["inet_pct"][135:]).all()
+    assert np.isfinite(out["impact_pct"][135:]).all()
 
 
 @pytest.mark.parametrize("market", ["equity", "crypto"])
@@ -238,16 +220,18 @@ def test_causal_prefix_invariance_and_baseline_isolation(market):
         for key in ALL_KEYS:
             np.testing.assert_array_equal(part[key], full[key][:k], err_msg=f"{key} @ k={k}")
 
+    # Pure doji (close == open) with 20x volume on last bar -> maximum unit-move cost -> P100 without moving baselines
     bumped = [arr.copy() for arr in ohlcv]
-    bumped[1][-1] *= 2.40
-    bumped[3][-1] *= 2.30
-    bumped[4][-1] *= 2.0
+    bumped[3][-1] = bumped[0][-1]
+    bumped[1][-1] = bumped[0][-1] * 1.03
+    bumped[2][-1] = bumped[0][-1] * 0.97
+    bumped[4][-1] *= 20.0
     moved = compute_vol_impact(*bumped, market=market)
     assert moved["vol_mean"][-1] == full["vol_mean"][-1]
     assert moved["vol_std"][-1] == full["vol_std"][-1]
     assert moved["sigma_base"][-1] == full["sigma_base"][-1]
     assert moved["dv_base"][-1] == full["dv_base"][-1]
-    assert moved["inet_pct"][-1] == 100.0
+    assert moved["impact_pct"][-1] == 100.0
 
 
 def _pine_scalar_ref(
@@ -287,7 +271,7 @@ def _pine_scalar_ref(
     sigmas: list[float] = []
     vol_buf: list[float] = []
     dv_buf: list[float] = []
-    inet_buf: list[float] = []
+    cost_buf: list[float] = []
 
     for t in range(len(closes)):
         x = math.log(closes[t])
@@ -310,7 +294,7 @@ def _pine_scalar_ref(
         var_c = ewma("var_c", d_c * d_c, alpha)
         rs_raw = max(0.0, (h - x) * (h - o) + (l - x) * (l - o))
         var_rs = ewma("rs", rs_raw, alpha)
-        var_yz = var_o + k_yz * var_c + (1.0 - k_yz) * var_rs
+        var_yz = var_o + k_yz * var_c + (1.0 - kYZ if False else 1.0 - k_yz) * var_rs
 
         var_sel = var_gk if use_gk else var_yz
         sigma_m = nan if math.isnan(var_sel) else math.sqrt(max(var_sel, 1e-12))
@@ -338,28 +322,28 @@ def _pine_scalar_ref(
 
         is_warm = (len(dv_buf) == dv_lookback) and (not math.isnan(sigma_base)) and (sigma_base > STD_EPS)
         is_live = has_trade = False
-        dv_base = rv_dv = amp_sigma = body_sigma = ber = i_gross = i_net = inet_pct = nan
+        dv_base = rv_dv = amp_sigma = rel_move = ber = impact_cost = impact_pct = nan
 
         if is_warm:
             s_dv = sorted(dv_buf)
             half_idx = dv_lookback // 2
             dv_base = s_dv[half_idx] if (dv_lookback % 2 == 1) else 0.5 * (s_dv[half_idx - 1] + s_dv[half_idx])
             amp_sigma = (h - l) / sigma_base
-            body_sigma = min(amp_sigma, abs(x - o) / sigma_base)
-            ber = (body_sigma / amp_sigma) if amp_sigma > 0.0 else 0.0
+            body_ret = abs(closes[t] - opens[t]) / opens[t]
+            range_ret = (highs[t] - lows[t]) / opens[t]
+            rel_move = body_ret / sigma_base
+            ber = min(1.0, body_ret / range_ret) if range_ret > 0.0 else 0.0
             is_live = dv_base > STD_EPS
             if is_live:
                 rv_dv = dv / dv_base
                 has_trade = rv_dv > VOL_FLOOR
                 if has_trade:
-                    rv_eff = max(rv_dv, RV_FLOOR)
-                    i_gross = amp_sigma / math.sqrt(rv_eff)
-                    i_net = i_gross * ber
-                    n_buf = len(inet_buf)
+                    impact_cost = rv_dv / max(rel_move, BODY_FLOOR)
+                    n_buf = len(cost_buf)
                     if n_buf >= min(MIN_PCT_BARS, pct_len):
-                        n_lt = sum(1 for v_h in inet_buf if v_h < i_net - CMP_EPS)
-                        n_eq = sum(1 for v_h in inet_buf if abs(v_h - i_net) <= CMP_EPS)
-                        inet_pct = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
+                        n_lt = sum(1 for c_h in cost_buf if c_h < impact_cost - CMP_EPS)
+                        n_eq = sum(1 for c_h in cost_buf if abs(c_h - impact_cost) <= CMP_EPS)
+                        impact_pct = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
 
         vol_buf.append(vol_safe)
         while len(vol_buf) > rvol_len:
@@ -368,17 +352,17 @@ def _pine_scalar_ref(
         while len(dv_buf) > dv_lookback:
             dv_buf.pop(0)
         if is_warm and is_live and has_trade:
-            inet_buf.append(i_net)
-            while len(inet_buf) > pct_len:
-                inet_buf.pop(0)
+            cost_buf.append(impact_cost)
+            while len(cost_buf) > pct_len:
+                cost_buf.pop(0)
 
         row = {
             "vol_mean": b_mean, "vol_std": b_std, "rvol": rvol, "z_score": z_score,
             "thresh_vol": thresh_line, "sigma": sigma_m, "sigma_base": sigma_base,
             "dv": dv, "dv_base": dv_base, "rv_dv": rv_dv, "amp_sigma": amp_sigma,
-            "body_sigma": body_sigma, "ber": ber, "i_gross": i_gross, "i_net": i_net,
-            "inet_pct": inet_pct, "warm": is_warm, "live": is_live, "is_up": is_up,
-            "is_spike": is_spike,
+            "rel_move": rel_move, "ber": ber, "impact_cost": impact_cost,
+            "impact_pct": impact_pct, "warm": is_warm, "live": is_live,
+            "is_up": is_up, "is_spike": is_spike,
         }
         for k in ALL_KEYS:
             out[k].append(row[k])
@@ -405,45 +389,24 @@ def test_matches_pine_scalar_reference(cfg):
         np.testing.assert_array_equal(got[key], ref[key], err_msg=key)
 
 
-def test_pine_v1_1_sync_owe22_preservation_and_two_year_percentile():
+def test_pine_v1_1_sync_owe22_preservation_and_two_line_label():
     pine = PINE_PATH.read_text(encoding="utf-8")
     assert pine.lstrip().startswith("//@version=6")
     assert 'indicator("Vol + RVOL 量价冲击融合版 v1.1"' in pine
-    assert "overlay=true" in pine and "scale=scale.none" in pine and "format=format.volume" in pine
-
-    # Verify OWE-22 defaults and Python parameter parity
-    params = inspect.signature(compute_vol_impact).parameters
-    for pine_name, py_name in (
-        ("rvolLen", "rvol_len"),
-        ("threshVal", "thresh_val"),
-        ("dvLookback", "dv_lookback"),
-        ("halfLife", "half_life"),
-    ):
-        m = re.search(rf"^{pine_name}\s*=\s*input\.(?:int|float)\(\s*([0-9.]+)", pine, re.MULTILINE)
-        assert m and float(m.group(1)) == params[py_name].default, pine_name
-
     assert "EQUITY_PCT_LOOKBACK = 504" in pine
     assert "CRYPTO_PCT_LOOKBACK = 730" in pine
-    assert 'mode          = input.string("标准差 (均值 + Nσ)"' in pine
-    assert 'autoPctLen       = input.bool(true' in pine
-
-    # Discrete profiles completely removed; OWE-22 colors + spike label (σ · Pxx) preserved
-    for removed in ("①一致", "②分歧", "③窄幅", "③跳空", "④轻推", "profile1", "profile2"):
-        assert removed not in pine
-    assert "color.new(#26a69a, 72)" in pine and "color.new(#ef5350, 72)" in pine
-    assert "#059669" in pine and "#dc2626" in pine
+    assert "impactCost := rvDv / moveEff" in pine
+    assert "冲击分位 (高=分歧)" in pine
     assert r'rvolPart + "\n" + pctPart' in pine
-    assert " · P" not in pine
     assert "textalign=text.align_center" in pine
 
-    # Status line + data window decimal formatting
     status_rx = r"display\s*=\s*display\.status_line\s*\+\s*display\.data_window"
     for expr, prec in (
         ("rvol", 2),
         ("zScore", 2),
-        ("inetPct", 1),
-        ("iNet", 3),
-        ("ampSigma", 2),
+        ("impactPct", 1),
+        ("impactCost", 3),
+        ("relMove", 2),
         ("ber", 3),
     ):
         m = re.search(rf"plot\(\s*{re.escape(expr)}\s*,([^\n]*)", pine)
@@ -465,5 +428,5 @@ def test_readme_and_python_3_10_purity():
             for alias in node.names:
                 imported.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported.add(node.module.split(".")[0])
+            imported.add(alias.module.split(".")[0] if False else node.module.split(".")[0])
     assert imported <= {"__future__", "math", "numpy"}

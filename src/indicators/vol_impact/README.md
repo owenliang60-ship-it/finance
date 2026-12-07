@@ -1,39 +1,29 @@
 # Vol + RVOL 量价冲击融合指标（v1.1）
 
-v1.1 完整保留原版 `Vol + RVOL 放量融合版`（`OWE-22`）的全部参数、红绿放量配色、放量阈值线与柱顶标准差数字（如 `6.1σ`），取消离散五类标签，直接叠加**零前视两年净冲击历史分位数 `Pxx`**（美股默认 `504` 根交易日 / 加密默认 `730` 根自然日，可手调），在放量柱顶采用**上下双行窄排**输出（上行 `6.1σ`，下行 `P99`；分位越高代表越一致推动，分位越低代表越分歧换手）。
+v1.1 完整保留原版 `Vol + RVOL 放量融合版`（`OWE-22`）的全部参数、红绿放量配色、放量阈值线与柱顶标准差数字（如 `6.1σ`），并叠加**零前视两年「单位波动耗资分位 `Pxx`」**（美股默认 `504` 根交易日 / 加密默认 `730` 根自然日，可手调），在放量柱顶**上下双行居中**输出（上行 `6.1σ`，下行 `Pxx`）。
 
+- **方向定义（直观易记）**：
+  - **分位数越高（如 `P90 ~ P99`）= 推动 1 单位净涨跌幅烧掉的美元极多 = 越「分歧」**（多空激烈互砍、挂单墙极厚，砸大钱也推不动净涨跌）；
+  - **分位数越低（如 `P01 ~ P15`）= 推动 1 单位净涨跌幅花的美元极少 = 越「一致」**（对手盘真空，一点钱就拉飞或砸穿）。
 - Python 实现：`src/indicators/vol_impact/__init__.py`（仅依赖 `math` + `numpy`，零 I/O，零 pandas，兼容 Python 3.10）
 - TradingView 实现：同目录 `vol_impact_v1.pine`（Pine v6，主图底部 22% 叠加 `overlay=true, scale=scale.none`）
-- 双端一致性：独立纯 `math` 标量参考与 TradingView 官方 Pine v6 引擎实跑闭合 K 线双端误差为 `0`。
 
 ## 1. 核心计算逻辑与三个回看窗口（全部只取截至上一根收盘 K 线）
 
 1. **RVOL 标准差异动检测（原版 `rvol_len = 50` 根不变）**：
    - 取前 50 根成交量均值 `vol_mean` 与总体标准差 `vol_std`；
    - `rvol = volume / vol_mean`，`z_score = (volume - vol_mean) / vol_std`；
-   - 默认按 `标准差 (均值 + 2.0σ)` 判定放量异动 `is_spike`（可切换 `RVOL 倍数` 口径）。
-2. **波动率标准化振幅与净实体（半衰期 `half_life = 25.0` 根 EWMA）**：
-   - `equity` 用 Yang-Zhang（含隔夜跳空方差），`crypto` 用 Garman-Klass 24h；当根基准取 `sigma_base = sigma[t-1]`；
-   - `amp_sigma = (ln H - ln L) / sigma_base`，`body_sigma = min(amp_sigma, |ln C - ln O| / sigma_base)`，`ber = body_sigma / amp_sigma`。
-3. **平方根净冲击与两年历史分位（成交额中位数 `dv_lookback = 120` 根 + 分位池 `pct_lookback` 两年）**：
-   - `rv_dv = dv / median(过去 120 根 dv)`，`rv_eff = max(rv_dv, 0.25)`；
-   - `i_gross = amp_sigma / sqrt(rv_eff)`，`i_net = i_gross * ber = body_sigma / sqrt(rv_eff)`；
-   - **两年分位 `inet_pct`**：将当根 `i_net` 放入过去最多 `pct_lookback` 根（`equity` 自动 `504` 根 / `crypto` 自动 `730` 根，满 20 根有效 K 线起算）中排百分位（`P90+` 为极端一致推动，`P15-` 为极端分歧拉锯）。
+   - 默认按 `标准差 (均值 + 2.0σ)` 判定放量异动 `is_spike`。
+2. **去市值/股价膨胀的相对成交额与相对净涨跌（零前视基准）**：
+   - **相对成交额倍数 `rv_dv`**：`今日美元成交额 dv ÷ 过去 120 根美元成交额中位数 dv_base`；
+   - **相对净涨跌倍数 `rel_move`**：`(|收盘 - 开盘| / 开盘) ÷ 近期日常波动率 sigma_base`（`sigma_base` 为半衰期 25 根 EWMA：美股 Yang-Zhang / 加密 Garman-Klass，取上一根收盘值）。
+3. **单位波动耗资比与两年历史分位（`pct_lookback`：美股自动 `504` 根 / 加密自动 `730` 根）**：
+   - **`impact_cost = rv_dv / max(rel_move, 0.05)`**（即：推动 1 倍日常净涨跌，花了平时几倍的美元成交额；`0.05` 托底防止十字星 `Close == Open` 除以 0，同时让巨量十字星排进 `P99` 强分歧，而低量十字星不会挤占高分位）；
+   - **两年分位 `impact_pct`**：将当根 `impact_cost` 放入过去最多 `pct_lookback` 根有效 K 线中排百分位（满 20 根起算）。
 
-## 2. 参数与返回字典契约
+## 2. 返回字典契约（共 19 键）
 
-| Python 参数 | Pine 输入 | 默认值 | 说明 |
-|---|---|---|---|
-| `market` | `volMode`（Auto 按 `syminfo.type`） | 必填 | `"equity"` 或 `"crypto"` |
-| `rvol_len` | `rvolLen` | `50` | 整数 `>= 5`，原版成交量均值/标准差窗口 |
-| `rvol_mode` | `mode` | `"std"` | `"std"`（均值 + Nσ）或 `"multiple"`（Vol / 均量） |
-| `thresh_val` | `threshVal` | `2.0` | 实数 `> 0`，放量触发阈值（σ 或倍数） |
-| `dv_lookback` | `dvLookback` | `120` | 整数 `>= 20`，成交额中位数窗口 |
-| `pct_lookback` | `autoPctLen` / `pctLookbackInput` | `None`（自动 `504`/`730`） | `None` 按市场自动取两年（美股 `504` / 加密 `730`），或传整数 `>= 20` |
-| `half_life` | `halfLife` | `25.0` | 实数 `> 0`，波动率尺子半衰期 |
-
-返回字典共 **20 键**（等长 1D `ndarray`）：
-- `np.float64` (16)：`vol_mean`, `vol_std`, `rvol`, `z_score`, `thresh_vol`, `sigma`, `sigma_base`, `dv`, `dv_base`, `rv_dv`, `amp_sigma`, `body_sigma`, `ber`, `i_gross`, `i_net`, `inet_pct`
+- `np.float64` (15)：`vol_mean`, `vol_std`, `rvol`, `z_score`, `thresh_vol`, `sigma`, `sigma_base`, `dv`, `dv_base`, `rv_dv`, `amp_sigma`, `rel_move`, `ber`, `impact_cost`, `impact_pct`
 - `np.bool_` (4)：`warm`, `live`, `is_up`, `is_spike`
 
 ## 3. Python 调用示例
@@ -42,5 +32,5 @@ v1.1 完整保留原版 `Vol + RVOL 放量融合版`（`OWE-22`）的全部参�
 from src.indicators import compute_vol_impact
 
 out = compute_vol_impact(opens, highs, lows, closes, volumes, market="equity")
-print(out["z_score"][-1], out["inet_pct"][-1])
+print(out["z_score"][-1], out["impact_pct"][-1])
 ```
