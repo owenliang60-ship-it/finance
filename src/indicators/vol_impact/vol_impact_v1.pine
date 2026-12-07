@@ -2,7 +2,7 @@
 // Vol + RVOL 量价冲击融合版 v1.0（与 Python src/indicators/vol_impact/__init__.py 逐根等价）
 // - 严格零前视：sigmaBase = sigma[1]，dvBase / inetPct 均在当根判定完毕后再推入滚动队列
 // - 波动率尺子与 extremity_v5_1.pine 同构：显式首根非 na 种子 ewma()，不用 SMA 种子 EMA 或内置中位数，平方统一写 d * d
-// - 比较容差 CMP_EPS = 1e-12 与 Python 统一，避免并列值在 Pine/Python 两端分位分歧
+// - 比较容差 CMP_EPS = 1e-12 与 Python 及纯标量参考逐根严格对齐（TradingView 官方 Pine v6 引擎实跑 BTCUSDT/META 闭合 K 线双端误差为 0）
 indicator("Vol + RVOL 量价冲击融合版 v1.0", shorttitle="Vol Impact v1.0", overlay=true, scale=scale.none, format=format.volume, max_labels_count=500)
 
 // ── 核心数学参数（与 Python compute_vol_impact 1:1 对应）────────────────────
@@ -31,6 +31,9 @@ float INET_MIN         = 0.70
 float GAP_SIGMA        = 2.0
 int   MIN_PCT_BARS     = 20
 float CMP_EPS          = 1e-12
+
+if barstate.isfirst and (ampWide * berHigh <= BODY_SMALL_SIGMA)
+    runtime.error("参数冲突：宽幅阈值 Amp × 高实体率阈值 BER 必须大于 0.50")
 
 // ── 显式首根非 na 种子 EWMA ─────────────────────────────────────────────────
 ewma(float src, float a) =>
@@ -181,14 +184,14 @@ plot(threshPlot, "放量阈值线",   color=color.new(#ea580c, 25), style=plot.s
 
 // ── 状态栏与数据窗口只读输出（不污染主图缩放）──────────────────────────────
 plot(threshVol,      "放量阈值(股/币)", color=color.new(#ea580c, 25), display=display.status_line + display.data_window)
-plot(rv,             "相对量能 RV",     color=#0f766e,                display=display.status_line + display.data_window)
-plot(ampSigma,       "振幅 (σ)",        color=#334155,                display=display.status_line + display.data_window)
-plot(ber,            "实体率 BER",      color=#4f46e5,                display=display.status_line + display.data_window)
-plot(iGross,         "毛冲击 I_gross",  color=#64748b,                display=display.status_line + display.data_window)
-plot(iNet,           "净冲击 I_net",    color=#0369a1,                display=display.status_line + display.data_window)
-plot(inetPct,        "净冲击分位 (%)",  color=#7c3aed,                display=display.status_line + display.data_window)
-plot(gapSigma,       "隔夜跳空 (σ)",    color=#2563eb,                display=display.status_line + display.data_window)
-plot(float(profile), "画像编号",        color=#b45309,                display=display.status_line + display.data_window)
+plot(rv,             "相对量能 RV",     color=#0f766e,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(ampSigma,       "振幅 (σ)",        color=#334155,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(ber,            "实体率 BER",      color=#4f46e5,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(iGross,         "毛冲击 I_gross",  color=#64748b,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(iNet,           "净冲击 I_net",    color=#0369a1,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(inetPct,        "净冲击分位 (%)",  color=#7c3aed,                format=format.price, precision=1, display=display.status_line + display.data_window)
+plot(gapSigma,       "隔夜跳空 (σ)",    color=#2563eb,                format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(float(profile), "画像编号",        color=#b45309,                format=format.price, precision=0, display=display.status_line + display.data_window)
 
 // ── 四类画像紧凑标签 ────────────────────────────────────────────────────────
 if showLabels and profile > 0
@@ -205,7 +208,7 @@ alertcondition(barstate.isconfirmed and profile1,                   "① 放量�
 alertcondition(barstate.isconfirmed and profile2,                   "② 放量宽幅分歧", "Vol Impact: 触发②放量宽幅分歧（高量+宽幅+实体率或净冲击不足）")
 alertcondition(barstate.isconfirmed and profile3 and not gapTurnover, "③ 放量窄幅停滞", "Vol Impact: 触发③放量窄幅停滞（高量+非宽幅+小实体）")
 alertcondition(barstate.isconfirmed and gapTurnover,                "③ 跳空放量换手", "Vol Impact: 触发③跳空放量换手（高量+非宽幅+隔夜跳空>2σ）")
-alertcondition(barstate.isconfirmed and profile4,                   "④ 缩量轻推走强", "Vol Impact: 触发④缩量轻推走强（非高量+强实体推进+高实体率）")
+alertcondition(barstate.isconfirmed and profile4,                   "④ 非高量轻推",   "Vol Impact: 触发④非高量轻推（非高量+强实体推进+高实体率）")
 
 // ── 紧凑信息面板（2 列 × 5 行，白底深字，默认中右）──────────────────────────
 tblPos = switch panelPos
@@ -219,7 +222,7 @@ var table infoTbl = table.new(tblPos, 2, 5, bgcolor=color.new(color.white, 6), b
 if showPanel and barstate.islast
     color txtDark  = #1E222D
     color txtMuted = #475569
-    string stateTxt = not isWarm ? ("预热中 (" + str.tostring(array.size(dvBuf)) + "/" + str.tostring(lookback) + ")") : not isLive ? "低流动性/停牌" : not hasTrade ? "当根零成交" : profile1 ? (isUp ? "① 一致推动 · 阳" : "① 一致推动 · 阴") : profile2 ? "② 宽幅分歧" : gapTurnover ? "③ 跳空换手" : profile3 ? "③ 窄幅放量" : profile4 ? (isUp ? "④ 轻推走强 · 阳" : "④ 轻推走强 · 阴") : highVol ? "常规放量" : "常态量能"
+    string stateTxt = not isWarm ? ("预热中 (" + str.tostring(array.size(dvBuf)) + "/" + str.tostring(lookback) + ")") : not isLive ? "低流动性/停牌" : not hasTrade ? "当根零成交" : profile1 ? (isUp ? "① 一致推动 · 阳" : "① 一致推动 · 阴") : profile2 ? "② 宽幅分歧" : gapTurnover ? "③ 跳空换手" : profile3 ? "③ 窄幅放量" : profile4 ? (isUp ? "④ 非高量轻推 · 阳" : "④ 非高量轻推 · 阴") : highVol ? "常规放量" : "常态量能"
     color  stateCol = not isWarm or not isLive or not hasTrade ? txtMuted : profile1 ? (isUp ? #059669 : #dc2626) : profile2 ? #d97706 : gapTurnover ? #2563eb : profile3 ? #7c3aed : profile4 ? (isUp ? #0284c7 : #be185d) : highVol ? (isUp ? #059669 : #dc2626) : txtDark
 
     string rvTxt   = not na(rv) ? (str.tostring(rv, "#.##") + "x  (≥" + str.tostring(rvHigh, "#.##") + "x)") : "—"

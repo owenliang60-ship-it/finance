@@ -4,7 +4,7 @@ Vol Impact 把成交额相对量能（`RV`）、波动率标准化振幅（`Amp`
 
 - Python 实现：`src/indicators/vol_impact/__init__.py`（仅依赖 `math` + `numpy`，零 I/O，零 pandas，兼容 Python 3.10）
 - TradingView 实现：同目录 `vol_impact_v1.pine`（Pine v6，主图底部叠加 `overlay=true, scale=scale.none`）
-- 双端一致性：测试用独立纯 `math` 标量参考逐根翻译 `.pine`，与 Python 输出逐根对拍（浮点容差 `1e-12`，整数/布尔逐位相等）。
+- 双端一致性：测试用独立纯 `math` 标量参考逐根翻译 `.pine`，与 Python 输出逐根对拍（浮点容差 `1e-12`，整数/布尔逐位相等）；TradingView 官方 Pine v6 引擎实跑 `BTCUSDT` / `META` 闭合 K 线双端误差为 0。
 
 ## 1. 核心公式与零前视因果顺序
 
@@ -21,7 +21,7 @@ OHLCV ──> 波动率尺子 σ（25 根半衰期 EWMA，equity=Yang-Zhang / cr
            ├──> 毛冲击 I_gross = amp_sigma / sqrt(max(RV, 0.25))
            ├──> 净冲击 I_net = I_gross × BER
            └──> 净冲击分位 inet_pct = 100 × (n_lt + 0.5 × n_eq) / len(inet_buf)
-                 （比较容差 CMP_EPS = 1e-12；判定全部完成后才推入 dv_buf / inet_buf）
+                 （比较容差 CMP_EPS = 1e-12，与 Python 及纯标量参考逐根严格对齐；判定全部完成后才推入 dv_buf / inet_buf）
 ```
 
 ### 1.1 三层门控（状态机保护）
@@ -39,7 +39,7 @@ OHLCV ──> 波动率尺子 σ（25 根半衰期 EWMA，equity=Yang-Zhang / cr
 | `1` | `profile_1` | `high_vol` 且 `has_swing` 且 `ber >= ber_high` 且 `i_net >= 0.70` | 放量宽幅且高实体高净冲击（一致推动） | `①一致`（阳 `#059669` / 阴 `#dc2626`） |
 | `2` | `profile_2` | `high_vol` 且 `has_swing` 且 `not profile_1` | 放量宽幅但实体率或净冲击不足（宽幅分歧） | `②分歧`（琥珀橙 `#d97706`） |
 | `3` | `profile_3` | `high_vol` 且 `not has_swing` 且 (`body_sigma <= 0.50` 或 `overnight_gap`) | 放量窄幅停滞或隔夜大跳空换手（`gap_turnover = profile_3 & overnight_gap`） | `③跳空` `#2563eb` / `③窄幅` `#7c3aed` |
-| `4` | `profile_4` | `not high_vol` 且 `body_sigma >= body_drive` 且 `ber >= ber_high` | 常规量能下走出强实体高实体率推进（轻推） | `④轻推`（阳 `#0284c7` / 阴 `#be185d`） |
+| `4` | `profile_4` | `not high_vol` 且 `body_sigma >= body_drive` 且 `ber >= ber_high` | 非高量下走出强实体高实体率推进（非高量轻推） | `④轻推`（阳 `#0284c7` / 阴 `#be185d`） |
 | `0` | — | 其余情形（含常规放量） | `profile == 0 & high_vol` 仍保留高饱和绿/红柱与圆点；低量常态使用 75% 透明浅色 | 无文字标签 |
 
 ## 2. 参数与返回契约

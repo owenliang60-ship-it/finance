@@ -157,6 +157,9 @@ def _bad_ohlcv_cases():
         "inf_vol": (o, h, l, c, np.where(np.arange(10) == 2, np.inf, v)),
         "bool_vol": (o, h, l, c, [True] * 10),
         "bool_close": (o, h, l, [True] * 10, v),
+        "mixed_bool_vol": (o, h, l, c, [1000.0] * 9 + [False]),
+        "complex_close": (o, h, l, np.ones(10, dtype=np.complex128), v),
+        "datetime_close": (o, h, l, np.arange("2026-01-01", "2026-01-11", dtype="datetime64[D]"), v),
     }
     return list(cases.items())
 
@@ -735,9 +738,16 @@ def test_pine_sync_defaults_guards_and_display_rules():
     assert "math.pow(h" not in pine
     assert not re.search(r"math\.pow\([^,]+,\s*2(?:\.0)?\s*\)", pine)
 
-    # Objective terminology only (no subjective accumulation/distribution terms)
+    # Objective terminology only (no subjective accumulation/distribution or misleading Profile 4 wording)
     assert "吸筹" not in pine
     assert "派发" not in pine
+    assert "缩量轻推" not in pine
+    assert "轻推走强" not in pine
+    assert "④ 非高量轻推" in pine
+
+    # Parameter product conflict guard aligned with Python (ampWide * berHigh <= BODY_SMALL_SIGMA)
+    assert "ampWide * berHigh <= BODY_SMALL_SIGMA" in pine
+    assert "runtime.error(" in pine
 
     # CMP_EPS parity constant in Pine
     assert "CMP_EPS" in pine and "1e-12" in pine
@@ -755,11 +765,30 @@ def test_pine_sync_defaults_guards_and_display_rules():
     assert "ceilBase * 1.35" in pine
     assert "plot.style_linebr" in pine
 
-    # Status line + data window plots for raw threshVol and all 8 dimensionless series
+    # Status line + data window plots: threshVol stays format.volume; 8 dimensionless ratios use format.price + precision
     status_display_rx = r"display\s*=\s*display\.status_line\s*\+\s*display\.data_window"
-    for expr in ("threshVol", "rv", "ampSigma", "ber", "iGross", "iNet", "inetPct", "gapSigma", "float(profile)"):
-        pat = rf"plot\(\s*{re.escape(expr)}\s*,[^\n]*{status_display_rx}"
-        assert re.search(pat, pine), f"Missing status_line+data_window plot for {expr}"
+    thresh_m = re.search(rf"plot\(\s*threshVol\s*,([^\n]*)", pine)
+    assert thresh_m, "Missing status_line+data_window plot for threshVol"
+    assert re.search(status_display_rx, thresh_m.group(1))
+    assert "format=format.price" not in thresh_m.group(1)
+
+    ratio_precisions = {
+        "rv": 3,
+        "ampSigma": 3,
+        "ber": 3,
+        "iGross": 3,
+        "iNet": 3,
+        "gapSigma": 3,
+        "inetPct": 1,
+        "float(profile)": 0,
+    }
+    for expr, prec in ratio_precisions.items():
+        m = re.search(rf"plot\(\s*{re.escape(expr)}\s*,([^\n]*)", pine)
+        assert m, f"Missing status_line+data_window plot for {expr}"
+        line = m.group(1)
+        assert re.search(status_display_rx, line), f"Missing display on {expr}"
+        assert re.search(r"format\s*=\s*format\.price\b", line), f"Missing format=format.price on {expr}"
+        assert re.search(rf"precision\s*=\s*{prec}\b", line), f"Missing precision={prec} on {expr}"
 
     # Compact 2x5 table
     assert re.search(r"table\.new\([^,]+,\s*2\s*,\s*5\b", pine)
@@ -778,6 +807,7 @@ def test_readme_exists_and_documents_contract():
     assert "vol_impact_v1.pine" in text
     assert "Once Per Bar Close" in text
     assert "吸筹" not in text and "派发" not in text
+    assert "缩量轻推" not in text and "轻推走强" not in text
 
 
 def test_python_ast_purity_and_py310_compatibility():

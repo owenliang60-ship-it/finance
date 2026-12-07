@@ -47,16 +47,20 @@ def _integer(name: str, value, minimum: int) -> int:
 
 
 def _to_1d_float(name: str, seq) -> np.ndarray:
-    raw = np.asarray(seq)
-    if raw.dtype == np.bool_:
-        raise ValueError(f"{name} must not be boolean")
+    if isinstance(seq, np.ndarray):
+        if seq.ndim != 1 or seq.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"{name} must be a 1D real numeric array")
+        return seq.astype(np.float64, copy=False)
     try:
-        arr = np.asarray(raw, dtype=np.float64)
+        raw = np.asarray(seq, dtype=object)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a numeric sequence") from exc
-    if arr.ndim != 1:
+    if raw.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
-    return arr
+    for item in raw.tolist():
+        if isinstance(item, bool) or not isinstance(item, (int, float, np.integer, np.floating)):
+            raise ValueError(f"{name} must contain only real numbers")
+    return np.asarray(raw, dtype=np.float64)
 
 
 def _ohlcv(opens, highs, lows, closes, volumes) -> tuple[np.ndarray, ...]:
