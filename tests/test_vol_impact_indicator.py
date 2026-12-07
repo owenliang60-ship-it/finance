@@ -1,7 +1,11 @@
 """Tests for Vol + RVOL Volume-Impact Fusion indicator (Python twin of vol_impact_v1.pine)."""
 from __future__ import annotations
 
+import ast
+import inspect
 import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -9,6 +13,7 @@ import pytest
 from src.indicators import compute_vol_impact as top_level_compute_vol_impact
 from src.indicators.vol_impact import (
     BODY_SMALL_SIGMA,
+    CMP_EPS,
     GAP_SIGMA,
     INET_MIN,
     MIN_PCT_BARS,
@@ -488,3 +493,301 @@ def test_last_bar_price_and_volume_cannot_move_its_own_baseline(market):
     assert moved["dv_base"][-1] == base["dv_base"][-1]
     # Because inet_buf excludes the current bar, an extreme current i_net reaches exactly 100.0
     assert moved["inet_pct"][-1] == 100.0
+
+
+# --------------------------------------------------------------------------- #
+# Task 2: Pine scalar parity, .pine sync & guardrails, AST purity, Py 3.10
+# --------------------------------------------------------------------------- #
+
+PKG_DIR = Path(__file__).resolve().parents[1] / "src" / "indicators" / "vol_impact"
+SRC_PATH = PKG_DIR / "__init__.py"
+PINE_PATH = PKG_DIR / "vol_impact_v1.pine"
+README_PATH = PKG_DIR / "README.md"
+
+
+def _pine_scalar_ref(
+    opens,
+    highs,
+    lows,
+    closes,
+    volumes,
+    *,
+    market: str,
+    lookback: int = 120,
+    half_life: float = 25.0,
+    rv_high: float = 1.8,
+    amp_wide: float = 1.8,
+    ber_high: float = 0.60,
+):
+    """Bar-by-bar transliteration of vol_impact_v1.pine using only ``math`` scalars."""
+    nan = float("nan")
+    alpha = 1.0 - math.pow(0.5, 1.0 / half_life)
+    n_eff = 2.0 / alpha - 1.0
+    k_yz = 0.34 / (1.34 + (n_eff + 1.0) / max(n_eff - 1.0, 1.0))
+    use_gk = market == "crypto"
+    is_equity = not use_gk
+    state: dict[str, float] = {}
+
+    def ewma(site: str, src: float, a: float) -> float:
+        acc = state.get(site, nan)
+        if not math.isnan(src):
+            acc = src if math.isnan(acc) else acc + a * (src - acc)
+        state[site] = acc
+        return acc
+
+    out = {k: [] for k in ALL_KEYS}
+    xs: list[float] = []
+    sigmas: list[float] = []
+    dv_buf: list[float] = []
+    inet_buf: list[float] = []
+
+    for t in range(len(closes)):
+        x = math.log(closes[t])
+        o = math.log(opens[t])
+        h = math.log(highs[t])
+        l = math.log(lows[t])
+
+        d_hl = h - l
+        d_xo = x - o
+        gk_raw = max(0.0, 0.5 * (d_hl * d_hl) - (2.0 * math.log(2.0) - 1.0) * (d_xo * d_xo))
+        var_gk = ewma("gk", gk_raw, alpha)
+
+        r_o = o - xs[t - 1] if t >= 1 else nan
+        r_c = x - o
+        mu_o = ewma("mu_o", r_o, alpha)
+        mu_c = ewma("mu_c", r_c, alpha)
+        d_o = r_o - mu_o
+        d_c = r_c - mu_c
+        var_o = ewma("var_o", d_o * d_o, alpha)
+        var_c = ewma("var_c", d_c * d_c, alpha)
+        rs_raw = max(0.0, (h - x) * (h - o) + (l - x) * (l - o))
+        var_rs = ewma("rs", rs_raw, alpha)
+        var_yz = var_o + k_yz * var_c + (1.0 - k_yz) * var_rs
+
+        var_sel = var_gk if use_gk else var_yz
+        sigma_m = nan if math.isnan(var_sel) else math.sqrt(max(var_sel, 1e-12))
+        sigma_base = sigmas[t - 1] if t >= 1 else nan
+        xs.append(x)
+        sigmas.append(sigma_m)
+
+        dv = closes[t] * volumes[t]
+        is_up = closes[t] >= opens[t]
+
+        is_warm = (len(dv_buf) == lookback) and (not math.isnan(sigma_base)) and (sigma_base > STD_EPS)
+        dv_base = rv = amp_sigma = body_sigma = ber = gap_sigma = i_gross = i_net = inet_pct = nan
+        is_live = overnight_gap = has_trade = high_vol = False
+        p1 = p2 = p3 = p4 = gap_turnover = False
+        prof = 0
+
+        if is_warm:
+            s_dv = sorted(dv_buf)
+            half_idx = lookback // 2
+            dv_base = s_dv[half_idx] if (lookback % 2 == 1) else 0.5 * (s_dv[half_idx - 1] + s_dv[half_idx])
+            amp_sigma = (h - l) / sigma_base
+            raw_body_sigma = abs(x - o) / sigma_base
+            body_sigma = min(amp_sigma, raw_body_sigma)
+            ber = (body_sigma / amp_sigma) if amp_sigma > 0.0 else 0.0
+            gap_sigma = (abs(o - xs[t - 1]) / sigma_base) if (is_equity and t >= 1) else 0.0
+            is_live = dv_base > STD_EPS
+
+            if is_live:
+                rv = dv / dv_base
+                overnight_gap = is_equity and (gap_sigma > GAP_SIGMA)
+                has_trade = rv > VOL_FLOOR
+                if has_trade:
+                    rv_eff = max(rv, RV_FLOOR)
+                    root_rv = math.sqrt(rv_eff)
+                    i_gross = amp_sigma / root_rv
+                    i_net = i_gross * ber
+
+                    n_buf = len(inet_buf)
+                    if n_buf >= min(MIN_PCT_BARS, lookback):
+                        n_lt = 0
+                        n_eq = 0
+                        for v_hist in inet_buf:
+                            if v_hist < i_net - CMP_EPS:
+                                n_lt += 1
+                            elif abs(v_hist - i_net) <= CMP_EPS:
+                                n_eq += 1
+                        inet_pct = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
+
+                    body_drive = amp_wide * ber_high
+                    high_vol = rv >= rv_high
+                    has_swing = (amp_sigma >= amp_wide) or (body_sigma >= body_drive)
+                    p1 = high_vol and has_swing and (ber >= ber_high) and (i_net >= INET_MIN)
+                    p2 = high_vol and has_swing and (not p1)
+                    p3 = high_vol and (not has_swing) and ((body_sigma <= BODY_SMALL_SIGMA) or overnight_gap)
+                    p4 = (not high_vol) and (body_sigma >= body_drive) and (ber >= ber_high)
+                    gap_turnover = p3 and overnight_gap
+                    prof = 1 if p1 else (2 if p2 else (3 if p3 else (4 if p4 else 0)))
+
+        dv_buf.append(dv)
+        while len(dv_buf) > lookback:
+            dv_buf.pop(0)
+        if is_warm and is_live and has_trade:
+            inet_buf.append(i_net)
+            while len(inet_buf) > lookback:
+                inet_buf.pop(0)
+
+        row = {
+            "sigma": sigma_m, "sigma_base": sigma_base, "dv": dv, "dv_base": dv_base,
+            "rv": rv, "amp_sigma": amp_sigma, "ber": ber, "body_sigma": body_sigma,
+            "gap_sigma": gap_sigma, "i_gross": i_gross, "i_net": i_net, "inet_pct": inet_pct,
+            "profile": prof, "warm": is_warm, "live": is_live, "is_up": is_up,
+            "high_vol": high_vol, "overnight_gap": overnight_gap, "gap_turnover": gap_turnover,
+            "profile_1": p1, "profile_2": p2, "profile_3": p3, "profile_4": p4,
+        }
+        for k in ALL_KEYS:
+            out[k].append(row[k])
+
+    return {
+        k: np.array(
+            out[k],
+            dtype=np.bool_ if k in BOOL_KEYS else (np.int64 if k in INT_KEYS else np.float64),
+        )
+        for k in ALL_KEYS
+    }
+
+
+@pytest.mark.parametrize("cfg", [
+    {"market": "equity", "lookback": 120},
+    {"market": "crypto", "lookback": 120},
+    {"market": "equity", "lookback": 21},
+    {"market": "crypto", "lookback": 20},
+], ids=["equity-120", "crypto-120", "equity-21-odd", "crypto-20-even"])
+def test_matches_pine_scalar_reference(cfg):
+    ohlcv = _profile_showcase_ohlcv()
+    got = compute_vol_impact(*ohlcv, **cfg)
+    ref = _pine_scalar_ref(*(arr.tolist() for arr in ohlcv), **cfg)
+    for key in FLOAT_KEYS:
+        np.testing.assert_allclose(got[key], ref[key], rtol=1e-12, atol=1e-12, equal_nan=True, err_msg=key)
+    for key in INT_KEYS + BOOL_KEYS:
+        np.testing.assert_array_equal(got[key], ref[key], err_msg=key)
+
+
+@pytest.mark.parametrize("market", ["equity", "crypto"])
+@pytest.mark.parametrize("lookback", [20, 21])
+def test_halt_resume_and_tied_inet_percentile_matches_pine_ref(market, lookback):
+    """Covers zero-vol halt, resume, flat H==L ties (i_net == 0.0) in inet_pct."""
+    o, h, l, c, v = _random_ohlcv(160, seed=77)
+    o, h, l, c, v = (arr.copy() for arr in (o, h, l, c, v))
+    # Create repeated flat bars (exact i_net == 0.0 ties) before and after a halt
+    for idx in (30, 32, 34, 48, 50, 120, 125):
+        o[idx] = h[idx] = l[idx] = c[idx] = c[idx - 1]
+    # Halt for 25 bars then resume
+    v[60:85] = 0.0
+
+    got = compute_vol_impact(o, h, l, c, v, market=market, lookback=lookback)
+    ref = _pine_scalar_ref(o.tolist(), h.tolist(), l.tolist(), c.tolist(), v.tolist(),
+                           market=market, lookback=lookback)
+
+    # Tied 0.0 values should produce strictly positive mid-rank percentile when multiple zeros exist
+    assert np.isfinite(got["inet_pct"][50]) and got["inet_pct"][50] > 0.0
+    assert not got["live"][75:85].any()
+    assert got["live"][110:].all()
+
+    for key in FLOAT_KEYS:
+        np.testing.assert_allclose(got[key], ref[key], rtol=1e-12, atol=1e-12, equal_nan=True, err_msg=key)
+    for key in INT_KEYS + BOOL_KEYS:
+        np.testing.assert_array_equal(got[key], ref[key], err_msg=key)
+
+
+def test_pine_sync_defaults_guards_and_display_rules():
+    assert PINE_PATH.is_file(), f"Missing {PINE_PATH}"
+    pine = PINE_PATH.read_text(encoding="utf-8")
+
+    # Version & indicator declaration
+    assert pine.lstrip().startswith("//@version=6")
+    assert 'indicator("Vol + RVOL 量价冲击融合版 v1.0"' in pine
+    assert 'shorttitle="Vol Impact v1.0"' in pine
+    assert "overlay=true" in pine
+    assert "scale=scale.none" in pine
+    assert "format=format.volume" in pine
+    assert "max_labels_count=500" in pine
+
+    # Core numeric inputs match Python signature defaults 1:1
+    def pine_num_default(name: str) -> float:
+        m = re.search(rf"^{name}\s*=\s*input\.(?:int|float)\(\s*([0-9.]+)", pine, re.MULTILINE)
+        assert m, f"{name} input not found in {PINE_PATH.name}"
+        return float(m.group(1))
+
+    params = inspect.signature(compute_vol_impact).parameters
+    for pine_name, py_name in (
+        ("lookback", "lookback"),
+        ("halfLife", "half_life"),
+        ("rvHigh", "rv_high"),
+        ("ampWide", "amp_wide"),
+        ("berHigh", "ber_high"),
+    ):
+        assert pine_num_default(pine_name) == params[py_name].default, pine_name
+
+    # Required display & mode inputs
+    assert pine_num_default("volMaLen") == 20.0
+    assert pine_num_default("volHeightPct") == 22.0
+    for bool_name in ("showVolMa", "showThresh", "showLabels", "showPanel"):
+        assert re.search(rf"^{bool_name}\s*=\s*input\.bool\(\s*true\b", pine, re.MULTILINE), bool_name
+    assert re.search(r'^volMode\s*=\s*input\.string\(\s*"Auto"', pine, re.MULTILINE)
+    assert re.search(r'^panelPos\s*=\s*input\.string\(\s*"middle_right"', pine, re.MULTILINE)
+
+    # Forbidden Pine functions & patterns
+    assert "ta.ema(" not in pine
+    assert "ta.median(" not in pine
+    assert "math.pow(h" not in pine
+    assert not re.search(r"math\.pow\([^,]+,\s*2(?:\.0)?\s*\)", pine)
+
+    # Objective terminology only (no subjective accumulation/distribution terms)
+    assert "吸筹" not in pine
+    assert "派发" not in pine
+
+    # CMP_EPS parity constant in Pine
+    assert "CMP_EPS" in pine and "1e-12" in pine
+
+    # Codex P1 Rule 1: conventional high-vol bars retain saturation + dot
+    assert "profile == 0 and highVol" in pine
+    assert "#059669" in pine and "#dc2626" in pine
+    assert "color.new(#26a69a, 75)" in pine and "color.new(#ef5350, 75)" in pine
+    assert "plot.style_circles" in pine
+
+    # Codex P1 Rule 2: ceilBase excludes threshVol; threshPlot capped at ceilBase * 1.35 with linebr
+    ceil_match = re.search(r"ceilBase\s*=\s*(.+)", pine)
+    assert ceil_match, "ceilBase definition missing"
+    assert "threshVol" not in ceil_match.group(1)
+    assert "ceilBase * 1.35" in pine
+    assert "plot.style_linebr" in pine
+
+    # Status line + data window plots for raw threshVol and all 8 dimensionless series
+    status_display_rx = r"display\s*=\s*display\.status_line\s*\+\s*display\.data_window"
+    for expr in ("threshVol", "rv", "ampSigma", "ber", "iGross", "iNet", "inetPct", "gapSigma", "float(profile)"):
+        pat = rf"plot\(\s*{re.escape(expr)}\s*,[^\n]*{status_display_rx}"
+        assert re.search(pat, pine), f"Missing status_line+data_window plot for {expr}"
+
+    # Compact 2x5 table
+    assert re.search(r"table\.new\([^,]+,\s*2\s*,\s*5\b", pine)
+
+    # Exactly 5 alertcondition calls, all gated by barstate.isconfirmed
+    alerts = re.findall(r"alertcondition\(([^,\n]+),", pine)
+    assert len(alerts) == 5, f"Expected 5 alertconditions, got {len(alerts)}"
+    for cond in alerts:
+        assert cond.strip().startswith("barstate.isconfirmed and "), f"Ungated alert: {cond}"
+
+
+def test_readme_exists_and_documents_contract():
+    assert README_PATH.is_file(), f"Missing {README_PATH}"
+    text = README_PATH.read_text(encoding="utf-8")
+    assert "compute_vol_impact" in text
+    assert "vol_impact_v1.pine" in text
+    assert "Once Per Bar Close" in text
+    assert "吸筹" not in text and "派发" not in text
+
+
+def test_python_ast_purity_and_py310_compatibility():
+    src = SRC_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src, feature_version=(3, 10))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.add(node.module.split(".")[0])
+    assert imported <= {"__future__", "math", "numpy"}, f"Unexpected imports: {imported}"
