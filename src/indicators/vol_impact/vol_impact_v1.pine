@@ -1,33 +1,28 @@
 //@version=6
-// Vol + RVOL 量价冲击融合版 v1.1（与 Python src/indicators/vol_impact/__init__.py 逐根等价）
-// - 100% 保留原版 Vol + RVOL 放量融合版（OWE-22）：前 50 根均值 + 2.0σ 放量阈值线、常态浅色/放量深色红绿柱、圆点与柱顶 σ 数字
-// - 叠加零前视两年「单位波动耗资分位 Pxx」（相对成交额倍数 ÷ 相对日常波动净涨跌幅倍数，美股默认 504 根 / 加密默认 730 根）
-// - 方向定义：分位数越高（如 P90~P99）= 推动单位涨跌耗费美元越多 = 越「分歧」；分位数越低（如 P01~P15）= 推动单位涨跌耗费美元越少 = 越「一致」
-indicator("Vol + RVOL 量价冲击融合版 v1.1", shorttitle="Vol + RVOL Impact", overlay=true, scale=scale.none, format=format.volume, max_labels_count=500)
+// 冲击耗资分位：分歧 ↔ 一致 v1.2（独立副图版，与主图 Vol + RVOL 完全解耦）
+// - 核心指标：单位波动耗资比 = 相对日常成交额倍数 ÷ max(相对日常波动净涨跌幅倍数, 0.05)
+// - 两年滚动分位（0~100，以 50 为中轴双向画柱）：
+//     • 向上冲过 85（P85~100）：推动单位涨跌烧掉极多美元 = 强「分歧」（琥珀橙高亮）
+//     • 向下探破 15（P0~15）  ：推动单位涨跌仅花极少美元 = 强「一致」（按当根阴阳红绿高亮）
+//     • 缩量冷清日（成交额低于日常中位数）自动半透明淡化，只让真金白银活跃 K 线的极端值跳出来
+indicator("冲击耗资分位 (分歧 ↔ 一致) v1.2", shorttitle="分歧一致 Pct", overlay=false, format=format.price, precision=1)
 
-// ── 1. 成交量与布局（与原版 OWE-22 完全一致）────────────────────────────────
-grpVol       = "成交量与布局"
-volMaLen     = input.int(20, "成交量均线周期（同系统 Vol）", minval=1, maxval=200, group=grpVol)
-showVolMa    = input.bool(true, "显示成交量均线", group=grpVol)
-volHeightPct = input.float(22.0, "主图底部占高 (%)", minval=10.0, maxval=45.0, step=2.0, group=grpVol)
+// ── 1. 核心计算参数 ──────────────────────────────────────────────────────────
+grpCore          = "核心计算参数"
+volMode          = input.string("Auto", "波动率尺子算法", options=["Auto", "Yang-Zhang (美股含跳空)", "Garman-Klass (加密24h)"], group=grpCore)
+halfLife         = input.float(25.0, "波动率尺子半衰期 (根)", minval=5.0, maxval=100.0, group=grpCore)
+dvLookback       = input.int(120, "日常成交额中位数窗口 (根)", minval=20, maxval=500, group=grpCore)
+autoPctLen       = input.bool(true, "分位窗口自动按两年适配 (美股504 / 加密730)", group=grpCore)
+pctLookbackInput = input.int(504, "手动分位回看窗口 (根，关闭自动时生效)", minval=20, maxval=2000, group=grpCore)
 
-// ── 2. RVOL / 标准差异动检测（与原版 OWE-22 完全一致）───────────────────────
-grpRvol       = "RVOL / 标准差异动检测"
-mode          = input.string("标准差 (均值 + Nσ)", "放量判定口径", options=["标准差 (均值 + Nσ)", "RVOL 倍数 (Vol / 均量)"], group=grpRvol)
-rvolLen       = input.int(50, "统计回看周期", minval=5, maxval=500, group=grpRvol)
-threshVal     = input.float(2.0, "触发阈值 (σ 或 倍数)", minval=0.5, step=0.1, group=grpRvol)
-showThresh    = input.bool(true, "显示放量阈值线", group=grpRvol)
-showSpikeText = input.bool(true, "柱顶双行显示放量与冲击分位 (上σ / 下P)", group=grpRvol)
-
-// ── 3. 单位波动耗资两年分位（低分位=一致 ↔ 高分位=分歧）────────────────────
-grpImp           = "单位波动耗资分位 (高=分歧 ↔ 低=一致)"
-volMode          = input.string("Auto", "波动率尺子算法", options=["Auto", "Yang-Zhang (美股含跳空)", "Garman-Klass (加密24h)"], group=grpImp)
-halfLife         = input.float(25.0, "波动率尺子半衰期 (根)", minval=5.0, maxval=100.0, group=grpImp)
-dvLookback       = input.int(120, "日常成交额中位数窗口 (根)", minval=20, maxval=500, group=grpImp)
-autoPctLen       = input.bool(true, "分位窗口自动按两年适配 (美股504 / 加密730)", group=grpImp)
-pctLookbackInput = input.int(504, "手动分位回看窗口 (根，关闭自动时生效)", minval=20, maxval=2000, group=grpImp)
-showPanel        = input.bool(true, "显示右侧读数面板", group=grpImp)
-panelPos         = input.string("middle_right", "面板位置", options=["middle_right", "bottom_left", "top_left", "top_right"], group=grpImp)
+// ── 2. 极值带与降噪显示 ──────────────────────────────────────────────────────
+grpVis       = "极值阈值与降噪显示"
+highBand     = input.float(85.0, "强分歧上轨 (高耗资分位 %)", minval=55.0, maxval=99.0, step=1.0, group=grpVis)
+lowBand      = input.float(15.0, "强一致下轨 (低耗资分位 %)", minval=1.0, maxval=45.0, step=1.0, group=grpVis)
+muteLowVol   = input.bool(true, "淡化低于日常成交额中位数的冷清 K 线", group=grpVis)
+activeRvMin  = input.float(1.0, "活跃成交额最低倍数 (相对120根中位数)", minval=0.1, maxval=5.0, step=0.1, group=grpVis)
+showDots     = input.bool(true, "活跃极端柱端打圆点标记", group=grpVis)
+showStrip    = input.bool(true, "副图右上角显示单行状态条", group=grpVis)
 
 // ── 固定常量（与 Python 模块常量一致）───────────────────────────────────────
 float STD_EPS             = 1e-9
@@ -78,42 +73,21 @@ sigmaM     = math.sqrt(math.max(useGK ? varGK : varYZ, 1e-12))
 sigmaBase  = sigmaM[1]
 int pctLen = autoPctLen ? (isCrypto ? CRYPTO_PCT_LOOKBACK : EQUITY_PCT_LOOKBACK) : pctLookbackInput
 
-// ── 当根基础量 ──────────────────────────────────────────────────────────────
-volSafe   = math.max(nz(volume, 0.0), 0.0)
-dv        = close * volSafe
-isUp      = close >= open
-isStdMode = mode == "标准差 (均值 + Nσ)"
-
 // ── 因果滚动队列：先读历史基准判定，后推入当根（零前视）────────────────────
-var array<float> volBuf  = array.new_float(0)
+volSafe = math.max(nz(volume, 0.0), 0.0)
+dv      = close * volSafe
+isUp    = close >= open
+
 var array<float> dvBuf   = array.new_float(0)
 var array<float> costBuf = array.new_float(0)
 
-float baseMean   = na
-float baseStd    = na
-float rvol       = na
-float zScore     = na
-float threshLine = na
-bool  isSpike    = false
+bool  isWarm         = array.size(dvBuf) == dvLookback and not na(sigmaBase) and sigmaBase > STD_EPS
+bool  isLive         = false
+bool  hasTrade       = false
+bool  isActive       = false
+bool  isHighDisagree = false
+bool  isHighConsens  = false
 
-if array.size(volBuf) == rvolLen
-    float sumV = 0.0
-    for i = 0 to rvolLen - 1
-        sumV += array.get(volBuf, i)
-    baseMean := sumV / float(rvolLen)
-    float varSum = 0.0
-    for i = 0 to rvolLen - 1
-        float diffV = array.get(volBuf, i) - baseMean
-        varSum += diffV * diffV
-    baseStd := math.sqrt(varSum / float(rvolLen))
-    rvol    := baseMean > STD_EPS ? volSafe / baseMean : na
-    zScore  := baseStd > STD_EPS ? (volSafe - baseMean) / baseStd : na
-    threshLine := isStdMode ? (baseStd > STD_EPS ? baseMean + threshVal * baseStd : na) : (baseMean > STD_EPS ? baseMean * threshVal : na)
-    isSpike := (volSafe > VOL_FLOOR) and (not na(threshLine)) and (volSafe >= threshLine)
-
-bool  isWarm     = array.size(dvBuf) == dvLookback and not na(sigmaBase) and sigmaBase > STD_EPS
-bool  isLive     = false
-bool  hasTrade   = false
 float dvBase     = na
 float rvDv       = na
 float ampSigma   = na
@@ -135,7 +109,8 @@ if isWarm
     isLive  := dvBase > STD_EPS
 
     if isLive
-        rvDv := dv / dvBase
+        rvDv     := dv / dvBase
+        isActive := rvDv >= activeRvMin
         hasTrade := rvDv > VOL_FLOOR
         if hasTrade
             float moveEff = math.max(relMove, BODY_FLOOR)
@@ -152,13 +127,11 @@ if isWarm
                         nLt += 1
                     else if math.abs(cHist - impactCost) <= CMP_EPS
                         nEq += 1
-                impactPct := 100.0 * (float(nLt) + 0.5 * float(nEq)) / float(nBuf)
+                impactPct      := 100.0 * (float(nLt) + 0.5 * float(nEq)) / float(nBuf)
+                isHighDisagree := impactPct >= highBand
+                isHighConsens  := impactPct <= lowBand
 
-// 判定全部完成后推入队列（零前视）
-array.push(volBuf, volSafe)
-while array.size(volBuf) > rvolLen
-    array.shift(volBuf)
-
+// 判定完成后推入历史队列（零前视）
 array.push(dvBuf, dv)
 while array.size(dvBuf) > dvLookback
     array.shift(dvBuf)
@@ -168,74 +141,55 @@ if isWarm and isLive and hasTrade
     while array.size(costBuf) > pctLen
         array.shift(costBuf)
 
-// ── 绘图：完全沿用原版 OWE-22 红绿放量配色、阈值线与底部 22% 占高 ───────────
-colNormalUp = color.new(#26a69a, 72)
-colNormalDn = color.new(#ef5350, 72)
-colSpikeUp  = #059669
-colSpikeDn  = #dc2626
-volCol      = isSpike ? (isUp ? colSpikeUp : colSpikeDn) : (isUp ? colNormalUp : colNormalDn)
+// ── 副图双向柱状图（以 50 为中轴：向上冲高=强分歧，向下探底=强一致）────────
+colDisagree = #d97706
+colConsUp   = #059669
+colConsDn   = #dc2626
+colNeutral  = #94a3b8
 
-volMa    = ta.sma(volSafe, volMaLen)
-ceilBase = math.max(volSafe, math.max(showVolMa ? nz(volMa, 0.0) : 0.0, showThresh ? nz(threshLine, 0.0) : 0.0))
-ceilVal  = ceilBase > 0.0 ? ceilBase * (100.0 / volHeightPct) : na
+bool isMuted = muteLowVol and (not isActive)
+color baseCol = isHighDisagree ? colDisagree : isHighConsens ? (isUp ? colConsUp : colConsDn) : colNeutral
+int   transp  = (isHighDisagree or isHighConsens) ? (isMuted ? 68 : 0) : 74
+color barCol  = color.new(baseCol, transp)
 
-plot(0.0,     "底部锚点",   color=color.new(color.white, 100), editable=false, display=display.pane)
-plot(ceilVal, "高度锚点",   color=color.new(color.white, 100), editable=false, display=display.pane)
-plot(volSafe, "成交量",     color=volCol, style=plot.style_columns, histbase=0)
-plot(showVolMa ? volMa : na, "Vol MA", color=color.new(#f59e0b, 15), linewidth=1)
-plot(showThresh ? threshLine : na, "放量阈值线", color=color.new(#2563eb, 35), linewidth=1)
-plot(isSpike ? volSafe : na, "放量圆点", color=isUp ? colSpikeUp : colSpikeDn, style=plot.style_circles, linewidth=3, display=display.pane)
+hTop = hline(100.0,    "满分位顶边",   color=color.new(#CBD5E1, 70), linestyle=hline.style_dotted)
+hHi  = hline(highBand, "强分歧上轨",   color=color.new(colDisagree, 35), linestyle=hline.style_dashed, linewidth=1)
+hMid = hline(50.0,     "中轴 (P50)",   color=color.new(#64748B, 55), linestyle=hline.style_solid, linewidth=1)
+hLo  = hline(lowBand,  "强一致下轨",   color=color.new(#0284C7, 40), linestyle=hline.style_dashed, linewidth=1)
+hBot = hline(0.0,      "零分位底边",   color=color.new(#CBD5E1, 70), linestyle=hline.style_dotted)
 
-// ── 放量柱顶上下双行标注：上行原版标准差，下行两年耗资分位（窄宽度防重叠）──
-if showSpikeText and isSpike
-    float  valNum   = isStdMode ? zScore : rvol
-    string rvolPart = na(valNum) ? "" : str.tostring(valNum, "0.0") + (isStdMode ? "σ" : "x")
-    string pctPart  = na(impactPct) ? "" : "P" + str.tostring(impactPct, "0")
-    string spikeTxt = (rvolPart != "" and pctPart != "") ? (rvolPart + "\n" + pctPart) : (rvolPart + pctPart)
-    if spikeTxt != ""
-        label.new(bar_index, volSafe, spikeTxt, style=label.style_label_down, color=color.new(color.white, 100), textcolor=isUp ? colSpikeUp : colSpikeDn, size=size.tiny, textalign=text.align_center)
+fill(hHi, hTop, color=color.new(colDisagree, 93), title="高耗资强分歧区")
+fill(hBot, hLo, color=color.new(#0284C7, 94),     title="低耗资强一致区")
 
-// ── 左上角状态栏与右侧数据窗口精确读数（显式小数精度，不干扰主图刻度）──────
-plot(threshLine, "放量阈值(股/币)",        color=color.new(#2563eb, 35), display=display.status_line + display.data_window)
-plot(rvol,       "RVOL 倍数",              color=#2563eb, format=format.price, precision=2, display=display.status_line + display.data_window)
-plot(zScore,     "量能 Z-Score (σ)",       color=#f59e0b, format=format.price, precision=2, display=display.status_line + display.data_window)
-plot(impactPct,  "冲击耗资两年分位 (%)",   color=#7c3aed, format=format.price, precision=1, display=display.status_line + display.data_window)
-plot(impactCost, "单位波动耗资比",         color=#0369a1, format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(relMove,    "相对净涨跌 (σ)",         color=#334155, format=format.price, precision=2, display=display.status_line + display.data_window)
-plot(ber,        "实体率 BER",             color=#4f46e5, format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(impactPct, "冲击耗资分位 (%)", color=barCol, style=plot.style_columns, histbase=50.0)
 
-// ── 预警条件（与原版 OWE-22 完全一致）──────────────────────────────────────
-alertcondition(isSpike,                                title="成交量异常放大", message="成交量突破 RVOL/标准差 阈值")
-alertcondition(barstate.isconfirmed and isSpike and isUp,     title="放量上涨异动", message="收盘确认：阳线成交量突破阈值")
-alertcondition(barstate.isconfirmed and isSpike and not isUp, title="放量下跌异动", message="收盘确认：阴线成交量突破阈值")
+bool showActiveExtremeDot = showDots and (not isMuted) and (isHighDisagree or isHighConsens)
+plot(showActiveExtremeDot ? impactPct : na, "活跃极端圆点", color=baseCol, style=plot.style_circles, linewidth=3)
 
-// ── 右侧紧凑白底读数面板（2 列 × 4 行，随时查看当根标准差与两年耗资分位）────
-tblPos = switch panelPos
-    "bottom_left" => position.bottom_left
-    "top_left"    => position.top_left
-    "top_right"   => position.top_right
-    => position.middle_right
+// ── 状态栏与数据窗口附加读数（不画在副图画布上，避免破坏 0~100 纵轴）────────
+plot(impactCost, "单位波动耗资比",     color=#0369a1, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(rvDv,       "成交额相对倍数",     color=#0f766e, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(relMove,    "相对净涨跌 (σ)",     color=#334155, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(ber,        "实体率 BER",         color=#4f46e5, format=format.price, precision=3, display=display.status_line + display.data_window)
 
-var table infoTbl = table.new(tblPos, 2, 4, bgcolor=color.new(color.white, 6), border_width=1, border_color=color.new(#CBD5E1, 20))
+// ── 收盘确认警报（仅活跃成交 K 线进入极端区时触发）──────────────────────────
+alertcondition(barstate.isconfirmed and isHighDisagree and isActive,                "活跃强分歧 (高耗资)",     "分歧一致副图：收盘触发活跃强分歧（高成交额但单位涨跌耗资冲入上轨）")
+alertcondition(barstate.isconfirmed and isHighConsens  and isActive and isUp,       "活跃强一致上涨 (低耗资)", "分歧一致副图：收盘触发活跃强一致上涨（低单位耗资顺畅拉升）")
+alertcondition(barstate.isconfirmed and isHighConsens  and isActive and (not isUp), "活跃强一致下跌 (低耗资)", "分歧一致副图：收盘触发活跃强一致下跌（低单位耗资顺畅砸盘）")
 
-if showPanel and barstate.islast
+// ── 副图右上角单行超薄状态条（仅 1 行高，不遮挡副图右侧柱子）────────────────
+var table stripTbl = table.new(position.top_right, 3, 1, bgcolor=color.new(color.white, 8), border_width=1, border_color=color.new(#CBD5E1, 25))
+
+if showStrip and barstate.islast
     color txtDark  = #1E222D
     color txtMuted = #475569
-    color spikeCol = isSpike ? (isUp ? colSpikeUp : colSpikeDn) : txtDark
-    // 高分位 (>=P80) 耗资极高=强分歧琥珀色；低分位 (<=P20) 耗资极低=强一致红绿
-    color pctCol   = na(impactPct) ? txtMuted : (impactPct >= 80.0 ? #d97706 : (impactPct <= 20.0 ? (isUp ? colSpikeUp : colSpikeDn) : txtDark))
+    string tagTxt  = na(impactPct) ? ("预热 " + str.tostring(array.size(dvBuf)) + "/" + str.tostring(dvLookback)) : isHighDisagree ? (isActive ? "强分歧 · 活跃" : "高耗资 · 缩量淡化") : isHighConsens ? (isActive ? (isUp ? "强一致 · 阳推" : "强一致 · 阴砸") : "低耗资 · 缩量淡化") : "常态区间"
+    color  tagCol  = (not na(impactPct) and isActive) ? (isHighDisagree ? colDisagree : isHighConsens ? (isUp ? colConsUp : colConsDn) : txtDark) : txtMuted
 
-    float  netRetPct = ((close - open) / open) * 100.0
-    string zTxt    = (not na(zScore) ? ((zScore >= 0 ? "+" : "") + str.tostring(zScore, "0.00") + "σ") : "—") + "  (" + (not na(rvol) ? (str.tostring(rvol, "0.00") + "x") : "—") + ")"
-    string pctTxt  = not na(impactPct) ? ("P" + str.tostring(impactPct, "0.0") + "  (" + str.tostring(array.size(costBuf)) + "/" + str.tostring(pctLen) + "根)") : ("预热中 (" + str.tostring(array.size(dvBuf)) + "/" + str.tostring(dvLookback) + ")")
-    string costTxt = not na(impactCost) ? (str.tostring(impactCost, "0.00") + "x  (额" + str.tostring(rvDv, "0.1") + "x / 波" + str.tostring(relMove, "0.1") + "σ)") : "—"
-    string retTxt  = (netRetPct >= 0 ? "+" : "") + str.tostring(netRetPct, "0.00") + "% | BER " + (not na(ber) ? (str.tostring(ber * 100.0, "0.0") + "%") : "—")
+    string cell0 = not na(impactPct) ? ("P" + str.tostring(impactPct, "0.0") + " (" + tagTxt + ")") : tagTxt
+    string cell1 = not na(impactCost) ? ("耗资 " + str.tostring(impactCost, "0.00") + "x (额" + str.tostring(rvDv, "0.1") + "x/波" + str.tostring(relMove, "0.1") + "σ)") : "耗资 —"
+    string cell2 = "窗口 " + str.tostring(array.size(costBuf)) + "/" + str.tostring(pctLen) + " | ↑高=分歧 ↓低=一致"
 
-    table.cell(infoTbl, 0, 0, "量能标准差 / RVOL", text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 0, zTxt,               text_color=spikeCol, text_size=size.small)
-    table.cell(infoTbl, 0, 1, "冲击分位 (高=分歧)", text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 1, pctTxt,             text_color=pctCol,   text_size=size.small)
-    table.cell(infoTbl, 0, 2, "单位波动耗资比",     text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 2, costTxt,            text_color=txtDark,  text_size=size.small)
-    table.cell(infoTbl, 0, 3, "当根净涨跌 / 实体率", text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 3, retTxt,             text_color=txtDark,  text_size=size.small)
+    table.cell(stripTbl, 0, 0, cell0, text_color=tagCol,   text_size=size.tiny)
+    table.cell(stripTbl, 1, 0, cell1, text_color=txtDark,  text_size=size.tiny)
+    table.cell(stripTbl, 2, 0, cell2, text_color=txtMuted, text_size=size.tiny)

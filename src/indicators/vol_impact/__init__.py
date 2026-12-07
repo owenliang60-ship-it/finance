@@ -1,19 +1,18 @@
-"""Vol + RVOL Volume-Impact Fusion indicator v1.1 (Python twin of ``vol_impact_v1.pine``).
+"""Unit-Move Dollar Impact Cost sub-pane indicator (Python twin of ``vol_impact_v1.pine``).
 
-Pure math: no I/O, no pandas, no timestamps.  Preserves the exact causal
-``rvol_len`` (default 50) volume mean / population standard-deviation RVOL
-z-score engine from ``Vol + RVOL 放量融合版`` (``OWE-22``) and pairs it with a
-causal two-year rolling percentile rank (``impact_pct``, default 504 equity
-bars / 730 crypto bars) of normalized unit-move dollar cost:
+Pure math: no I/O, no pandas, no timestamps.  Decoupled from RVOL and designed
+as a dedicated 0..100 sub-pane ruler centered at 50:
 
-    rel_dv      = dv / median(prior dv_lookback dv)
+    rv_dv       = dv / median(prior dv_lookback dv)
     rel_move    = (|close - open| / open) / sigma_base
-    impact_cost = rel_dv / max(rel_move, BODY_FLOOR)
+    impact_cost = rv_dv / max(rel_move, BODY_FLOOR)
 
-Higher ``impact_cost`` / ``impact_pct`` (e.g. P90..P99) = more dollars burned
-per unit net price move = stronger **disagreement** (heavy absorption / battle).
-Lower ``impact_cost`` / ``impact_pct`` (e.g. P01..P15) = fewer dollars needed
-per unit net price move = stronger **consensus** (thin resistance / clean move).
+``impact_pct`` ranks ``impact_cost`` causally over the prior two-year window
+(default 504 equity trading days / 730 crypto calendar days):
+- High percentile (>= ``high_band``, default 85): huge dollar volume burned per
+  unit net price move -> strong **disagreement** (absorption / tug-of-war).
+- Low percentile (<= ``low_band``, default 15): little dollar volume needed per
+  unit net price move -> strong **consensus** (thin resistance / clean move).
 """
 
 from __future__ import annotations
@@ -31,7 +30,6 @@ EQUITY_PCT_LOOKBACK: int = 504
 CRYPTO_PCT_LOOKBACK: int = 730
 
 _MARKETS = frozenset({"equity", "crypto"})
-_RVOL_MODES = frozenset({"std", "multiple"})
 _GK_K = 2.0 * math.log(2.0) - 1.0
 
 
@@ -106,24 +104,18 @@ def compute_vol_impact(
     volumes,
     *,
     market: str,
-    rvol_len: int = 50,
-    rvol_mode: str = "std",
-    thresh_val: float = 2.0,
     dv_lookback: int = 120,
     pct_lookback: int | None = None,
     half_life: float = 25.0,
+    high_band: float = 85.0,
+    low_band: float = 15.0,
+    active_rv_min: float = 1.0,
 ) -> dict[str, np.ndarray]:
-    """Return the 19 per-bar RVOL + Unit-Move Dollar Cost series (15 float64, 4 bool)."""
+    """Return the 16 per-bar standalone Impact-Cost series (10 float64, 6 bool)."""
     o_px, h_px, l_px, c_px, v_px = _ohlcv(opens, highs, lows, closes, volumes)
     if not isinstance(market, str) or market not in _MARKETS:
         raise ValueError("market must be 'equity' or 'crypto'")
-    if not isinstance(rvol_mode, str) or rvol_mode not in _RVOL_MODES:
-        raise ValueError("rvol_mode must be 'std' or 'multiple'")
 
-    rvol_len = _integer("rvol_len", rvol_len, 5)
-    thresh_val = _real("thresh_val", thresh_val)
-    if not thresh_val > 0.0:
-        raise ValueError("thresh_val must be > 0")
     dv_lookback = _integer("dv_lookback", dv_lookback, 20)
     if pct_lookback is None:
         pct_len = CRYPTO_PCT_LOOKBACK if market == "crypto" else EQUITY_PCT_LOOKBACK
@@ -136,6 +128,16 @@ def compute_vol_impact(
     alpha = 1.0 - math.pow(0.5, 1.0 / half_life)
     if not alpha > 0.0:
         raise ValueError("half_life is too large: EWMA alpha underflows to 0")
+
+    high_band = _real("high_band", high_band)
+    low_band = _real("low_band", low_band)
+    if not (50.0 < high_band <= 100.0):
+        raise ValueError("high_band must satisfy 50.0 < high_band <= 100.0")
+    if not (0.0 <= low_band < 50.0):
+        raise ValueError("low_band must satisfy 0.0 <= low_band < 50.0")
+    active_rv_min = _real("active_rv_min", active_rv_min)
+    if not active_rv_min >= 0.0:
+        raise ValueError("active_rv_min must be >= 0.0")
 
     n = c_px.size
     x = np.log(c_px)
@@ -170,12 +172,6 @@ def compute_vol_impact(
     dv = (c_px * v_px).astype(np.float64, copy=False)
     is_up = (c_px >= o_px).astype(np.bool_, copy=False)
 
-    vol_mean = np.full(n, np.nan, dtype=np.float64)
-    vol_std = np.full(n, np.nan, dtype=np.float64)
-    rvol = np.full(n, np.nan, dtype=np.float64)
-    z_score = np.full(n, np.nan, dtype=np.float64)
-    thresh_vol = np.full(n, np.nan, dtype=np.float64)
-
     dv_base = np.full(n, np.nan, dtype=np.float64)
     rv_dv = np.full(n, np.nan, dtype=np.float64)
     amp_sigma = np.full(n, np.nan, dtype=np.float64)
@@ -186,7 +182,9 @@ def compute_vol_impact(
 
     warm = np.zeros(n, dtype=np.bool_)
     live = np.zeros(n, dtype=np.bool_)
-    is_spike = np.zeros(n, dtype=np.bool_)
+    is_active = np.zeros(n, dtype=np.bool_)
+    high_disagreement = np.zeros(n, dtype=np.bool_)
+    high_consensus = np.zeros(n, dtype=np.bool_)
 
     o_px_list = o_px.tolist()
     h_px_list = h_px.tolist()
@@ -194,54 +192,20 @@ def compute_vol_impact(
     c_px_list = c_px.tolist()
     h_list = h.tolist()
     l_list = l.tolist()
-    v_list = v_px.tolist()
     dv_list = dv.tolist()
     sb_list = sigma_base.tolist()
 
-    vol_buf: list[float] = []
     dv_buf: list[float] = []
     cost_buf: list[float] = []
 
-    is_std_mode = rvol_mode == "std"
     half_idx = dv_lookback // 2
     is_odd_dv = (dv_lookback % 2) == 1
     min_pct = min(MIN_PCT_BARS, pct_len)
-    inv_rvol_len = 1.0 / float(rvol_len)
 
     for t in range(n):
-        v_t = v_list[t]
         dv_t = dv_list[t]
         sb = sb_list[t]
 
-        # 1. Causal OWE-22 RVOL & Z-Score engine (reads prior rvol_len bars only)
-        if len(vol_buf) == rvol_len:
-            b_mean = sum(vol_buf) * inv_rvol_len
-            var_sum = 0.0
-            for v_hist in vol_buf:
-                diff_v = v_hist - b_mean
-                var_sum += diff_v * diff_v
-            b_std = math.sqrt(var_sum * inv_rvol_len)
-            vol_mean[t] = b_mean
-            vol_std[t] = b_std
-
-            if b_mean > STD_EPS:
-                rvol[t] = v_t / b_mean
-            if b_std > STD_EPS:
-                z_score[t] = (v_t - b_mean) / b_std
-
-            t_line = math.nan
-            if is_std_mode:
-                if b_std > STD_EPS:
-                    t_line = b_mean + thresh_val * b_std
-            else:
-                if b_mean > STD_EPS:
-                    t_line = b_mean * thresh_val
-
-            thresh_vol[t] = t_line
-            if (v_t > VOL_FLOOR) and (not math.isnan(t_line)) and (v_t >= t_line):
-                is_spike[t] = True
-
-        # 2. Causal Unit-Move Dollar Cost (relative dollar volume / relative net move)
         is_warm = (len(dv_buf) == dv_lookback) and math.isfinite(sb) and (sb > STD_EPS)
         is_live = False
         has_trade = False
@@ -267,6 +231,7 @@ def compute_vol_impact(
                 live[t] = True
                 rv_v = dv_t / dv_b
                 rv_dv[t] = rv_v
+                is_active[t] = rv_v >= active_rv_min
                 has_trade = rv_v > VOL_FLOOR
                 if has_trade:
                     move_eff = max(rm_v, BODY_FLOOR)
@@ -282,12 +247,10 @@ def compute_vol_impact(
                                 n_lt += 1
                             elif abs(c_hist - cost_v) <= CMP_EPS:
                                 n_eq += 1
-                        impact_pct[t] = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
-
-        # 3. Push current bar into causal rolling buffers AFTER evaluation
-        vol_buf.append(v_t)
-        while len(vol_buf) > rvol_len:
-            vol_buf.pop(0)
+                        pct_v = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
+                        impact_pct[t] = pct_v
+                        high_disagreement[t] = pct_v >= high_band
+                        high_consensus[t] = pct_v <= low_band
 
         dv_buf.append(dv_t)
         while len(dv_buf) > dv_lookback:
@@ -299,11 +262,6 @@ def compute_vol_impact(
                 cost_buf.pop(0)
 
     return {
-        "vol_mean": vol_mean,
-        "vol_std": vol_std,
-        "rvol": rvol,
-        "z_score": z_score,
-        "thresh_vol": thresh_vol,
         "sigma": sigma,
         "sigma_base": sigma_base,
         "dv": dv,
@@ -317,5 +275,7 @@ def compute_vol_impact(
         "warm": warm,
         "live": live,
         "is_up": is_up,
-        "is_spike": is_spike,
+        "is_active": is_active,
+        "high_disagreement": high_disagreement,
+        "high_consensus": high_consensus,
     }

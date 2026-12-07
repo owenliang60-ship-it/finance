@@ -1,36 +1,29 @@
-# Vol + RVOL 量价冲击融合指标（v1.1）
+# 冲击耗资分位（分歧 ↔ 一致）独立副图指标（v1.2）
 
-v1.1 完整保留原版 `Vol + RVOL 放量融合版`（`OWE-22`）的全部参数、红绿放量配色、放量阈值线与柱顶标准差数字（如 `6.1σ`），并叠加**零前视两年「单位波动耗资分位 `Pxx`」**（美股默认 `504` 根交易日 / 加密默认 `730` 根自然日，可手调），在放量柱顶**上下双行居中**输出（上行 `6.1σ`，下行 `Pxx`）。
+与主图底部的 `Vol + RVOL` 完全解耦，独占一个 `0 ~ 100` 副图（`overlay=false`），以 **`50` 为中轴双向画柱**，专门衡量当根 K 线**推动 1 单位净涨跌幅需要烧掉平时几倍的美元成交额**在过去两年中的极端位置。
 
-- **方向定义（直观易记）**：
-  - **分位数越高（如 `P90 ~ P99`）= 推动 1 单位净涨跌幅烧掉的美元极多 = 越「分歧」**（多空激烈互砍、挂单墙极厚，砸大钱也推不动净涨跌）；
-  - **分位数越低（如 `P01 ~ P15`）= 推动 1 单位净涨跌幅花的美元极少 = 越「一致」**（对手盘真空，一点钱就拉飞或砸穿）。
-- Python 实现：`src/indicators/vol_impact/__init__.py`（仅依赖 `math` + `numpy`，零 I/O，零 pandas，兼容 Python 3.10）
-- TradingView 实现：同目录 `vol_impact_v1.pine`（Pine v6，主图底部 22% 叠加 `overlay=true, scale=scale.none`）
+- **一眼读图规则（以 `50` 为中轴）**：
+  - **柱子向上冲破 `85`（`P85 ~ P100`，琥珀橙）= 强「分歧」**：烧掉极多美元却推不动收盘净涨跌（多空激烈互砍、挂单墙吸收）；
+  - **柱子向下探破 `15`（`P0 ~ P15`，阳绿/阴红）= 强「一致」**：只花很少美元就推出大涨跌（对手盘真空、单边顺畅推进）；
+  - **缩量自动淡化（默认开启）**：当根成交额低于过去 120 根日常中位数（`rv_dv < 1.0x`）的冷清 K 线自动半透明淡化，只让真金白银活跃 K 线的极端分歧与一致高亮跳出来。
 
-## 1. 核心计算逻辑与三个回看窗口（全部只取截至上一根收盘 K 线）
+## 1. 核心公式与回看周期（全部严格零前视，只取截至上一根收盘）
 
-1. **RVOL 标准差异动检测（原版 `rvol_len = 50` 根不变）**：
-   - 取前 50 根成交量均值 `vol_mean` 与总体标准差 `vol_std`；
-   - `rvol = volume / vol_mean`，`z_score = (volume - vol_mean) / vol_std`；
-   - 默认按 `标准差 (均值 + 2.0σ)` 判定放量异动 `is_spike`。
-2. **去市值/股价膨胀的相对成交额与相对净涨跌（零前视基准）**：
-   - **相对成交额倍数 `rv_dv`**：`今日美元成交额 dv ÷ 过去 120 根美元成交额中位数 dv_base`；
-   - **相对净涨跌倍数 `rel_move`**：`(|收盘 - 开盘| / 开盘) ÷ 近期日常波动率 sigma_base`（`sigma_base` 为半衰期 25 根 EWMA：美股 Yang-Zhang / 加密 Garman-Klass，取上一根收盘值）。
-3. **单位波动耗资比与两年历史分位（`pct_lookback`：美股自动 `504` 根 / 加密自动 `730` 根）**：
-   - **`impact_cost = rv_dv / max(rel_move, 0.05)`**（即：推动 1 倍日常净涨跌，花了平时几倍的美元成交额；`0.05` 托底防止十字星 `Close == Open` 除以 0，同时让巨量十字星排进 `P99` 强分歧，而低量十字星不会挤占高分位）；
-   - **两年分位 `impact_pct`**：将当根 `impact_cost` 放入过去最多 `pct_lookback` 根有效 K 线中排百分位（满 20 根起算）。
+1. **相对日常成交额倍数 `rv_dv`**（120 根窗口）：
+   `rv_dv = 今日美元成交额 dv ÷ 过去 120 根美元成交额中位数 dv_base`
+2. **相对日常波动的净涨跌倍数 `rel_move`**（25 根半衰期 EWMA 波动率 `sigma_base`）：
+   `rel_move = (|收盘 - 开盘| / 开盘) ÷ sigma_base`（美股用 Yang-Zhang，加密用 Garman-Klass 24h）
+3. **单位波动耗资比与两年分位 `impact_pct`**（美股自动 `504` 根 / 加密自动 `730` 根，可手调）：
+   `impact_cost = rv_dv ÷ max(rel_move, 0.05)` → 放入过去最多两年有效 K 线中排 `0 ~ 100` 百分位（满 20 根起算）。
 
-## 2. 返回字典契约（共 19 键）
+## 2. Python 返回字典契约（共 16 键）
 
-- `np.float64` (15)：`vol_mean`, `vol_std`, `rvol`, `z_score`, `thresh_vol`, `sigma`, `sigma_base`, `dv`, `dv_base`, `rv_dv`, `amp_sigma`, `rel_move`, `ber`, `impact_cost`, `impact_pct`
-- `np.bool_` (4)：`warm`, `live`, `is_up`, `is_spike`
-
-## 3. Python 调用示例
+- `np.float64` (10)：`sigma`, `sigma_base`, `dv`, `dv_base`, `rv_dv`, `amp_sigma`, `rel_move`, `ber`, `impact_cost`, `impact_pct`
+- `np.bool_` (6)：`warm`, `live`, `is_up`, `is_active`, `high_disagreement`, `high_consensus`
 
 ```python
 from src.indicators import compute_vol_impact
 
 out = compute_vol_impact(opens, highs, lows, closes, volumes, market="equity")
-print(out["z_score"][-1], out["impact_pct"][-1])
+print(out["impact_pct"][-1], out["high_disagreement"][-1], out["high_consensus"][-1])
 ```
