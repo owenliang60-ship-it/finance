@@ -1287,5 +1287,183 @@ def test_codex_round2_eight_hardening_invariants(tmp_path, monkeypatch):
     assert res_url_tkr["status"] == "unavailable"
 
 
+# ---------------------------------------------------------------------------
+# Extremity v6.1 + IQ150 Coupling Tests (Task 1)
+# ---------------------------------------------------------------------------
+
+
+def test_regime_meta_v61_labels_and_scorecard_truncation():
+    label, col, bg = rhtml.regime_meta(-3)
+    assert label == "-3 恐慌急杀 · 禁个股/杠杆接刀"
+    assert col == "#c23028"
+    assert bg == "#fdf1f0"
+
+    sym = _minimal_symbol("QQQ")
+    sym["extremity"]["regime_code"] = -3
+    sym["extremity"]["z_sigma"] = -2.65
+    sym["extremity"]["s_pct_extreme"] = -115.0
+    html_out = rhtml.render_html({
+        "mode": "daily",
+        "report_date": "2026-12-07",
+        "symbols": [sym],
+        "overview_bullets": ["QQQ 耦合拍板"],
+    })
+    score_start = html_out.index('class="score-grid"')
+    card_start = html_out.index('class="sym-card"')
+    score_slice = html_out[score_start:card_start]
+    card_slice = html_out[card_start:]
+
+    assert ">-3 恐慌急杀<" in score_slice
+    assert "禁个股/杠杆接刀" not in score_slice
+    assert "-3 恐慌急杀 · 禁个股/杠杆接刀" in card_slice
+
+
+def test_svg_extremity_gauge_v61_thresholds_ticks_nan_and_extreme_clamp():
+    # Three-tier color thresholds
+    sym_blue = _minimal_symbol("BTC")
+    sym_blue["extremity"]["z_sigma"] = 1.8
+    sym_blue["extremity"]["s_pct_extreme"] = 30.0
+    svg_blue = rhtml.svg_extremity_gauge(sym_blue)
+    assert 'fill="#0f5ca8"' in svg_blue
+
+    sym_warn = _minimal_symbol("QQQ")
+    sym_warn["extremity"]["z_sigma"] = -2.2
+    sym_warn["extremity"]["s_pct_extreme"] = -60.0
+    svg_warn = rhtml.svg_extremity_gauge(sym_warn)
+    assert 'fill="#b86e00"' in svg_warn
+
+    sym_ext = _minimal_symbol("SOXX")
+    sym_ext["extremity"]["z_sigma"] = -3.14
+    sym_ext["extremity"]["s_pct_extreme"] = -204.24
+    svg_ext = rhtml.svg_extremity_gauge(sym_ext)
+    assert 'fill="#c23028"' in svg_ext
+
+    # v6.1 ticks present, legacy v6.0 ticks absent
+    for tick in ("-2.5σ", "-2σ", "+2σ", "+2.5σ"):
+        assert f">{tick}<" in svg_ext
+    assert "-1.5" not in svg_ext
+    assert "+1.5" not in svg_ext
+
+    # Non-overlapping anchor check for -2.5σ (end) and -2σ (start)
+    m_m25 = re.search(r'<text x="([0-9.]+)"[^>]*text-anchor="end"[^>]*>-2\.5σ</text>', svg_ext)
+    m_m20 = re.search(r'<text x="([0-9.]+)"[^>]*text-anchor="start"[^>]*>-2σ</text>', svg_ext)
+    assert m_m25 is not None and m_m20 is not None
+    x_m25 = float(m_m25.group(1))
+    x_m20 = float(m_m20.group(1))
+    assert x_m25 < x_m20
+    assert (x_m20 - x_m25) >= 18.0
+
+    # Extreme clamp preserves true reading text while clamping SVG geometry
+    assert ">-3.14σ<" in svg_ext
+    m_top_txt = re.search(r'<text x="([0-9.]+)" y="15"[^>]*>-3\.14σ</text>', svg_ext)
+    assert m_top_txt is not None
+    assert float(m_top_txt.group(1)) >= 34.0
+
+    m_dot = re.search(r'<circle cx="([0-9.]+)" cy="29"', svg_ext)
+    assert m_dot is not None
+    assert 18.0 <= float(m_dot.group(1)) < 56.0
+
+    assert ">-204.2%<" in svg_ext
+    m_sbar = re.search(r'<rect x="([0-9.]+)" y="70" width="([0-9.]+)" height="7" rx="3" fill="#c23028"/>', svg_ext)
+    assert m_sbar is not None
+    bx, bw = float(m_sbar.group(1)), float(m_sbar.group(2))
+    assert 18.0 <= bx <= 282.0
+    assert 18.0 <= (bx + bw) <= 282.0
+    # ±100% extreme tick lines on speed bar
+    assert 'x1="84.0" y1="68" x2="84.0" y2="79"' in svg_ext
+    assert 'x1="216.0" y1="68" x2="216.0" y2="79"' in svg_ext
+
+    # Non-finite / invalid z_sigma fail-closed
+    for bad_z in (float("nan"), float("inf"), "NaN", "N/A"):
+        sym_bad = _minimal_symbol("BAD")
+        sym_bad["extremity"]["z_sigma"] = bad_z
+        out_bad = rhtml.svg_extremity_gauge(sym_bad)
+        assert "极端度数据不可用" in out_bad
+
+    # Valid z_sigma with invalid s_pct_extreme omits speed bar safely
+    for bad_s in ("Infinity", float("nan"), "bad"):
+        sym_bad_s = _minimal_symbol("BADS")
+        sym_bad_s["extremity"]["z_sigma"] = -2.6
+        sym_bad_s["extremity"]["s_pct_extreme"] = bad_s
+        out_bad_s = rhtml.svg_extremity_gauge(sym_bad_s)
+        assert ">-2.60σ<" in out_bad_s
+        assert "5日速度 S 占极值" not in out_bad_s
+        assert "inf" not in out_bad_s.lower()
+        assert "nan" not in out_bad_s.lower()
+
+
+def test_symbol_card_extremity_bands_v61_partial_and_legacy_v60_compat():
+    # Full v6.1
+    sym_full = _minimal_symbol("BTC")
+    sym_full["extremity"].update({
+        "mid": -0.01,
+        "band_p20": 1.87,
+        "band_m20": -2.00,
+        "band_p25": 2.34,
+        "band_m25": -2.50,
+    })
+    out_full = rhtml.render_symbol_card(sym_full, 0)
+    assert "±2.0σ (+1.87 / -2.00) · ±2.5σ (+2.34 / -2.50)" in out_full
+    assert "±1.5σ" not in out_full
+
+    # Partial v6.1
+    sym_partial = _minimal_symbol("QQQ")
+    sym_partial["extremity"].update({"band_p20": 1.87})
+    out_partial = rhtml.render_symbol_card(sym_partial, 1)
+    assert "±2.0σ (+1.87 / —) · ±2.5σ (— / —)" in out_partial
+    assert "±1.5σ" not in out_partial
+
+    # Empty (no band_* keys)
+    sym_empty = _minimal_symbol("SOXX")
+    out_empty = rhtml.render_symbol_card(sym_empty, 2)
+    assert "±2.0σ (— / —) · ±2.5σ (— / —)" in out_empty
+    assert "±1.5σ" not in out_empty
+
+    # Legacy v6.0 archive
+    sym_v60 = _minimal_symbol("LEGACY")
+    sym_v60["extremity"].update({
+        "band_p15": 1.40,
+        "band_m15": -1.51,
+        "band_p20": 1.87,
+        "band_m20": -2.00,
+    })
+    out_v60 = rhtml.render_symbol_card(sym_v60, 3)
+    assert "±1.5σ (+1.40 / -1.51) · ±2.0σ (+1.87 / -2.00)" in out_v60
+    assert "±2.5σ" not in out_v60
+
+
+def test_render_traders_section_instrument_framing_and_y3_warn():
+    assert rhtml.render_traders_section({}) == ""
+
+    traders = {
+        "bitcow": {
+            "stance": "隐波读数测试 <script>alert(1)</script>",
+            "flat_setups": [
+                {"symbol": "BTC", "setup": "N2A 隐波回落", "detail": "测试明细 <script>alert(1)</script>"}
+            ],
+            "holding_checks": ["核对持仓"],
+            "btc_key_levels": [{"label": "50W SMA", "value": "80000"}],
+        },
+        "yuren": {
+            "stance": "筹码清算读数",
+            "setups": [
+                {"symbol": "BTC", "setup": "Y3 高位动能衰减", "detail": "顶背离警示"},
+                {"symbol": "QQQ", "setup": "Y2 恐慌出清", "detail": "放量测试"},
+                {"symbol": "SOXX", "setup": "Y1 主跌延续", "detail": "未进超跌区"},
+            ],
+        },
+    }
+    out = rhtml.render_traders_section(traders)
+    assert "三、奶牛 &amp; 余人仪表读数 + 持仓防回吐" in out
+    assert "如果你现在空仓" not in out
+    assert "期权定价读数（测隐波贵贱与期限 · 仅作仪表不跟单）" in out
+    assert "筹码与清算读数（测边际卖盘出清与主跌刹车）" in out
+    assert '<span class="pill pill-warn">Y3 高位动能衰减</span>' in out
+    assert '<span class="pill pill-bull">Y2 恐慌出清</span>' in out
+    assert '<span class="pill pill-bear">Y1 主跌延续</span>' in out
+    assert "<script>alert(1)</script>" not in out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
+
+
 if __name__ == "__main__":
     unittest.main()

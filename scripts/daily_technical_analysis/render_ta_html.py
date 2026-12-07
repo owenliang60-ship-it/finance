@@ -77,7 +77,7 @@ def pct_color(pct: float | None, invert: bool = False) -> str:
 
 def regime_meta(code: Any) -> tuple[str, str, str]:
     mapping = {
-        -3: ("-3 恐慌急杀 · 慎接飞刀", "#c23028", "#fdf1f0"),
+        -3: ("-3 恐慌急杀 · 禁个股/杠杆接刀", "#c23028", "#fdf1f0"),
         -2: ("-2 减速超跌 · 观察企稳", "#c25700", "#fff4e8"),
         -1: ("-1 超跌警戒 · 弱势下探", "#a16207", "#fef8ec"),
         0: ("0 常态区间", "#475569", "#f1f5f9"),
@@ -227,22 +227,24 @@ def svg_price_ruler(sym: dict[str, Any]) -> str:
 
 def svg_extremity_gauge(sym: dict[str, Any]) -> str:
     ext = sym.get("extremity") or {}
-    z_sig = ext.get("z_sigma")
-    s_ext = ext.get("s_pct_extreme")
-    if z_sig is None:
+    ok_z, z = _parse_finite_float(ext.get("z_sigma"), positive=False, allow_none=False)
+    if not ok_z or z is None:
         return '<div class="chart-empty">极端度数据不可用</div>'
 
-    z = float(z_sig)
-    z_clamped = max(-3.0, min(3.0, z))
-    zx = 18.0 + (z_clamped + 3.0) / 6.0 * 264.0
-    z_col = "#c23028" if abs(z) >= 2.0 else ("#b86e00" if abs(z) >= 1.5 else "#0f5ca8")
+    def sx_pos(sigma: float) -> float:
+        return 18.0 + (sigma + 3.5) / 7.0 * 264.0
+
+    z_clamped = max(-3.5, min(3.5, z))
+    zx = sx_pos(z_clamped)
+    zx_txt = max(34.0, min(266.0, zx))
+    z_col = "#c23028" if abs(z) >= 2.5 else ("#b86e00" if abs(z) >= 2.0 else "#0f5ca8")
 
     s_svg = ""
-    if s_ext is not None:
-        s = float(s_ext)
-        s_clamped = max(-150.0, min(150.0, s))
+    ok_s, s = _parse_finite_float(ext.get("s_pct_extreme"), positive=False, allow_none=False)
+    if ok_s and s is not None:
+        s_clamped = max(-200.0, min(200.0, s))
         mid_x = 150.0
-        sx = mid_x + (s_clamped / 150.0) * 132.0
+        sx = mid_x + (s_clamped / 200.0) * 132.0
         s_col = "#167c47" if s >= 0 else "#c23028"
         bx = min(mid_x, sx)
         bw = max(2.0, abs(sx - mid_x))
@@ -250,30 +252,40 @@ def svg_extremity_gauge(sym: dict[str, Any]) -> str:
         <text x="18" y="64" fill="#5a6578" font-size="9">5日速度 S 占极值</text>
         <text x="282" y="64" text-anchor="end" fill="{s_col}" font-size="9.5" font-weight="700">{s:+.1f}%</text>
         <rect x="18" y="70" width="264" height="7" rx="3.5" fill="#e8eef6"/>
+        <line x1="84.0" y1="68" x2="84.0" y2="79" stroke="#cbd5e1" stroke-width="1"/>
         <line x1="150" y1="68" x2="150" y2="79" stroke="#94a3b8" stroke-width="1"/>
+        <line x1="216.0" y1="68" x2="216.0" y2="79" stroke="#cbd5e1" stroke-width="1"/>
         <rect x="{bx:.1f}" y="70" width="{bw:.1f}" height="7" rx="3" fill="{s_col}"/>"""
 
-    def sx_pos(sigma: float) -> float:
-        return 18.0 + (sigma + 3.0) / 6.0 * 264.0
-
-    x_m2, x_m15, x_0, x_p15, x_p2 = sx_pos(-2), sx_pos(-1.5), sx_pos(0), sx_pos(1.5), sx_pos(2)
+    x_m25, x_m20, x_0, x_p20, x_p25 = (
+        sx_pos(-2.5),
+        sx_pos(-2.0),
+        sx_pos(0.0),
+        sx_pos(2.0),
+        sx_pos(2.5),
+    )
     return f"""
     <div class="mini-chart">
       <div class="mini-chart-title">双轴极端度位置 Z (σ) &amp; 5日速度 S</div>
       <svg viewBox="0 0 300 90" width="100%">
-        <rect x="18" y="24" width="{x_m2-18:.1f}" height="10" rx="2" fill="#c23028" opacity="0.22"/>
-        <rect x="{x_m2:.1f}" y="24" width="{x_m15-x_m2:.1f}" height="10" fill="#d97706" opacity="0.20"/>
-        <rect x="{x_m15:.1f}" y="24" width="{x_p15-x_m15:.1f}" height="10" fill="#cbd5e1" opacity="0.55"/>
-        <rect x="{x_p15:.1f}" y="24" width="{x_p2-x_p15:.1f}" height="10" fill="#d97706" opacity="0.20"/>
-        <rect x="{x_p2:.1f}" y="24" width="{282-x_p2:.1f}" height="10" rx="2" fill="#c23028" opacity="0.22"/>
+        <rect x="18" y="24" width="{x_m25-18:.1f}" height="10" rx="2" fill="#c23028" opacity="0.22"/>
+        <rect x="{x_m25:.1f}" y="24" width="{x_m20-x_m25:.1f}" height="10" fill="#d97706" opacity="0.20"/>
+        <rect x="{x_m20:.1f}" y="24" width="{x_p20-x_m20:.1f}" height="10" fill="#cbd5e1" opacity="0.55"/>
+        <rect x="{x_p20:.1f}" y="24" width="{x_p25-x_p20:.1f}" height="10" fill="#d97706" opacity="0.20"/>
+        <rect x="{x_p25:.1f}" y="24" width="{282-x_p25:.1f}" height="10" rx="2" fill="#c23028" opacity="0.22"/>
         <line x1="{x_0:.1f}" y1="21" x2="{x_0:.1f}" y2="37" stroke="#94a3b8" stroke-width="1"/>
-        <text x="{x_m2:.1f}" y="47" text-anchor="middle" fill="#c23028" font-size="8.5">-2σ</text>
-        <text x="{x_m15:.1f}" y="47" text-anchor="middle" fill="#b86e00" font-size="8.5">-1.5</text>
-        <text x="{x_0:.1f}" y="47" text-anchor="middle" fill="#64748b" font-size="8.5">0</text>
-        <text x="{x_p15:.1f}" y="47" text-anchor="middle" fill="#b86e00" font-size="8.5">+1.5</text>
-        <text x="{x_p2:.1f}" y="47" text-anchor="middle" fill="#c23028" font-size="8.5">+2σ</text>
+        <line x1="{x_m25:.1f}" y1="34" x2="{x_m25:.1f}" y2="38" stroke="#c23028" stroke-width="1"/>
+        <line x1="{x_m20:.1f}" y1="34" x2="{x_m20:.1f}" y2="38" stroke="#b86e00" stroke-width="1"/>
+        <line x1="{x_0:.1f}" y1="34" x2="{x_0:.1f}" y2="38" stroke="#94a3b8" stroke-width="1"/>
+        <line x1="{x_p20:.1f}" y1="34" x2="{x_p20:.1f}" y2="38" stroke="#b86e00" stroke-width="1"/>
+        <line x1="{x_p25:.1f}" y1="34" x2="{x_p25:.1f}" y2="38" stroke="#c23028" stroke-width="1"/>
+        <text x="{x_m25-2:.1f}" y="47" text-anchor="end" fill="#c23028" font-size="8">-2.5σ</text>
+        <text x="{x_m20+1:.1f}" y="47" text-anchor="start" fill="#b86e00" font-size="8">-2σ</text>
+        <text x="{x_0:.1f}" y="47" text-anchor="middle" fill="#64748b" font-size="8">0</text>
+        <text x="{x_p20-1:.1f}" y="47" text-anchor="end" fill="#b86e00" font-size="8">+2σ</text>
+        <text x="{x_p25+2:.1f}" y="47" text-anchor="start" fill="#c23028" font-size="8">+2.5σ</text>
         <circle cx="{zx:.1f}" cy="29" r="5.5" fill="{z_col}" stroke="#ffffff" stroke-width="2"/>
-        <text x="{zx:.1f}" y="15" text-anchor="middle" fill="{z_col}" font-size="10" font-weight="700">{z:+.2f}σ</text>
+        <text x="{zx_txt:.1f}" y="15" text-anchor="middle" fill="{z_col}" font-size="10" font-weight="700">{z:+.2f}σ</text>
         {s_svg}
       </svg>
     </div>"""
@@ -425,7 +437,14 @@ def render_traders_section(traders: dict[str, Any]) -> str:
         out = []
         for it in items:
             tag = esc(it.get("setup") or "观望")
-            tag_cls = "pill-bull" if any(k in tag for k in ("N1", "N2A", "N2B", "Y2")) else ("pill-bear" if any(k in tag for k in ("N3", "Y1", "Y3")) else "pill-muted")
+            if any(k in tag for k in ("N1", "N2A", "N2B", "Y2")):
+                tag_cls = "pill-bull"
+            elif any(k in tag for k in ("N3", "Y1")):
+                tag_cls = "pill-bear"
+            elif any(k in tag for k in ("Y3",)):
+                tag_cls = "pill-warn"
+            else:
+                tag_cls = "pill-muted"
             out.append(f"""
             <div class="setup-item">
               <div class="setup-top"><b>{esc(it.get('symbol'))}</b><span class="pill {tag_cls}">{tag}</span></div>
@@ -442,20 +461,20 @@ def render_traders_section(traders: dict[str, Any]) -> str:
 
     return f"""
     <section class="section">
-      <h2>三、奶牛 &amp; 余人实战推演 + 持仓排查</h2>
+      <h2>三、奶牛 &amp; 余人仪表读数 + 持仓防回吐</h2>
       <div class="trader-grid">
         <div class="trader-card">
-          <div class="trader-title">🐮 奶牛 (@Yanakz3) · 期权买方 + 持仓防回吐</div>
+          <div class="trader-title">🐮 奶牛 (@Yanakz3) · 期权隐波仪表 + 持仓防回吐</div>
           <div class="trader-stance">{esc(cow.get('stance'))}</div>
-          <div class="sub-label">如果你现在空仓</div>
+          <div class="sub-label">期权定价读数（测隐波贵贱与期限 · 仅作仪表不跟单）</div>
           {render_setup_list(cow.get('flat_setups') or [])}
           {f'<div class="sub-label">如果你已有持仓（需人工核对持仓）</div><ul class="check-list">{checks}</ul>' if checks else ''}
           {f'<div class="sub-label">BTC 关键观察价位</div><div class="level-row">{levels}</div>' if levels else ''}
         </div>
         <div class="trader-card">
-          <div class="trader-title">🗡️ 余人 (@yuren477) · 永续 / 正股重锤视角</div>
+          <div class="trader-title">🗡️ 余人 (@yuren477) · 筹码清算与动量仪表</div>
           <div class="trader-stance">{esc(yuren.get('stance'))}</div>
-          <div class="sub-label">三标的逐一推演</div>
+          <div class="sub-label">筹码与清算读数（测边际卖盘出清与主跌刹车）</div>
           {render_setup_list(yuren.get('setups') or [])}
         </div>
       </div>
@@ -491,6 +510,21 @@ def render_symbol_card(sym: dict[str, Any], idx: int) -> str:
             d_tag = ' <span class="pill pill-warn">超跌</span>'
 
     unit = v.get("unit") or ""
+    is_legacy_v60_bands = (
+        e.get("band_p25") is None
+        and e.get("band_m25") is None
+        and (e.get("band_p15") is not None or e.get("band_m15") is not None)
+    )
+    if is_legacy_v60_bands:
+        bands_str = (
+            f"±1.5σ ({fmt_num(e.get('band_p15'), signed=True)} / {fmt_num(e.get('band_m15'), signed=True)})"
+            f" · ±2.0σ ({fmt_num(e.get('band_p20'), signed=True)} / {fmt_num(e.get('band_m20'), signed=True)})"
+        )
+    else:
+        bands_str = (
+            f"±2.0σ ({fmt_num(e.get('band_p20'), signed=True)} / {fmt_num(e.get('band_m20'), signed=True)})"
+            f" · ±2.5σ ({fmt_num(e.get('band_p25'), signed=True)} / {fmt_num(e.get('band_m25'), signed=True)})"
+        )
 
     return f"""
     <article class="sym-card" id="sym-{esc(sym.get('ticker', idx))}">
@@ -546,7 +580,7 @@ def render_symbol_card(sym: dict[str, Any], idx: int) -> str:
           <div class="panel-title">板块二：极端（Extremity Z+S + 原版偏离 D）</div>
           <table>
             <tr><td>盘面定性</td><td><span style="color:{reg_col};font-weight:700;">{esc(reg_label)}</span></td></tr>
-            <tr><td>位置 Z</td><td><b>{fmt_num(e.get('z_val'))} ({fmt_num(e.get('z_sigma'), signed=True, suffix='σ')})</b><div class="sub-td">中枢 {fmt_num(e.get('mid'), signed=True)} · ±1.5σ ({fmt_num(e.get('band_p15'), signed=True)} / {fmt_num(e.get('band_m15'), signed=True)}) · ±2σ ({fmt_num(e.get('band_p20'), signed=True)} / {fmt_num(e.get('band_m20'), signed=True)})</div></td></tr>
+            <tr><td>位置 Z</td><td><b>{fmt_num(e.get('z_val'))} ({fmt_num(e.get('z_sigma'), signed=True, suffix='σ')})</b><div class="sub-td">中枢 {fmt_num(e.get('mid'), signed=True)} · {bands_str}</div></td></tr>
             <tr><td>Z 2年分位</td><td><b>{fmt_num(e.get('z_2y_pct'), 2, suffix='%')}</b></td></tr>
             <tr><td>5日速度 S</td><td>{fmt_num(e.get('s_val'), signed=True)}（{fmt_num(e.get('s_pct_extreme'), 2, signed=True, suffix='%极值')}）</td></tr>
             <tr><td>S 2年分位</td><td>{fmt_num(e.get('s_2y_pct'), 2, suffix='%')}</td></tr>
