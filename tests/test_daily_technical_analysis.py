@@ -1465,5 +1465,73 @@ def test_render_traders_section_instrument_framing_and_y3_warn():
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
 
 
+def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
+    repo_root = Path(__file__).resolve().parents[1]
+
+    skill_text = (repo_root / "docs" / "skills" / "technical-analysis" / "SKILL.md").read_text(encoding="utf-8")
+    for token in (
+        "USER;8655a6df5f3341c2b1ce7b0417bb5848",
+        "Extremity v6.1",
+        "±2.0σ",
+        "±2.5σ",
+        "return_bars: 35",
+        "恐慌急杀 · 慎接飞刀",
+        "1234",
+        "last_bar_forming",
+    ):
+        assert token in skill_text, f"SKILL.md missing {token}"
+    for stale in (
+        "USER;7f326d06847949d88ec575d7c06df095",
+        "Extremity v6.0",
+        "±1.5σ",
+        "禁止给「可抄底」结论",
+    ):
+        assert stale not in skill_text, f"SKILL.md still contains stale {stale}"
+
+    playbook_text = (
+        repo_root / "scripts" / "daily_technical_analysis" / "trader_setup_playbook.md"
+    ).read_text(encoding="utf-8")
+    for token in (
+        "2.0σ",
+        "2.5σ",
+        "0.718",
+        "0.684",
+        "0.631",
+        "量能 Z",
+        "仪表读数",
+        "需人工核对",
+        "-1.2σ",
+    ):
+        assert token in playbook_text, f"playbook missing {token}"
+    for stale in ("1~7DTE", "3~7DTE", "如果你现在空仓"):
+        assert stale not in playbook_text, f"playbook still contains stale {stale}"
+
+    sidecar_cfg = json.loads(
+        (repo_root / "scripts" / "daily_technical_analysis" / "sidecar.json").read_text(encoding="utf-8")
+    )
+    grants = sidecar_cfg["agent_permissions"]["access_grants"]
+    assert len(grants) == 14
+    assert "mcp(tradingview/mcp-tv-search-symbols)" in grants
+    for g in grants:
+        assert ".env" not in g
+        assert "*" not in g
+
+    prompt = sidecar_cfg["args"][-1]
+    for token in (
+        "return_bars=35",
+        "last_bar_forming",
+        "band_p25",
+        "±2.5σ",
+        "首颗",
+        "需人工核对",
+        "休市",
+        "active_holdings",
+        "active_positions",
+        "韩股",
+    ):
+        assert token in prompt, f"sidecar prompt missing {token}"
+    assert "±1.5σ" not in prompt
+
+
 if __name__ == "__main__":
     unittest.main()
