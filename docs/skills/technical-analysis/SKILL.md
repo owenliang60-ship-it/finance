@@ -24,8 +24,8 @@ arguments:
 ## 执行流程与 Fail-Closed 门控
 
 1. 默认 `timeframe = "1D"`；裸代码先调 `tradingview:mcp-tv-search-symbols` 确认 `EXCHANGE:TICKER`（美股优先 NASDAQ/NYSE/AMEX，加密优先 `BINANCE:xxxUSDT`），禁止猜测。
-2. 同轮并行调 `mcp-tv-get-ohlcv`（`count: 11`）+ `#2` `mcp-tv-run-pine-indicator`（`return_bars: 11`）+ `#1` 与 `#3` `mcp-tv-run-pine-indicator`（`timeframe="1D"` 时传 `return_bars: 35`，用于核验近 30 交易日首颗红菱形与翻多重置）；剔除未收盘末根后按已收盘时间戳对齐 `#1/#2/#3` 与 OHLCV，面板近 10 根展示取最新 10 根已收盘日线（`Y2` 核查末 2 根已收盘日线）；跑 1D 时建议顺带拉 `#1` 的 1W 作大级别背景。
-3. **已收盘对齐与 Fail-Closed**：若返回序列末根 `last_bar_forming=true`，必须先剔除未收盘末根再按已收盘时间戳对齐 `#1/#2/#3` 与 OHLCV；任一 MCP 失败/超时/未授权立即报错停止，不估数填补；用 `metainfo.plots[].title` 匹配 `plot_id`（`#3` 红菱形按云端原 plot title `恐慌急杀 · 慎接飞刀` 或 `MCP_盘面定性码 == -3` 匹配，翻多严格判 `== 1`，严禁把 `null` 当翻多）；v6.1 的 `MCP_Z历史分位 / MCP_S历史分位` 仅计算最后 2 根，更早历史根为 `null` 属正常设计非降级。
+2. 同轮并行调 `mcp-tv-get-ohlcv`（`count: 11`）+ `#2` `mcp-tv-run-pine-indicator`（`return_bars: 11`）+ `#1` 与 `#3` `mcp-tv-run-pine-indicator`（`timeframe="1D"` 时传 `return_bars: 35`，用于核验近 30 交易日首颗红菱形与翻多重置）；跑 1D 时建议顺带拉 `#1` 的 1W 作大级别背景。
+3. **两级已收盘对齐与 Fail-Closed**：若返回序列末根 `last_bar_forming=true`，先剔除未收盘末根；**首颗红菱形与翻多核验只对齐完整的 `#1/#3` 已收盘历史（35 根剔除未收盘末根后约 34 根，不被 11 根的 OHLCV/`#2` 截短）；面板近 10 根展示与 `Y2` 再按 OHLCV 与 `#1/#2/#3` 四路共同已收盘时间戳对齐取末 10 根与末 2 根**。任一 MCP 失败/超时/未授权立即报错停止，不估数填补；用 `metainfo.plots[].title` 匹配 `plot_id`（`#3` 红菱形按云端原 plot title `恐慌急杀 · 慎接飞刀` 或 `MCP_盘面定性码 == -3` 匹配，翻多严格判 `== 1`，严禁把 `null` 当翻多）；v6.1 的 `MCP_Z历史分位 / MCP_S历史分位` 仅计算最后 2 根，更早历史根为 `null` 属正常设计非降级。
 4. 禁止手写 HTML：组装全量 JSON（`extremity` 填 `band_p20 / band_m20 / band_p25 / band_m25`）通过 stdin 调 `/Users/owen/.gemini/config/sidecars/daily-technical-analysis/render_ta_html.py --output "/Users/owen/CC workspace/Finance/notes/ta/YYYY-MM-DD_<SYMBOL>_技术分析.html"`（字段契约直接读该脚本）。
 
 ## 判读映射与防误判硬规则

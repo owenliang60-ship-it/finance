@@ -1525,6 +1525,8 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
         "last_bar_forming",
         "排他",
         "且非",
+        "只对齐完整的 `#1/#3`",
+        "四路共同已收盘时间戳",
     ):
         assert token in skill_text, f"SKILL.md missing {token}"
     for stale in (
@@ -1560,15 +1562,22 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
     for stale in ("1~7DTE", "3~7DTE", "如果你现在空仓", "第 4 格折价", "0·ST空"):
         assert stale not in playbook_text, f"playbook still contains stale {stale}"
 
-    # Per-ticker line check: 3 limit buy rungs + separate full-position hard stop
+    # Per-ticker line check: bind 3 limit buy rungs to "挂" and full-position hard stop to "满仓硬止损锁死"
     pb_lines = playbook_text.splitlines()
     for ticker, rungs, stop in (
         ("QQQ", "0.95 / 0.90 / 0.85", "0.718"),
         ("SOXX", "0.93 / 0.86 / 0.79", "0.684"),
         ("BTC", "0.90 / 0.80 / 0.70", "0.631"),
     ):
-        matched = [ln for ln in pb_lines if ticker in ln and rungs in ln and stop in ln]
-        assert matched, f"playbook missing {ticker} line with rungs {rungs} and hard stop {stop}"
+        buy_phrase = f"挂 **`{rungs} × P1`**"
+        stop_phrase = f"满仓硬止损锁死 **`{stop} × P1`**"
+        matched = [
+            ln for ln in pb_lines
+            if ticker in ln and buy_phrase in ln and stop_phrase in ln
+        ]
+        assert matched, (
+            f"playbook missing {ticker} line binding '{buy_phrase}' and '{stop_phrase}'"
+        )
 
     sidecar_cfg = json.loads(
         (repo_root / "scripts" / "daily_technical_analysis" / "sidecar.json").read_text(encoding="utf-8")
@@ -1586,6 +1595,8 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
         "return_bars=11",
         "return_bars=35",
         "last_bar_forming",
+        "只对齐完整的 `#1/#3`",
+        "四路共同已收盘时间戳",
         "band_p25",
         "±2.5σ",
         "首颗",
