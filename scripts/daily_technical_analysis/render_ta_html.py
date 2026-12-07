@@ -436,12 +436,14 @@ def render_traders_section(traders: dict[str, Any]) -> str:
     def render_setup_list(items: list[dict[str, Any]]) -> str:
         out = []
         for it in items:
-            tag = esc(it.get("setup") or "观望")
-            if any(k in tag for k in ("N1", "N2A", "N2B", "Y2")):
+            raw_setup = it.get("setup") or "观望"
+            tag = esc(raw_setup)
+            raw_upper = str(raw_setup).strip().upper()
+            if re.match(r"^(N1|N2A|N2B|Y2)(?:\b|[^A-Z0-9])", raw_upper):
                 tag_cls = "pill-bull"
-            elif any(k in tag for k in ("N3", "Y1")):
+            elif re.match(r"^(N3|Y1)(?:\b|[^A-Z0-9])", raw_upper):
                 tag_cls = "pill-bear"
-            elif any(k in tag for k in ("Y3",)):
+            elif re.match(r"^Y3(?:\b|[^A-Z0-9])", raw_upper):
                 tag_cls = "pill-warn"
             else:
                 tag_cls = "pill-muted"
@@ -1394,6 +1396,16 @@ def render_active_positions_section(reconciled: dict[str, Any] | None) -> tuple[
     return (html_block, banner_alerts)
 
 
+def _parse_iso_date(raw: Any) -> dt.date | None:
+    s = str(raw or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
 def render_html(data: dict[str, Any]) -> str:
     mode = data.get("mode", "daily")
     title = data.get("title") or ("未来资本 · 每日三标的四维技术与期权晨报" if mode == "daily" else "未来资本 · 技术分析报告")
@@ -1422,8 +1434,24 @@ def render_html(data: dict[str, Any]) -> str:
         )
         active_pos_sec, pos_banner_alerts = render_active_positions_section(reconciled_positions)
 
+    render_symbols = symbols
+    if mode == "daily" and symbols:
+        rpt_d = _parse_iso_date(report_date)
+        if rpt_d is not None:
+            cutoff_d = rpt_d - dt.timedelta(days=1)
+            filtered_syms = []
+            for s in symbols:
+                bar_d = _parse_iso_date(s.get("bar_date")) if isinstance(s, dict) else None
+                if bar_d is not None and bar_d < cutoff_d and s.get("new_alerts"):
+                    s_copy = dict(s)
+                    s_copy["new_alerts"] = []
+                    filtered_syms.append(s_copy)
+                else:
+                    filtered_syms.append(s)
+            render_symbols = filtered_syms
+
     all_alerts = list(pos_banner_alerts)
-    for s in symbols:
+    for s in render_symbols:
         for a in (s.get("new_alerts") or []):
             all_alerts.append(f"{s.get('ticker')}: {a}")
 
@@ -1433,9 +1461,9 @@ def render_html(data: dict[str, Any]) -> str:
         alert_banner = f'<div class="alert-banner"><div class="banner-title">当日新触发预警线</div>{items}</div>'
 
     scorecards = ""
-    if mode == "daily" and symbols:
+    if mode == "daily" and render_symbols:
         cards = []
-        for s in symbols:
+        for s in render_symbols:
             e = s.get("extremity") or {}
             d = s.get("original_d") or {}
             v = s.get("volume") or {}
@@ -1475,7 +1503,7 @@ def render_html(data: dict[str, Any]) -> str:
 
     vol_sec = render_vol_env_section(data.get("vol_env") or {}, data.get("vol_summary") or "")
     traders_sec = render_traders_section(data.get("traders") or {})
-    sym_cards = "".join(render_symbol_card(s, i) for i, s in enumerate(symbols))
+    sym_cards = "".join(render_symbol_card(s, i) for i, s in enumerate(render_symbols))
     sec4_title = "四、分标的完整三板块面板" if mode == "daily" else "三板块技术分析面板"
 
     return f"""<!DOCTYPE html>

@@ -1319,24 +1319,24 @@ def test_regime_meta_v61_labels_and_scorecard_truncation():
 
 
 def test_svg_extremity_gauge_v61_thresholds_ticks_nan_and_extreme_clamp():
-    # Three-tier color thresholds
+    # Three-tier color thresholds (strictly match pointer <circle> fill)
     sym_blue = _minimal_symbol("BTC")
     sym_blue["extremity"]["z_sigma"] = 1.8
     sym_blue["extremity"]["s_pct_extreme"] = 30.0
     svg_blue = rhtml.svg_extremity_gauge(sym_blue)
-    assert 'fill="#0f5ca8"' in svg_blue
+    assert re.search(r'<circle\b[^>]*fill="#0f5ca8"', svg_blue)
 
     sym_warn = _minimal_symbol("QQQ")
     sym_warn["extremity"]["z_sigma"] = -2.2
     sym_warn["extremity"]["s_pct_extreme"] = -60.0
     svg_warn = rhtml.svg_extremity_gauge(sym_warn)
-    assert 'fill="#b86e00"' in svg_warn
+    assert re.search(r'<circle\b[^>]*fill="#b86e00"', svg_warn)
 
     sym_ext = _minimal_symbol("SOXX")
     sym_ext["extremity"]["z_sigma"] = -3.14
     sym_ext["extremity"]["s_pct_extreme"] = -204.24
     svg_ext = rhtml.svg_extremity_gauge(sym_ext)
-    assert 'fill="#c23028"' in svg_ext
+    assert re.search(r'<circle\b[^>]*fill="#c23028"', svg_ext)
 
     # v6.1 ticks present, legacy v6.0 ticks absent
     for tick in ("-2.5σ", "-2σ", "+2σ", "+2.5σ"):
@@ -1439,7 +1439,8 @@ def test_render_traders_section_instrument_framing_and_y3_warn():
         "bitcow": {
             "stance": "隐波读数测试 <script>alert(1)</script>",
             "flat_setups": [
-                {"symbol": "BTC", "setup": "N2A 隐波回落", "detail": "测试明细 <script>alert(1)</script>"}
+                {"symbol": "BTC", "setup": "N2A 隐波回落", "detail": "测试明细 <script>alert(1)</script>"},
+                {"symbol": "QQQ", "setup": "观望（N2A 高波约束）", "detail": "不可误染绿"},
             ],
             "holding_checks": ["核对持仓"],
             "btc_key_levels": [{"label": "50W SMA", "value": "80000"}],
@@ -1450,6 +1451,8 @@ def test_render_traders_section_instrument_framing_and_y3_warn():
                 {"symbol": "BTC", "setup": "Y3 高位动能衰减", "detail": "顶背离警示"},
                 {"symbol": "QQQ", "setup": "Y2 恐慌出清", "detail": "放量测试"},
                 {"symbol": "SOXX", "setup": "Y1 主跌延续", "detail": "未进超跌区"},
+                {"symbol": "NVDA", "setup": "观望 / Y2 左侧反弹观察", "detail": "未触发放量"},
+                {"symbol": "ETH", "setup": "y3 滞涨", "detail": "小写 y3 亦应为 warn"},
             ],
         },
     }
@@ -1459,10 +1462,50 @@ def test_render_traders_section_instrument_framing_and_y3_warn():
     assert "期权定价读数（测隐波贵贱与期限 · 仅作仪表不跟单）" in out
     assert "筹码与清算读数（测边际卖盘出清与主跌刹车）" in out
     assert '<span class="pill pill-warn">Y3 高位动能衰减</span>' in out
+    assert '<span class="pill pill-warn">y3 滞涨</span>' in out
     assert '<span class="pill pill-bull">Y2 恐慌出清</span>' in out
     assert '<span class="pill pill-bear">Y1 主跌延续</span>' in out
+    assert '<span class="pill pill-muted">观望 / Y2 左侧反弹观察</span>' in out
+    assert '<span class="pill pill-muted">观望（N2A 高波约束）</span>' in out
     assert "<script>alert(1)</script>" not in out
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out
+
+
+def test_daily_weekend_stale_symbol_new_alerts_suppressed():
+    orig_sym = _minimal_symbol("QQQ")
+    orig_sym["bar_date"] = "2026-12-04"
+    orig_sym["close"] = 498.25
+    orig_sym["new_alerts"] = ["原版偏离 D 下穿 10%"]
+
+    # Saturday (2026-12-05) reports Friday (2026-12-04) new close -> alerts preserved
+    sat_payload = {"mode": "daily", "report_date": "2026-12-05", "symbols": [orig_sym]}
+    sat_html = rhtml.render_html(sat_payload)
+    assert 'class="alert-banner"' in sat_html
+    assert "原版偏离 D 下穿 10%" in sat_html
+    assert 'class="score-card has-alert"' in sat_html
+    assert "QQQ 🚨" in sat_html
+    assert 'class="sym-alert"' in sat_html
+
+    # Sunday (2026-12-06) and Monday (2026-12-07) reuse Friday close -> stale alerts suppressed
+    for stale_date in ("2026-12-06", "2026-12-07"):
+        stale_payload = {"mode": "daily", "report_date": stale_date, "symbols": [orig_sym]}
+        stale_html = rhtml.render_html(stale_payload)
+        assert 'class="alert-banner"' not in stale_html
+        assert 'class="score-card has-alert"' not in stale_html
+        assert "QQQ 🚨" not in stale_html
+        assert 'class="sym-alert"' not in stale_html
+        assert "原版偏离 D 下穿 10%" not in stale_html
+        # Underlying closed-bar readings remain intact
+        assert "498.25" in stale_html
+        assert "2026-12-04" in stale_html
+
+    # Caller's original dict must not be mutated
+    assert orig_sym["new_alerts"] == ["原版偏离 D 下穿 10%"]
+
+    # Single mode is unaffected
+    single_html = rhtml.render_html({"mode": "single", "report_date": "2026-12-07", "symbols": [orig_sym]})
+    assert "原版偏离 D 下穿 10%" in single_html
+    assert 'class="sym-alert"' in single_html
 
 
 def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
@@ -1474,10 +1517,14 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
         "Extremity v6.1",
         "±2.0σ",
         "±2.5σ",
+        "count: 11",
+        "return_bars: 11",
         "return_bars: 35",
         "恐慌急杀 · 慎接飞刀",
         "1234",
         "last_bar_forming",
+        "排他",
+        "且非",
     ):
         assert token in skill_text, f"SKILL.md missing {token}"
     for stale in (
@@ -1501,10 +1548,27 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
         "仪表读数",
         "需人工核对",
         "-1.2σ",
+        "-0.8σ",
+        "+0.5σ",
+        "40% LTH",
+        "触发硬止损",
+        "仅针对期权持仓",
+        "首枪成交日",
+        "次日开盘先平半仓",
     ):
         assert token in playbook_text, f"playbook missing {token}"
-    for stale in ("1~7DTE", "3~7DTE", "如果你现在空仓"):
+    for stale in ("1~7DTE", "3~7DTE", "如果你现在空仓", "第 4 格折价", "0·ST空"):
         assert stale not in playbook_text, f"playbook still contains stale {stale}"
+
+    # Per-ticker line check: 3 limit buy rungs + separate full-position hard stop
+    pb_lines = playbook_text.splitlines()
+    for ticker, rungs, stop in (
+        ("QQQ", "0.95 / 0.90 / 0.85", "0.718"),
+        ("SOXX", "0.93 / 0.86 / 0.79", "0.684"),
+        ("BTC", "0.90 / 0.80 / 0.70", "0.631"),
+    ):
+        matched = [ln for ln in pb_lines if ticker in ln and rungs in ln and stop in ln]
+        assert matched, f"playbook missing {ticker} line with rungs {rungs} and hard stop {stop}"
 
     sidecar_cfg = json.loads(
         (repo_root / "scripts" / "daily_technical_analysis" / "sidecar.json").read_text(encoding="utf-8")
@@ -1518,11 +1582,15 @@ def test_v61_ssot_consistency_across_skill_playbook_and_sidecar():
 
     prompt = sidecar_cfg["args"][-1]
     for token in (
+        "count=11",
+        "return_bars=11",
         "return_bars=35",
         "last_bar_forming",
         "band_p25",
         "±2.5σ",
         "首颗",
+        "首枪成交日",
+        "次日开盘",
         "需人工核对",
         "休市",
         "active_holdings",
