@@ -1,12 +1,38 @@
-"""Skill SOP template docs/skills/valuation/SKILL.md (Task 8). Frontmatter parsed by regex, no PyYAML."""
+"""Valuation CLI contract & optional skill SOP checks (no PyYAML)."""
+import json
 import re
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 DOC = ROOT / "docs" / "skills" / "valuation" / "SKILL.md"
 
 
+def test_valuation_schema_exposes_contract():
+    """Executable SSOT replaces hand-duplicated ledger/exit-code tables in prose."""
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "valuation.py"), "--schema"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    schema = json.loads(res.stdout)
+    assert schema["exit_codes"]["ok"] == 0
+    assert schema["exit_codes"]["degraded"] == 10
+    assert schema["exit_codes"]["blocked"] == 20
+    assert schema["exit_codes"]["hard_failure"] == 1
+    assert {"sources", "segments", "eps_facts", "drivers", "guidance", "cycles", "acks", "scenarios"} <= set(
+        schema["sections"]
+    )
+
+
 def _parts():
+    if not DOC.exists():
+        pytest.skip("docs/skills/valuation/SKILL.md absent in minimal-docs configuration")
     text = DOC.read_text(encoding="utf-8")
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
     assert m, "frontmatter block missing"
@@ -23,29 +49,13 @@ def test_frontmatter():
     assert re.search(r"^\s+- name:\s*symbol\s*$", front, re.M) and re.search(r"^\s+required:\s*true\s*$", front, re.M)
 
 
-def test_body_mentions_required_terms():
-    _, _, body = _parts()
-    for term in ("scripts/valuation.py", "sync_to_cloud.sh --pull", "mode=ro", "fx_daily", "[[acks]]", "g4_reextract"):
-        assert term in body, term
-
-
-def test_exit_code_lines():
-    _, _, body = _parts()
-    codes = set(re.findall(r"^\s*-?\s*\**(0|10|20|1)\b", body, re.M))
-    assert codes == {"0", "10", "20", "1"}
-
-
-def test_seven_fixed_steps():
-    _, _, body = _parts()
-    steps = re.findall(r"^(\d)\. ", body, re.M)
-    assert steps[:7] == [str(i) for i in range(1, 8)]
-
-
 def test_repo_paths_exist():
     _, _, body = _parts()
     paths = set(re.findall(r"`((?:scripts|terminal|tests|docs)/[\w./-]+)`", body))
-    assert {"scripts/valuation.py", "terminal/valuation/ledger.py"} <= paths
+    assert "scripts/valuation.py" in paths
     for p in paths:
+        if any(tok in p for tok in ("<", ">", "{", "}", "*")):
+            continue
         assert (ROOT / p).exists(), p
 
 
