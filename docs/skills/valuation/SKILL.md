@@ -20,7 +20,7 @@ arguments:
 3. 抓取一手披露原文，存为同目录 `sources/<id>.txt`，计算 sha256，写入 `[[sources]]`。每条事实写逐字引文 `quote`；每条指引另写三个语义字段 `period_type`、`denominator`、`is_lower_bound`。
 4. 运行 `.venv/bin/python scripts/valuation.py <SYMBOL> --ledger terminal/valuation/ledgers/<SYMBOL>/ledger.toml`。
 5. 按退出码处理（stdout 一行 JSON，见下方退出码表）。
-6. `g4_reextract` 非空时，换一个异构模型重新抽取这些条目，再比对。宿主映射：Antigravity 下由 Neon 抽取、Fable 复抽；CLI 下没有异构模型时照常复抽，并在回复中把这些条目显式标为「同源降级」。G3 阻断时向 Boss 说明股本跳变、拆股标签或分部重述；Boss 确认后写 `[[acks]]`，再回到第 4 步。
+6. `g4_reextract` 非空时，换一个异构模型重新抽取这些条目，再比对。三端宿主映射（见 `~/.claude/references/host-routing.md`）：**Antigravity / CC CLI 主控**默认由 **Codex (`gpt-6.2-astra`)** 复抽（调 `~/.claude/scripts/codex-worker.py --role research`，按 `host-routing.md` §3 传精确原文路径、待复抽条目与固定输出格式；不可用时照常复抽并显式标「同源降级」）；**Codex 主控**禁套娃调 `codex-worker.py`，默认由原生全新只读 subagent 复抽并标「同源降级」（不自动扣 Fable，仅 Boss 主动点名异构复抽时喂整理包调 Fable）。G3 阻断时向 Boss 说明股本跳变、拆股标签或分部重述；Boss 确认后写 `[[acks]]`，再回到第 4 步。
 7. 回复只给一屏运行结论和 `file://` 链接。运行结论只含退出码、被剔除项和下列纯算术读数（只用 VERIFIED 数字；只列数字，不加「低估 / 高估」判词，不给头寸建议）：
    - 现价隐含 EPS 增速 vs 共识：隐含 EPS = 现价 ÷ 历史中位 P/E；隐含增速 = 隐含 EPS ÷ TTM EPS − 1；并列共识 NTM EPS ÷ TTM EPS − 1。
    - 现价隐含 NTM P/E 及其在历史 P/E 序列中的分位。

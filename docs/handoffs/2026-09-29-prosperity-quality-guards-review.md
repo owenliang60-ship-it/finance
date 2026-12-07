@@ -163,3 +163,10 @@ git diff b7dc04be..1bf1d496 -- src/data/prosperity_quality.py src/data/prosperit
 ```
 
 原§7的专项命令仍有效，现预期162 passed。重跑报告请取新的输出文件名，不覆盖本次证据。待Boss单独批准merge，再分别push/部署。
+
+
+## 10. 发布完成（2026-09-29）
+
+Boss逐步批准后，本地main、origin/main、云端均为448a87b6（含代码修复1bf1d496）。云端Python3.10.12语法和16项临时库/真实fixture验证通过，包括分拆误报、真拆股、公告下界、冲突隔离、当前观测、当期锚/冻结、SHA/WAL隔离；生产数据写入0、API请求0。小样本report故意只有1季，预期rc1已作为测试断言验证，不能误读为生产验收失败。
+
+部署证据：reports/prosperity/quality-guards-cc-fixes-20260929/quality-guards-deployed-448a87b6-20260929.json。CC的M4合并前置已满足；后续历史读取传earnings_rows，M4内存换算仍按CC计划实施。此次仅完成三项输入保护发布，不代表M4整体或候选榜产品完成。

@@ -72,7 +72,11 @@ API Keys: 环境变量 `FMP_API_KEY` / `MARKETDATA_API_KEY` / `ADANOS_API_KEY`�
 按内容变化 append-only；`coverage_status` 保存显式失败/重试状态。首次扩池与补漏统一走
 共享 collector、可恢复 manifest 和 writer lock。
 
-同步: `./sync_to_cloud.sh [--pull|--push|--sync|--status]`。详细表清单见 `ARCHITECTURE.md`。
+同步: `./sync_to_cloud.sh [--pull|--pull-prosperity|--push|--sync|--status]`（pull 与 push 分锁；`market.db` 走 4KB 块 rsync 增量，周频 `prosperity.db` 走独立 `--pull-prosperity` 按指纹跳过未变）。详细表清单见 `ARCHITECTURE.md`。
+
+⚠️ **真库在云端，本地只是副本**：`market.db` 权威数据在 aliyun，查询前必须先 `./sync_to_cloud.sh --pull` 拉最新，否则读到的是陈旧快照。真库路径 `data/market.db` / `data/company.db`；仓库根目录的同名 0 字节文件是历史空壳，勿用。
+- **定点要最新数据的任务在云端跑或只读直查云端**：不依赖本机定时开机/全库拉取；本地 `launchd`（09:00 auto-pull）仅服务交互研究与回测，合盖错过后开盖自动补跑。
+- **云端 `market.db` 禁止随手 `VACUUM`**：`VACUUM` 会重排全部 4KB SQLite 页，导致下一次本地 `--pull` 退回 1.5 GB 全量传输。
 
 ### 数据验证三层
 

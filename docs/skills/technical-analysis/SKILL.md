@@ -44,7 +44,11 @@ arguments:
    - 解析字段时以 `metainfo.plots` 中 `title` 匹配 `plot_id`，不硬编码易漂移编号。
    - 核对两张面板 `table` 的隐藏输出字段是否齐全（#1 含 `MCP_共振状态`..`MCP_D超跌阈值`；#3 含 `MCP_盘面定性码`..`MCP_S历史分位`）；缺失则显式标明降级项。
 4. **按「趋势 / 极端 / 交易量」三板块拆解并交叉判读**（见下节）。
-5. **按固定输出模板交付**（面板 `table` 全部字段必须逐项列出，不得省略或折叠）。
+5. **通过固定渲染脚本生成可视化 HTML 报告 + 对话一屏结论**：
+   - 禁止临场手写 HTML。将全量面板读数与近 10 根量能序列组装为标准 JSON，通过 stdin 管道调用固定零 CDN 渲染器：
+     `python3 /Users/owen/.gemini/config/sidecars/daily-technical-analysis/render_ta_html.py --output "/Users/owen/CC workspace/Finance/notes/ta/YYYY-MM-DD_<SYMBOL>_技术分析.html"`
+     （`<SYMBOL>` 取裸代码如 `BTCUSDT`、`QQQ`、`NVDA`，不含交易所前缀；`mode` 设为 `"single"`）。
+   - 面板 `table` 全部字段必须完整填入 JSON 并渲染进 HTML，不得省略或折叠。
 
 ---
 
@@ -117,23 +121,45 @@ arguments:
 
 ---
 
-## 固定输出模板（聊天正文）
+## 固定输出模板（HTML 主报告 + 聊天一屏结论）
 
-每次调用严格按以下结构输出，先给结论再展开三板块面板全量读数：
+1. **HTML 主报告（必出，固定渲染器生成）**：
+   - 路径：`/Users/owen/CC workspace/Finance/notes/ta/YYYY-MM-DD_<SYMBOL>_技术分析.html`
+   - 渲染命令：`python3 /Users/owen/.gemini/config/sidecars/daily-technical-analysis/render_ta_html.py --output "<路径>" <<'EOF' ... EOF`
+   - JSON 顶层结构（`mode: "single"`）：
+     ```json
+     {
+       "mode": "single",
+       "title": "未来资本 · <SYMBOL> 技术分析报告",
+       "report_date": "YYYY-MM-DD",
+       "generated_at": "YYYY-MM-DD HH:MM +08",
+       "holiday_note": "",
+       "symbols": [{
+         "ticker": "NVDA", "exchange_symbol": "NASDAQ:NVDA", "timeframe": "1D",
+         "bar_date": "YYYY-MM-DD", "bar_note": "", "close": 0.0, "change_pct": 0.0,
+         "trend_1w_resonance": 1, "new_alerts": [],
+         "conclusions": {"trend": "", "extremity": "", "volume": "", "levels": "", "trend_1w": "", "base_rate": ""},
+         "trend": {"resonance": 1, "st_direction": "long", "st_status": "做多（多头止损 0.00）", "st_stop": 0.0, "st_flip_text": "跌破 0.00", "cow_direction_text": "做多 (+1)", "cow_upper": 0.0, "cow_mid": 0.0, "cow_lower": 0.0, "recent_flips": "无新翻向"},
+         "extremity": {"regime_code": 0, "z_val": 0.0, "z_sigma": 0.0, "mid": 0.0, "band_p15": 0.0, "band_m15": 0.0, "band_p20": 0.0, "band_m20": 0.0, "z_2y_pct": 50.0, "s_val": 0.0, "s_pct_extreme": 0.0, "s_2y_pct": 50.0, "recent_events": "无"},
+         "original_d": {"d_val": 0.0, "d_2y_pct": 50.0, "d_overheat": 0.0, "d_oversold": 0.0},
+         "volume": {"unit": "股", "vol": 0.0, "vol_ma20": 0.0, "threshold_2sigma": 0.0, "rvol": 1.0, "z_score": 0.0, "recent_events": "无异动", "bars_10": [{"date": "MM-DD", "v": 0.0, "surge": null}]}
+       }]
+     }
+     ```
+     （`bars_10[].surge` 取 `"up"` / `"down"` / `null`，用于标色 `+2σ` 放量上涨/下跌柱。）
 
-1. **顶部元信息（1 行）**：
-   `标的 (EXCHANGE:TICKER) · 周期 · 最新收盘价 (涨跌幅) · 最新 K 线日期（盘中需注明未收盘）· 数据源：TradingView MCP`
-2. **一屏综合结论（4 条短句 + 1W 背景行 + 可选基准率行，先结论后数据；🚨 按「统一高亮规则」）**：
-   - **趋势定性**：当前方向、是否共振、右侧翻向价位。
-   - **极端定性**：Extremity Z+S + 原版偏离 D 双路是否一致处于极值，以及速度是加速还是减速。
-   - **量能印证**：放量/缩量对上述趋势与极端信号的强化或削弱作用。
-   - **关键观察位与边界**：列出具体价位/状态切换条件；注明翻向与止跌以收盘确认为准，仅供参考。
-   - **1W 大级别趋势背景**（默认 1 行）：跑 1D 时写 1W 的共振状态与 ST 方向，并说明 1D 信号顺不顺 1W；未拉 1W 时写「1W 背景：未拉取」。本身就是 1W 周期时省略。
-   - **条件历史基准率**（可选）：只有已有历史回测或 `tradingview:mcp-tv-run-pine-backtest` 统计时才写，格式「同类状态 n=<样本量>，后 5 日胜率 X% / 后 20 日胜率 Y%」。没有统计时不写，不凭印象估。
-3. **板块一：趋势（ST + 奶牛通道面板）** — 完整列出面板前 5 项 + 中枢 + 近 10 根翻向。
-4. **板块二：极端（Extremity Z+S 面板 + 原版偏离 D 面板）** — 完整列出 Extremity 面板 5 项与动态轨道、原版偏离 D 面板 3 项及近 10 根拐点。
-5. **板块三：交易量（Vol + RVOL，回看 120 / 2σ）** — 完整列出量能数值、阈值线、RVOL、Z-Score 及近 10 根放量异动。
-6. **轻量接力块（可选）**：Boss 要接 `/options` 或 `/deep-analysis`，或明确要求时，在末尾附下列 YAML。只填 MCP 实际返回的值；缺失填 `null` 并列入 `degraded`。
+2. **聊天正文输出（一屏结论 + HTML 链接）**：
+   - **顶部元信息（1 行）**：
+     `标的 (EXCHANGE:TICKER) · 周期 · 最新收盘价 (涨跌幅) · 最新 K 线日期（盘中需注明未收盘）· 数据源：TradingView MCP`
+   - **一屏综合结论（4 条短句 + 1W 背景行 + 可选基准率行，先结论后数据；🚨 按「统一高亮规则」）**：
+     - **趋势定性**：当前方向、是否共振、右侧翻向价位。
+     - **极端定性**：Extremity Z+S + 原版偏离 D 双路是否一致处于极值，以及速度是加速还是减速。
+     - **量能印证**：放量/缩量对上述趋势与极端信号的强化或削弱作用。
+     - **关键观察位与边界**：列出具体价位/状态切换条件；注明翻向与止跌以收盘确认为准，仅供参考。
+     - **1W 大级别趋势背景**（默认 1 行）：跑 1D 时写 1W 的共振状态与 ST 方向，并说明 1D 信号顺不顺 1W；未拉 1W 时写「1W 背景：未拉取」。本身就是 1W 周期时省略。
+     - **条件历史基准率**（可选）：只有已有历史回测或 `tradingview:mcp-tv-run-pine-backtest` 统计时才写，格式「同类状态 n=<样本量>，后 5 日胜率 X% / 后 20 日胜率 Y%」。没有统计时不写，不凭印象估。
+   - **可视化 HTML 报告链接**：提供 `[YYYY-MM-DD_<SYMBOL>_技术分析.html](file:///Users/owen/CC%20workspace/Finance/notes/ta/YYYY-MM-DD_<SYMBOL>_技术分析.html)`（完整三板块面板全量字段与 SVG 标尺/量能图均在 HTML 中；若 Boss 明确要求聊天正文展开全部表格时再附）。
+3. **轻量接力块（可选）**：Boss 要接 `/options` 或 `/deep-analysis`，或明确要求时，在末尾附下列 YAML。只填 MCP 实际返回的值；缺失填 `null` 并列入 `degraded`。
 
    ```yaml
    ta_handoff:
