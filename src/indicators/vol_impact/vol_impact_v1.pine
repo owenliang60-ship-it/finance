@@ -1,7 +1,7 @@
 //@version=6
 // Vol + RVOL 量价冲击融合版 v1.1（与 Python src/indicators/vol_impact/__init__.py 逐根等价）
 // - 100% 保留原版 Vol + RVOL 放量融合版（OWE-22）：前 50 根均值 + 2.0σ 放量阈值线、常态浅色/放量深色红绿柱、圆点与柱顶 σ 数字
-// - 叠加零前视两年净冲击历史分位数 Pxx（美股默认 504 根交易日 / 加密默认 730 根自然日，可手调），放量柱顶直接显示如 "6.1σ · P99"
+// - 叠加零前视两年净冲击历史分位数 Pxx（美股默认 504 根交易日 / 加密默认 730 根自然日，可手调），放量柱顶上下双行显示（上行 6.1σ / 下行 P99；分位越高=越一致，越低=越分歧）
 // - 严格零前视：volBuf / sigmaBase / dvBuf / inetBuf 均只取截至上一根已收盘 K 线，当根计算完毕后才入队
 indicator("Vol + RVOL 量价冲击融合版 v1.1", shorttitle="Vol + RVOL Impact", overlay=true, scale=scale.none, format=format.volume, max_labels_count=500)
 
@@ -17,7 +17,7 @@ mode          = input.string("标准差 (均值 + Nσ)", "放量判定口径", o
 rvolLen       = input.int(50, "统计回看周期", minval=5, maxval=500, group=grpRvol)
 threshVal     = input.float(2.0, "触发阈值 (σ 或 倍数)", minval=0.5, step=0.1, group=grpRvol)
 showThresh    = input.bool(true, "显示放量阈值线", group=grpRvol)
-showSpikeText = input.bool(true, "柱顶显示放量与冲击分位 (如 6.1σ · P99)", group=grpRvol)
+showSpikeText = input.bool(true, "柱顶双行显示放量与冲击分位 (上σ / 下P)", group=grpRvol)
 
 // ── 3. 净冲击两年分位（分歧 ↔ 一致连续标尺）────────────────────────────────
 grpImp           = "净冲击两年分位 (分歧 ↔ 一致)"
@@ -188,14 +188,14 @@ plot(showVolMa ? volMa : na, "Vol MA", color=color.new(#f59e0b, 15), linewidth=1
 plot(showThresh ? threshLine : na, "放量阈值线", color=color.new(#2563eb, 35), linewidth=1)
 plot(isSpike ? volSafe : na, "放量圆点", color=isUp ? colSpikeUp : colSpikeDn, style=plot.style_circles, linewidth=3, display=display.pane)
 
-// ── 放量柱顶标注：原版标准差 + 两年净冲击分位（如 6.1σ · P99）──────────────
+// ── 放量柱顶上下双行标注：上行原版标准差，下行两年净冲击分位（窄宽度防重叠）──
 if showSpikeText and isSpike
     float  valNum   = isStdMode ? zScore : rvol
     string rvolPart = na(valNum) ? "" : str.tostring(valNum, "0.0") + (isStdMode ? "σ" : "x")
-    string pctPart  = na(inetPct) ? "" : " · P" + str.tostring(inetPct, "0")
-    string spikeTxt = rvolPart + pctPart
+    string pctPart  = na(inetPct) ? "" : "P" + str.tostring(inetPct, "0")
+    string spikeTxt = (rvolPart != "" and pctPart != "") ? (rvolPart + "\n" + pctPart) : (rvolPart + pctPart)
     if spikeTxt != ""
-        label.new(bar_index, volSafe, spikeTxt, style=label.style_label_down, color=color.new(color.white, 100), textcolor=isUp ? colSpikeUp : colSpikeDn, size=size.tiny)
+        label.new(bar_index, volSafe, spikeTxt, style=label.style_label_down, color=color.new(color.white, 100), textcolor=isUp ? colSpikeUp : colSpikeDn, size=size.tiny, textalign=text.align_center)
 
 // ── 左上角状态栏与右侧数据窗口精确读数（显式小数精度，不干扰主图刻度）──────
 plot(threshLine, "放量阈值(股/币)",    color=color.new(#2563eb, 35), display=display.status_line + display.data_window)
@@ -233,7 +233,7 @@ if showPanel and barstate.islast
 
     table.cell(infoTbl, 0, 0, "量能标准差 / RVOL", text_color=txtMuted, text_size=size.small)
     table.cell(infoTbl, 1, 0, zTxt,               text_color=spikeCol, text_size=size.small)
-    table.cell(infoTbl, 0, 1, "净冲击两年分位",    text_color=txtMuted, text_size=size.small)
+    table.cell(infoTbl, 0, 1, "冲击分位 (高=一致)", text_color=txtMuted, text_size=size.small)
     table.cell(infoTbl, 1, 1, pctTxt,             text_color=pctCol,   text_size=size.small)
     table.cell(infoTbl, 0, 2, "净冲击 / 实体率",   text_color=txtMuted, text_size=size.small)
     table.cell(infoTbl, 1, 2, inetTxt,            text_color=txtDark,  text_size=size.small)

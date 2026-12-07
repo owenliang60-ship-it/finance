@@ -432,7 +432,9 @@ def test_pine_v1_1_sync_owe22_preservation_and_two_year_percentile():
         assert removed not in pine
     assert "color.new(#26a69a, 72)" in pine and "color.new(#ef5350, 72)" in pine
     assert "#059669" in pine and "#dc2626" in pine
-    assert '" · P"' in pine
+    assert r'rvolPart + "\n" + pctPart' in pine
+    assert " · P" not in pine
+    assert "textalign=text.align_center" in pine
 
     # Status line + data window decimal formatting
     status_rx = r"display\s*=\s*display\.status_line\s*\+\s*display\.data_window"
