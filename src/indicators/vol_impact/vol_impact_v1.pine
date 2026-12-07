@@ -1,39 +1,42 @@
 //@version=6
-// Vol + RVOL 量价冲击融合版 v1.0（与 Python src/indicators/vol_impact/__init__.py 逐根等价）
-// - 严格零前视：sigmaBase = sigma[1]，dvBase / inetPct 均在当根判定完毕后再推入滚动队列
-// - 波动率尺子与 extremity_v5_1.pine 同构：显式首根非 na 种子 ewma()，不用 SMA 种子 EMA 或内置中位数，平方统一写 d * d
-// - 比较容差 CMP_EPS = 1e-12 与 Python 及纯标量参考逐根严格对齐（TradingView 官方 Pine v6 引擎实跑 BTCUSDT/META 闭合 K 线双端误差为 0）
-indicator("Vol + RVOL 量价冲击融合版 v1.0", shorttitle="Vol Impact v1.0", overlay=true, scale=scale.none, format=format.volume, max_labels_count=500)
+// Vol + RVOL 量价冲击融合版 v1.1（与 Python src/indicators/vol_impact/__init__.py 逐根等价）
+// - 100% 保留原版 Vol + RVOL 放量融合版（OWE-22）：前 50 根均值 + 2.0σ 放量阈值线、常态浅色/放量深色红绿柱、圆点与柱顶 σ 数字
+// - 叠加零前视两年净冲击历史分位数 Pxx（美股默认 504 根交易日 / 加密默认 730 根自然日，可手调），放量柱顶直接显示如 "6.1σ · P99"
+// - 严格零前视：volBuf / sigmaBase / dvBuf / inetBuf 均只取截至上一根已收盘 K 线，当根计算完毕后才入队
+indicator("Vol + RVOL 量价冲击融合版 v1.1", shorttitle="Vol + RVOL Impact", overlay=true, scale=scale.none, format=format.volume, max_labels_count=500)
 
-// ── 核心数学参数（与 Python compute_vol_impact 1:1 对应）────────────────────
-lookback     = input.int(120, "量能与分位滚动窗口 (根)", minval=20, maxval=500, group="核心参数")
-halfLife     = input.float(25.0, "波动率尺子半衰期 (根)", minval=5.0, maxval=100.0, group="核心参数")
-rvHigh       = input.float(1.8, "放量阈值 RV (倍)", minval=1.05, maxval=10.0, step=0.1, group="核心参数")
-ampWide      = input.float(1.8, "宽幅阈值 Amp (σ)", minval=0.6, maxval=10.0, step=0.1, group="核心参数")
-berHigh      = input.float(0.60, "高实体率阈值 BER", minval=0.10, maxval=1.0, step=0.05, group="核心参数")
-volMode      = input.string("Auto", "波动率算法", options=["Auto", "Yang-Zhang (美股含跳空)", "Garman-Klass (加密24h)"], group="核心参数")
+// ── 1. 成交量与布局（与原版 OWE-22 完全一致）────────────────────────────────
+grpVol       = "成交量与布局"
+volMaLen     = input.int(20, "成交量均线周期（同系统 Vol）", minval=1, maxval=200, group=grpVol)
+showVolMa    = input.bool(true, "显示成交量均线", group=grpVol)
+volHeightPct = input.float(22.0, "主图底部占高 (%)", minval=10.0, maxval=45.0, step=2.0, group=grpVol)
 
-// ── 显示与面板参数 ──────────────────────────────────────────────────────────
-volMaLen     = input.int(20, "成交量均线周期", minval=2, maxval=200, group="显示设置")
-showVolMa    = input.bool(true, "显示成交量均线", group="显示设置")
-volHeightPct = input.float(22.0, "底部量柱占图高度 (%)", minval=8.0, maxval=50.0, step=1.0, group="显示设置")
-showThresh   = input.bool(true, "显示放量阈值线", group="显示设置")
-showLabels   = input.bool(true, "显示画像标签", group="显示设置")
-showPanel    = input.bool(true, "显示信息面板", group="显示设置")
-panelPos     = input.string("middle_right", "面板位置", options=["middle_right", "bottom_left", "top_left", "top_right"], group="显示设置")
+// ── 2. RVOL / 标准差异动检测（与原版 OWE-22 完全一致）───────────────────────
+grpRvol       = "RVOL / 标准差异动检测"
+mode          = input.string("标准差 (均值 + Nσ)", "放量判定口径", options=["标准差 (均值 + Nσ)", "RVOL 倍数 (Vol / 均量)"], group=grpRvol)
+rvolLen       = input.int(50, "统计回看周期", minval=5, maxval=500, group=grpRvol)
+threshVal     = input.float(2.0, "触发阈值 (σ 或 倍数)", minval=0.5, step=0.1, group=grpRvol)
+showThresh    = input.bool(true, "显示放量阈值线", group=grpRvol)
+showSpikeText = input.bool(true, "柱顶显示放量与冲击分位 (如 6.1σ · P99)", group=grpRvol)
+
+// ── 3. 净冲击两年分位（分歧 ↔ 一致连续标尺）────────────────────────────────
+grpImp           = "净冲击两年分位 (分歧 ↔ 一致)"
+volMode          = input.string("Auto", "波动率尺子算法", options=["Auto", "Yang-Zhang (美股含跳空)", "Garman-Klass (加密24h)"], group=grpImp)
+halfLife         = input.float(25.0, "波动率尺子半衰期 (根)", minval=5.0, maxval=100.0, group=grpImp)
+dvLookback       = input.int(120, "成交额中位数基准窗口 (根)", minval=20, maxval=500, group=grpImp)
+autoPctLen       = input.bool(true, "分位窗口自动按两年适配 (美股504 / 加密730)", group=grpImp)
+pctLookbackInput = input.int(504, "手动净冲击分位窗口 (根，关闭自动时生效)", minval=20, maxval=2000, group=grpImp)
+showPanel        = input.bool(true, "显示右侧读数面板", group=grpImp)
+panelPos         = input.string("middle_right", "面板位置", options=["middle_right", "bottom_left", "top_left", "top_right"], group=grpImp)
 
 // ── 固定常量（与 Python 模块常量一致）───────────────────────────────────────
-float STD_EPS          = 1e-9
-float VOL_FLOOR        = 1e-12
-float RV_FLOOR         = 0.25
-float BODY_SMALL_SIGMA = 0.50
-float INET_MIN         = 0.70
-float GAP_SIGMA        = 2.0
-int   MIN_PCT_BARS     = 20
-float CMP_EPS          = 1e-12
-
-if barstate.isfirst and (ampWide * berHigh <= BODY_SMALL_SIGMA)
-    runtime.error("参数冲突：宽幅阈值 Amp × 高实体率阈值 BER 必须大于 0.50")
+float STD_EPS             = 1e-9
+float VOL_FLOOR           = 1e-12
+float RV_FLOOR            = 0.25
+int   MIN_PCT_BARS        = 20
+float CMP_EPS             = 1e-12
+int   EQUITY_PCT_LOOKBACK = 504
+int   CRYPTO_PCT_LOOKBACK = 730
 
 // ── 显式首根非 na 种子 EWMA ─────────────────────────────────────────────────
 ewma(float src, float a) =>
@@ -69,67 +72,79 @@ rsRaw = math.max(0.0, (h - x) * (h - o) + (l - x) * (l - o))
 varRS = ewma(rsRaw, alpha)
 varYZ = varO + kYZ * varC + (1.0 - kYZ) * varRS
 
-isCrypto     = syminfo.type == "crypto"
-useGK        = volMode == "Garman-Klass (加密24h)" or (volMode == "Auto" and isCrypto)
-isEquityMode = not useGK
-sigmaM       = math.sqrt(math.max(useGK ? varGK : varYZ, 1e-12))
-sigmaBase    = sigmaM[1]
+isCrypto  = syminfo.type == "crypto"
+useGK     = volMode == "Garman-Klass (加密24h)" or (volMode == "Auto" and isCrypto)
+sigmaM    = math.sqrt(math.max(useGK ? varGK : varYZ, 1e-12))
+sigmaBase = sigmaM[1]
+int pctLen = autoPctLen ? (isCrypto ? CRYPTO_PCT_LOOKBACK : EQUITY_PCT_LOOKBACK) : pctLookbackInput
 
 // ── 当根基础量 ──────────────────────────────────────────────────────────────
-volSafe = math.max(nz(volume, 0.0), 0.0)
-dv      = close * volSafe
-isUp    = close >= open
+volSafe   = math.max(nz(volume, 0.0), 0.0)
+dv        = close * volSafe
+isUp      = close >= open
+isStdMode = mode == "标准差 (均值 + Nσ)"
 
-// ── 因果滚动队列：先读历史判定，后推入当根 ─────────────────────────────────
+// ── 因果滚动队列：先读历史基准判定，后推入当根（零前视）────────────────────
+var array<float> volBuf  = array.new_float(0)
 var array<float> dvBuf   = array.new_float(0)
 var array<float> inetBuf = array.new_float(0)
 
-bool  isWarm       = array.size(dvBuf) == lookback and not na(sigmaBase) and sigmaBase > STD_EPS
-float dvBase       = na
-float rv           = na
-float ampSigma     = na
-float bodySigma    = na
-float ber          = na
-float gapSigma     = na
-float iGross       = na
-float iNet         = na
-float inetPct      = na
+float baseMean   = na
+float baseStd    = na
+float rvol       = na
+float zScore     = na
+float threshLine = na
+bool  isSpike    = false
 
-bool  isLive       = false
-bool  overnightGap = false
-bool  hasTrade     = false
-bool  highVol      = false
-bool  profile1     = false
-bool  profile2     = false
-bool  profile3     = false
-bool  profile4     = false
-bool  gapTurnover  = false
-int   profile      = 0
+if array.size(volBuf) == rvolLen
+    float sumV = 0.0
+    for i = 0 to rvolLen - 1
+        sumV += array.get(volBuf, i)
+    baseMean := sumV / float(rvolLen)
+    float varSum = 0.0
+    for i = 0 to rvolLen - 1
+        float diffV = array.get(volBuf, i) - baseMean
+        varSum += diffV * diffV
+    baseStd := math.sqrt(varSum / float(rvolLen))
+    rvol    := baseMean > STD_EPS ? volSafe / baseMean : na
+    zScore  := baseStd > STD_EPS ? (volSafe - baseMean) / baseStd : na
+    threshLine := isStdMode ? (baseStd > STD_EPS ? baseMean + threshVal * baseStd : na) : (baseMean > STD_EPS ? baseMean * threshVal : na)
+    isSpike := (volSafe > VOL_FLOOR) and (not na(threshLine)) and (volSafe >= threshLine)
+
+bool  isWarm    = array.size(dvBuf) == dvLookback and not na(sigmaBase) and sigmaBase > STD_EPS
+bool  isLive    = false
+bool  hasTrade  = false
+float dvBase    = na
+float rvDv      = na
+float ampSigma  = na
+float bodySigma = na
+float ber       = na
+float iGross    = na
+float iNet      = na
+float inetPct   = na
 
 if isWarm
     array<float> tmpDv = array.copy(dvBuf)
     array.sort(tmpDv, order.ascending)
-    int halfIdx = lookback / 2
-    dvBase := (lookback % 2 == 1) ? array.get(tmpDv, halfIdx) : 0.5 * (array.get(tmpDv, halfIdx - 1) + array.get(tmpDv, halfIdx))
+    int halfIdx = dvLookback / 2
+    dvBase := (dvLookback % 2 == 1) ? array.get(tmpDv, halfIdx) : 0.5 * (array.get(tmpDv, halfIdx - 1) + array.get(tmpDv, halfIdx))
     ampSigma := (h - l) / sigmaBase
     float rawBodySigma = math.abs(x - o) / sigmaBase
     bodySigma := math.min(ampSigma, rawBodySigma)
     ber := ampSigma > 0.0 ? bodySigma / ampSigma : 0.0
-    gapSigma := (isEquityMode and bar_index >= 1) ? math.abs(o - x[1]) / sigmaBase : 0.0
     isLive := dvBase > STD_EPS
 
     if isLive
-        rv := dv / dvBase
-        overnightGap := isEquityMode and gapSigma > GAP_SIGMA
-        hasTrade := rv > VOL_FLOOR
+        rvDv := dv / dvBase
+        hasTrade := rvDv > VOL_FLOOR
         if hasTrade
-            float rvEff  = math.max(rv, RV_FLOOR)
+            float rvEff  = math.max(rvDv, RV_FLOOR)
             float rootRv = math.sqrt(rvEff)
             iGross := ampSigma / rootRv
             iNet   := iGross * ber
 
             int nBuf   = array.size(inetBuf)
-            int minPct = math.min(MIN_PCT_BARS, lookback)
+            int minPct = math.min(MIN_PCT_BARS, pctLen)
             if nBuf >= minPct
                 int nLt = 0
                 int nEq = 0
@@ -141,102 +156,86 @@ if isWarm
                         nEq += 1
                 inetPct := 100.0 * (float(nLt) + 0.5 * float(nEq)) / float(nBuf)
 
-            float bodyDrive = ampWide * berHigh
-            highVol := rv >= rvHigh
-            bool hasSwing = (ampSigma >= ampWide) or (bodySigma >= bodyDrive)
-            profile1 := highVol and hasSwing and (ber >= berHigh) and (iNet >= INET_MIN)
-            profile2 := highVol and hasSwing and (not profile1)
-            profile3 := highVol and (not hasSwing) and ((bodySigma <= BODY_SMALL_SIGMA) or overnightGap)
-            profile4 := (not highVol) and (bodySigma >= bodyDrive) and (ber >= berHigh)
-            gapTurnover := profile3 and overnightGap
-            profile := profile1 ? 1 : profile2 ? 2 : profile3 ? 3 : profile4 ? 4 : 0
-
 // 判定全部完成后推入队列（零前视）
+array.push(volBuf, volSafe)
+while array.size(volBuf) > rvolLen
+    array.shift(volBuf)
+
 array.push(dvBuf, dv)
-while array.size(dvBuf) > lookback
+while array.size(dvBuf) > dvLookback
     array.shift(dvBuf)
+
 if isWarm and isLive and hasTrade
     array.push(inetBuf, iNet)
-    while array.size(inetBuf) > lookback
+    while array.size(inetBuf) > pctLen
         array.shift(inetBuf)
 
-// ── 柱体着色（常规高量不丢失高亮）与底部占高控制（阈值线不压扁量柱）────────
-color barCol = switch
-    profile == 1            => isUp ? #059669 : #dc2626
-    profile == 2            => #d97706
-    profile == 3            => gapTurnover ? #2563eb : #7c3aed
-    profile == 4            => isUp ? #0284c7 : #be185d
-    profile == 0 and highVol => isUp ? #059669 : #dc2626
-    => isUp ? color.new(#26a69a, 75) : color.new(#ef5350, 75)
+// ── 绘图：完全沿用原版 OWE-22 红绿放量配色、阈值线与底部 22% 占高 ───────────
+colNormalUp = color.new(#26a69a, 72)
+colNormalDn = color.new(#ef5350, 72)
+colSpikeUp  = #059669
+colSpikeDn  = #dc2626
+volCol      = isSpike ? (isUp ? colSpikeUp : colSpikeDn) : (isUp ? colNormalUp : colNormalDn)
 
-volMa      = ta.sma(volSafe, volMaLen)
-ceilBase   = math.max(nz(volume, 0.0), showVolMa ? nz(volMa, 0.0) : 0.0)
-volCeiling = ceilBase > 0.0 ? ceilBase * (100.0 / volHeightPct) : na
-threshVol  = (isLive and close > 0) ? (rvHigh * dvBase) / close : na
-threshPlot = (showThresh and not na(threshVol) and threshVol <= ceilBase * 1.35) ? threshVol : na
+volMa    = ta.sma(volSafe, volMaLen)
+ceilBase = math.max(volSafe, math.max(showVolMa ? nz(volMa, 0.0) : 0.0, showThresh ? nz(threshLine, 0.0) : 0.0))
+ceilVal  = ceilBase > 0.0 ? ceilBase * (100.0 / volHeightPct) : na
 
-plot(0.0,        "量能底线",     color=color.new(color.white, 100), display=display.pane)
-plot(volCeiling, "量能高度控制", color=color.new(color.white, 100), display=display.pane)
-plot(volSafe,    "成交量",       color=barCol, style=plot.style_columns)
-plot((profile == 0 and highVol) ? volSafe : na, "常规放量圆点", color=isUp ? #059669 : #dc2626, style=plot.style_circles, linewidth=3)
-plot(showVolMa ? volMa : na, "成交量均线", color=color.new(#475569, 30), linewidth=1)
-plot(threshPlot, "放量阈值线",   color=color.new(#ea580c, 25), style=plot.style_linebr, linewidth=1)
+plot(0.0,     "底部锚点",   color=color.new(color.white, 100), editable=false, display=display.pane)
+plot(ceilVal, "高度锚点",   color=color.new(color.white, 100), editable=false, display=display.pane)
+plot(volSafe, "成交量",     color=volCol, style=plot.style_columns, histbase=0)
+plot(showVolMa ? volMa : na, "Vol MA", color=color.new(#f59e0b, 15), linewidth=1)
+plot(showThresh ? threshLine : na, "放量阈值线", color=color.new(#2563eb, 35), linewidth=1)
+plot(isSpike ? volSafe : na, "放量圆点", color=isUp ? colSpikeUp : colSpikeDn, style=plot.style_circles, linewidth=3, display=display.pane)
 
-// ── 状态栏与数据窗口只读输出（不污染主图缩放）──────────────────────────────
-plot(threshVol,      "放量阈值(股/币)", color=color.new(#ea580c, 25), display=display.status_line + display.data_window)
-plot(rv,             "相对量能 RV",     color=#0f766e,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(ampSigma,       "振幅 (σ)",        color=#334155,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(ber,            "实体率 BER",      color=#4f46e5,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(iGross,         "毛冲击 I_gross",  color=#64748b,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(iNet,           "净冲击 I_net",    color=#0369a1,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(inetPct,        "净冲击分位 (%)",  color=#7c3aed,                format=format.price, precision=1, display=display.status_line + display.data_window)
-plot(gapSigma,       "隔夜跳空 (σ)",    color=#2563eb,                format=format.price, precision=3, display=display.status_line + display.data_window)
-plot(float(profile), "画像编号",        color=#b45309,                format=format.price, precision=0, display=display.status_line + display.data_window)
+// ── 放量柱顶标注：原版标准差 + 两年净冲击分位（如 6.1σ · P99）──────────────
+if showSpikeText and isSpike
+    float  valNum   = isStdMode ? zScore : rvol
+    string rvolPart = na(valNum) ? "" : str.tostring(valNum, "0.0") + (isStdMode ? "σ" : "x")
+    string pctPart  = na(inetPct) ? "" : " · P" + str.tostring(inetPct, "0")
+    string spikeTxt = rvolPart + pctPart
+    if spikeTxt != ""
+        label.new(bar_index, volSafe, spikeTxt, style=label.style_label_down, color=color.new(color.white, 100), textcolor=isUp ? colSpikeUp : colSpikeDn, size=size.tiny)
 
-// ── 四类画像紧凑标签 ────────────────────────────────────────────────────────
-if showLabels and profile > 0
-    string lblTxt = switch profile
-        1 => "①一致"
-        2 => "②分歧"
-        3 => gapTurnover ? "③跳空" : "③窄幅"
-        4 => "④轻推"
-        => ""
-    label.new(bar_index, volSafe, lblTxt, style=label.style_label_down, color=color.new(barCol, 15), textcolor=color.white, size=size.tiny)
+// ── 左上角状态栏与右侧数据窗口精确读数（显式小数精度，不干扰主图刻度）──────
+plot(threshLine, "放量阈值(股/币)",    color=color.new(#2563eb, 35), display=display.status_line + display.data_window)
+plot(rvol,       "RVOL 倍数",          color=#2563eb, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(zScore,     "量能 Z-Score (σ)",   color=#f59e0b, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(inetPct,    "净冲击两年分位 (%)", color=#7c3aed, format=format.price, precision=1, display=display.status_line + display.data_window)
+plot(iNet,       "净冲击 I_net",       color=#0369a1, format=format.price, precision=3, display=display.status_line + display.data_window)
+plot(ampSigma,   "振幅 (σ)",           color=#334155, format=format.price, precision=2, display=display.status_line + display.data_window)
+plot(ber,        "实体率 BER",         color=#4f46e5, format=format.price, precision=3, display=display.status_line + display.data_window)
 
-// ── 5 条收盘确认警报（全部带 barstate.isconfirmed 门控）────────────────────
-alertcondition(barstate.isconfirmed and profile1,                   "① 放量一致推动", "Vol Impact: 触发①放量一致推动（高量+宽幅+高实体率+高净冲击）")
-alertcondition(barstate.isconfirmed and profile2,                   "② 放量宽幅分歧", "Vol Impact: 触发②放量宽幅分歧（高量+宽幅+实体率或净冲击不足）")
-alertcondition(barstate.isconfirmed and profile3 and not gapTurnover, "③ 放量窄幅停滞", "Vol Impact: 触发③放量窄幅停滞（高量+非宽幅+小实体）")
-alertcondition(barstate.isconfirmed and gapTurnover,                "③ 跳空放量换手", "Vol Impact: 触发③跳空放量换手（高量+非宽幅+隔夜跳空>2σ）")
-alertcondition(barstate.isconfirmed and profile4,                   "④ 非高量轻推",   "Vol Impact: 触发④非高量轻推（非高量+强实体推进+高实体率）")
+// ── 预警条件（与原版 OWE-22 完全一致）──────────────────────────────────────
+alertcondition(isSpike,                                title="成交量异常放大", message="成交量突破 RVOL/标准差 阈值")
+alertcondition(barstate.isconfirmed and isSpike and isUp,     title="放量上涨异动", message="收盘确认：阳线成交量突破阈值")
+alertcondition(barstate.isconfirmed and isSpike and not isUp, title="放量下跌异动", message="收盘确认：阴线成交量突破阈值")
 
-// ── 紧凑信息面板（2 列 × 5 行，白底深字，默认中右）──────────────────────────
+// ── 右侧紧凑白底读数面板（2 列 × 4 行，随时查看当根标准差与两年冲击分位）────
 tblPos = switch panelPos
     "bottom_left" => position.bottom_left
     "top_left"    => position.top_left
     "top_right"   => position.top_right
     => position.middle_right
 
-var table infoTbl = table.new(tblPos, 2, 5, bgcolor=color.new(color.white, 6), border_width=1, border_color=color.new(#CBD5E1, 20))
+var table infoTbl = table.new(tblPos, 2, 4, bgcolor=color.new(color.white, 6), border_width=1, border_color=color.new(#CBD5E1, 20))
 
 if showPanel and barstate.islast
     color txtDark  = #1E222D
     color txtMuted = #475569
-    string stateTxt = not isWarm ? ("预热中 (" + str.tostring(array.size(dvBuf)) + "/" + str.tostring(lookback) + ")") : not isLive ? "低流动性/停牌" : not hasTrade ? "当根零成交" : profile1 ? (isUp ? "① 一致推动 · 阳" : "① 一致推动 · 阴") : profile2 ? "② 宽幅分歧" : gapTurnover ? "③ 跳空换手" : profile3 ? "③ 窄幅放量" : profile4 ? (isUp ? "④ 非高量轻推 · 阳" : "④ 非高量轻推 · 阴") : highVol ? "常规放量" : "常态量能"
-    color  stateCol = not isWarm or not isLive or not hasTrade ? txtMuted : profile1 ? (isUp ? #059669 : #dc2626) : profile2 ? #d97706 : gapTurnover ? #2563eb : profile3 ? #7c3aed : profile4 ? (isUp ? #0284c7 : #be185d) : highVol ? (isUp ? #059669 : #dc2626) : txtDark
+    color spikeCol = isSpike ? (isUp ? colSpikeUp : colSpikeDn) : txtDark
+    color pctCol   = na(inetPct) ? txtMuted : (inetPct >= 80.0 ? (isUp ? colSpikeUp : colSpikeDn) : (inetPct <= 20.0 ? #d97706 : txtDark))
 
-    string rvTxt   = not na(rv) ? (str.tostring(rv, "#.##") + "x  (≥" + str.tostring(rvHigh, "#.##") + "x)") : "—"
-    string ampTxt  = not na(ampSigma) ? (str.tostring(ampSigma, "#.##") + "σ | BER " + str.tostring(ber * 100.0, "#.0") + "%") : "—"
-    string inetTxt = not na(iNet) ? (str.tostring(iNet, "#.##") + "  (P" + (na(inetPct) ? "—" : str.tostring(inetPct, "#.0")) + ")") : "—"
-    string modeTxt = (useGK ? "GK 24h" : "YZ 美股") + " | Gap " + (not na(gapSigma) ? (str.tostring(gapSigma, "#.##") + "σ") : "—")
+    string zTxt    = (not na(zScore) ? ((zScore >= 0 ? "+" : "") + str.tostring(zScore, "0.00") + "σ") : "—") + "  (" + (not na(rvol) ? (str.tostring(rvol, "0.00") + "x") : "—") + ")"
+    string pctTxt  = not na(inetPct) ? ("P" + str.tostring(inetPct, "0.0") + "  (" + str.tostring(array.size(inetBuf)) + "/" + str.tostring(pctLen) + "根)") : ("预热中 (" + str.tostring(array.size(dvBuf)) + "/" + str.tostring(dvLookback) + ")")
+    string inetTxt = not na(iNet) ? (str.tostring(iNet, "0.000") + " | BER " + str.tostring(ber * 100.0, "0.0") + "%") : "—"
+    string ampTxt  = (not na(ampSigma) ? (str.tostring(ampSigma, "0.00") + "σ") : "—") + " | " + (useGK ? "GK 24h" : "YZ 美股")
 
-    table.cell(infoTbl, 0, 0, "量价画像",      text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 0, stateTxt,        text_color=stateCol, text_size=size.small)
-    table.cell(infoTbl, 0, 1, "相对量能 RV",   text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 1, rvTxt,           text_color=highVol ? stateCol : txtDark, text_size=size.small)
-    table.cell(infoTbl, 0, 2, "波动 / 实体率", text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 2, ampTxt,          text_color=txtDark,  text_size=size.small)
-    table.cell(infoTbl, 0, 3, "净冲击 I_net",  text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 3, inetTxt,         text_color=txtDark,  text_size=size.small)
-    table.cell(infoTbl, 0, 4, "尺子 / 跳空",   text_color=txtMuted, text_size=size.small)
-    table.cell(infoTbl, 1, 4, modeTxt,         text_color=overnightGap ? #2563eb : txtDark, text_size=size.small)
+    table.cell(infoTbl, 0, 0, "量能标准差 / RVOL", text_color=txtMuted, text_size=size.small)
+    table.cell(infoTbl, 1, 0, zTxt,               text_color=spikeCol, text_size=size.small)
+    table.cell(infoTbl, 0, 1, "净冲击两年分位",    text_color=txtMuted, text_size=size.small)
+    table.cell(infoTbl, 1, 1, pctTxt,             text_color=pctCol,   text_size=size.small)
+    table.cell(infoTbl, 0, 2, "净冲击 / 实体率",   text_color=txtMuted, text_size=size.small)
+    table.cell(infoTbl, 1, 2, inetTxt,            text_color=txtDark,  text_size=size.small)
+    table.cell(infoTbl, 0, 3, "振幅 / 波动尺",     text_color=txtMuted, text_size=size.small)
+    table.cell(infoTbl, 1, 3, ampTxt,             text_color=txtDark,  text_size=size.small)

@@ -1,15 +1,11 @@
-"""Vol + RVOL Volume-Impact Fusion indicator (Python twin of ``vol_impact_v1.pine``).
+"""Vol + RVOL Volume-Impact Fusion indicator v1.1 (Python twin of ``vol_impact_v1.pine``).
 
-Pure math: no I/O, no pandas, no timestamps.  Every bar ``t`` only reads bars
-``<= t``; rolling dollar-volume median (``dv_base``), volatility baseline
-(``sigma_base = sigma[t - 1]``), and ``i_net`` percentile rank (``inet_pct``)
-read strictly from buffers filled *before* bar ``t`` (zero look-ahead).
-
-Profiles (mutually exclusive, ``0`` when none applies):
-    1  Consensus drive  — high volume, wide swing, high BER, high net impact
-    2  Wide divergence  — high volume, wide swing, failing consensus criteria
-    3  Narrow / gap     — high volume, non-wide swing, small body or >2σ gap
-    4  Light push       — normal volume, strong directional body & high BER
+Pure math: no I/O, no pandas, no timestamps.  Preserves the exact causal
+``rvol_len`` (default 50) volume mean / population standard-deviation RVOL
+z-score engine from ``Vol + RVOL 放量融合版`` (``OWE-22``) and pairs it with a
+causal two-year rolling percentile rank (``inet_pct``, default 504 equity bars
+/ 730 crypto bars) of volatility-normalized square-root net price impact
+``i_net = body_sigma / sqrt(max(rv_dv, 0.25))``.
 """
 
 from __future__ import annotations
@@ -21,13 +17,13 @@ import numpy as np
 STD_EPS: float = 1e-9
 VOL_FLOOR: float = 1e-12
 RV_FLOOR: float = 0.25
-BODY_SMALL_SIGMA: float = 0.50
-INET_MIN: float = 0.70
-GAP_SIGMA: float = 2.0
 MIN_PCT_BARS: int = 20
 CMP_EPS: float = 1e-12
+EQUITY_PCT_LOOKBACK: int = 504
+CRYPTO_PCT_LOOKBACK: int = 730
 
 _MARKETS = frozenset({"equity", "crypto"})
+_RVOL_MODES = frozenset({"std", "multiple"})
 _GK_K = 2.0 * math.log(2.0) - 1.0
 
 
@@ -102,36 +98,36 @@ def compute_vol_impact(
     volumes,
     *,
     market: str,
-    lookback: int = 120,
+    rvol_len: int = 50,
+    rvol_mode: str = "std",
+    thresh_val: float = 2.0,
+    dv_lookback: int = 120,
+    pct_lookback: int | None = None,
     half_life: float = 25.0,
-    rv_high: float = 1.8,
-    amp_wide: float = 1.8,
-    ber_high: float = 0.60,
 ) -> dict[str, np.ndarray]:
-    """Return the 23 per-bar Vol+Impact series (12 float64, 1 int64, 10 bool)."""
+    """Return the 20 per-bar RVOL + Net-Impact series (16 float64, 4 bool)."""
     o_px, h_px, l_px, c_px, v_px = _ohlcv(opens, highs, lows, closes, volumes)
     if not isinstance(market, str) or market not in _MARKETS:
         raise ValueError("market must be 'equity' or 'crypto'")
-    lookback = _integer("lookback", lookback, 20)
-    half_life = _real("half_life", half_life)
-    rv_high = _real("rv_high", rv_high)
-    amp_wide = _real("amp_wide", amp_wide)
-    ber_high = _real("ber_high", ber_high)
+    if not isinstance(rvol_mode, str) or rvol_mode not in _RVOL_MODES:
+        raise ValueError("rvol_mode must be 'std' or 'multiple'")
 
+    rvol_len = _integer("rvol_len", rvol_len, 5)
+    thresh_val = _real("thresh_val", thresh_val)
+    if not thresh_val > 0.0:
+        raise ValueError("thresh_val must be > 0")
+    dv_lookback = _integer("dv_lookback", dv_lookback, 20)
+    if pct_lookback is None:
+        pct_len = CRYPTO_PCT_LOOKBACK if market == "crypto" else EQUITY_PCT_LOOKBACK
+    else:
+        pct_len = _integer("pct_lookback", pct_lookback, 20)
+
+    half_life = _real("half_life", half_life)
     if not half_life > 0.0:
         raise ValueError("half_life must be > 0")
     alpha = 1.0 - math.pow(0.5, 1.0 / half_life)
     if not alpha > 0.0:
         raise ValueError("half_life is too large: EWMA alpha underflows to 0")
-    if not rv_high > 1.0:
-        raise ValueError("rv_high must be > 1.0")
-    if not amp_wide > BODY_SMALL_SIGMA:
-        raise ValueError(f"amp_wide must be > {BODY_SMALL_SIGMA}")
-    if not (0.0 < ber_high <= 1.0):
-        raise ValueError("ber_high must satisfy 0.0 < ber_high <= 1.0")
-    body_drive = amp_wide * ber_high
-    if not body_drive > BODY_SMALL_SIGMA:
-        raise ValueError(f"amp_wide * ber_high must be > {BODY_SMALL_SIGMA}")
 
     n = c_px.size
     x = np.log(c_px)
@@ -166,45 +162,78 @@ def compute_vol_impact(
     dv = (c_px * v_px).astype(np.float64, copy=False)
     is_up = (c_px >= o_px).astype(np.bool_, copy=False)
 
+    vol_mean = np.full(n, np.nan, dtype=np.float64)
+    vol_std = np.full(n, np.nan, dtype=np.float64)
+    rvol = np.full(n, np.nan, dtype=np.float64)
+    z_score = np.full(n, np.nan, dtype=np.float64)
+    thresh_vol = np.full(n, np.nan, dtype=np.float64)
+
     dv_base = np.full(n, np.nan, dtype=np.float64)
-    rv = np.full(n, np.nan, dtype=np.float64)
+    rv_dv = np.full(n, np.nan, dtype=np.float64)
     amp_sigma = np.full(n, np.nan, dtype=np.float64)
-    ber = np.full(n, np.nan, dtype=np.float64)
     body_sigma = np.full(n, np.nan, dtype=np.float64)
-    gap_sigma = np.full(n, np.nan, dtype=np.float64)
+    ber = np.full(n, np.nan, dtype=np.float64)
     i_gross = np.full(n, np.nan, dtype=np.float64)
     i_net = np.full(n, np.nan, dtype=np.float64)
     inet_pct = np.full(n, np.nan, dtype=np.float64)
 
-    profile = np.zeros(n, dtype=np.int64)
-
     warm = np.zeros(n, dtype=np.bool_)
     live = np.zeros(n, dtype=np.bool_)
-    high_vol = np.zeros(n, dtype=np.bool_)
-    overnight_gap = np.zeros(n, dtype=np.bool_)
-    gap_turnover = np.zeros(n, dtype=np.bool_)
-    profile_1 = np.zeros(n, dtype=np.bool_)
-    profile_2 = np.zeros(n, dtype=np.bool_)
-    profile_3 = np.zeros(n, dtype=np.bool_)
-    profile_4 = np.zeros(n, dtype=np.bool_)
+    is_spike = np.zeros(n, dtype=np.bool_)
 
     x_list = x.tolist()
     o_list = o.tolist()
     h_list = h.tolist()
     l_list = l.tolist()
+    v_list = v_px.tolist()
     dv_list = dv.tolist()
     sb_list = sigma_base.tolist()
 
+    vol_buf: list[float] = []
     dv_buf: list[float] = []
     inet_buf: list[float] = []
-    half_idx = lookback // 2
-    is_odd_lb = (lookback % 2) == 1
-    min_pct = min(MIN_PCT_BARS, lookback)
+
+    is_std_mode = rvol_mode == "std"
+    half_idx = dv_lookback // 2
+    is_odd_dv = (dv_lookback % 2) == 1
+    min_pct = min(MIN_PCT_BARS, pct_len)
+    inv_rvol_len = 1.0 / float(rvol_len)
 
     for t in range(n):
-        sb = sb_list[t]
+        v_t = v_list[t]
         dv_t = dv_list[t]
-        is_warm = (len(dv_buf) == lookback) and math.isfinite(sb) and (sb > STD_EPS)
+        sb = sb_list[t]
+
+        # 1. Causal OWE-22 RVOL & Z-Score engine (reads prior rvol_len bars only)
+        if len(vol_buf) == rvol_len:
+            b_mean = sum(vol_buf) * inv_rvol_len
+            var_sum = 0.0
+            for v_hist in vol_buf:
+                diff_v = v_hist - b_mean
+                var_sum += diff_v * diff_v
+            b_std = math.sqrt(var_sum * inv_rvol_len)
+            vol_mean[t] = b_mean
+            vol_std[t] = b_std
+
+            if b_mean > STD_EPS:
+                rvol[t] = v_t / b_mean
+            if b_std > STD_EPS:
+                z_score[t] = (v_t - b_mean) / b_std
+
+            t_line = math.nan
+            if is_std_mode:
+                if b_std > STD_EPS:
+                    t_line = b_mean + thresh_val * b_std
+            else:
+                if b_mean > STD_EPS:
+                    t_line = b_mean * thresh_val
+
+            thresh_vol[t] = t_line
+            if (v_t > VOL_FLOOR) and (not math.isnan(t_line)) and (v_t >= t_line):
+                is_spike[t] = True
+
+        # 2. Causal Volatility-Normalized Net Impact & 2-Year Percentile
+        is_warm = (len(dv_buf) == dv_lookback) and math.isfinite(sb) and (sb > STD_EPS)
         is_live = False
         has_trade = False
         inet_v = math.nan
@@ -212,26 +241,22 @@ def compute_vol_impact(
         if is_warm:
             warm[t] = True
             s_dv = sorted(dv_buf)
-            dv_b = s_dv[half_idx] if is_odd_lb else 0.5 * (s_dv[half_idx - 1] + s_dv[half_idx])
+            dv_b = s_dv[half_idx] if is_odd_dv else 0.5 * (s_dv[half_idx - 1] + s_dv[half_idx])
             amp_s = (h_list[t] - l_list[t]) / sb
             raw_body_s = abs(x_list[t] - o_list[t]) / sb
             body_s = min(amp_s, raw_body_s)
             ber_v = (body_s / amp_s) if (amp_s > 0.0) else 0.0
-            gap_s = (abs(o_list[t] - x_list[t - 1]) / sb) if (is_equity and t >= 1) else 0.0
 
             dv_base[t] = dv_b
             amp_sigma[t] = amp_s
             body_sigma[t] = body_s
             ber[t] = ber_v
-            gap_sigma[t] = gap_s
 
             is_live = dv_b > STD_EPS
             if is_live:
                 live[t] = True
                 rv_v = dv_t / dv_b
-                rv[t] = rv_v
-                og = is_equity and (gap_s > GAP_SIGMA)
-                overnight_gap[t] = og
+                rv_dv[t] = rv_v
                 has_trade = rv_v > VOL_FLOOR
                 if has_trade:
                     rv_eff = max(rv_v, RV_FLOOR)
@@ -245,59 +270,46 @@ def compute_vol_impact(
                     if n_buf >= min_pct:
                         n_lt = 0
                         n_eq = 0
-                        for v_hist in inet_buf:
-                            if v_hist < inet_v - CMP_EPS:
+                        for i_hist in inet_buf:
+                            if i_hist < inet_v - CMP_EPS:
                                 n_lt += 1
-                            elif abs(v_hist - inet_v) <= CMP_EPS:
+                            elif abs(i_hist - inet_v) <= CMP_EPS:
                                 n_eq += 1
                         inet_pct[t] = 100.0 * (n_lt + 0.5 * n_eq) / n_buf
 
-                    hv = rv_v >= rv_high
-                    has_swing = (amp_s >= amp_wide) or (body_s >= body_drive)
-                    p1 = hv and has_swing and (ber_v >= ber_high) and (inet_v >= INET_MIN)
-                    p2 = hv and has_swing and (not p1)
-                    p3 = hv and (not has_swing) and ((body_s <= BODY_SMALL_SIGMA) or og)
-                    p4 = (not hv) and (body_s >= body_drive) and (ber_v >= ber_high)
-                    gt = p3 and og
-
-                    high_vol[t] = hv
-                    gap_turnover[t] = gt
-                    profile_1[t] = p1
-                    profile_2[t] = p2
-                    profile_3[t] = p3
-                    profile_4[t] = p4
-                    profile[t] = 1 if p1 else (2 if p2 else (3 if p3 else (4 if p4 else 0)))
+        # 3. Push current bar into causal rolling buffers AFTER evaluation
+        vol_buf.append(v_t)
+        while len(vol_buf) > rvol_len:
+            vol_buf.pop(0)
 
         dv_buf.append(dv_t)
-        while len(dv_buf) > lookback:
+        while len(dv_buf) > dv_lookback:
             dv_buf.pop(0)
+
         if is_warm and is_live and has_trade:
             inet_buf.append(inet_v)
-            while len(inet_buf) > lookback:
+            while len(inet_buf) > pct_len:
                 inet_buf.pop(0)
 
     return {
+        "vol_mean": vol_mean,
+        "vol_std": vol_std,
+        "rvol": rvol,
+        "z_score": z_score,
+        "thresh_vol": thresh_vol,
         "sigma": sigma,
         "sigma_base": sigma_base,
         "dv": dv,
         "dv_base": dv_base,
-        "rv": rv,
+        "rv_dv": rv_dv,
         "amp_sigma": amp_sigma,
-        "ber": ber,
         "body_sigma": body_sigma,
-        "gap_sigma": gap_sigma,
+        "ber": ber,
         "i_gross": i_gross,
         "i_net": i_net,
         "inet_pct": inet_pct,
-        "profile": profile,
         "warm": warm,
         "live": live,
         "is_up": is_up,
-        "high_vol": high_vol,
-        "overnight_gap": overnight_gap,
-        "gap_turnover": gap_turnover,
-        "profile_1": profile_1,
-        "profile_2": profile_2,
-        "profile_3": profile_3,
-        "profile_4": profile_4,
+        "is_spike": is_spike,
     }
