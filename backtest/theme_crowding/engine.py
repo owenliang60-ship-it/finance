@@ -51,6 +51,13 @@ HYST_WARM_OUT = 7.5
 HYST_CROWD_IN = 9.0
 HYST_CROWD_OUT = 8.5
 
+COMO_WINDOW = 20
+COMO_MIN_OVERLAP = 16
+COMO_MIN_MEMBERS = 4
+COMO_HIGH_THRESH = 6.0
+COMO_4D_HI_WEIGHT = 0.25
+COMO_4D_WARM_THRESH = 8.0
+
 FX_FALLBACK_USD_PER_UNIT = {
     "USD": 1.0,
     "CAD": 0.73,
@@ -558,6 +565,220 @@ def compute_dd_gate(dd_val: float) -> float:
     if dd_val >= DD_GATE_ZERO_AT:
         return 0.0
     return float((DD_GATE_ZERO_AT - dd_val) / (DD_GATE_ZERO_AT - DD_GATE_FREE_BUFFER))
+
+
+def _causal_ret_from_close(close_arr: np.ndarray) -> np.ndarray:
+    """Compute strictly causal close-to-close simple returns from a causal adjusted close array."""
+    n = len(close_arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < 2:
+        return out
+    prev = close_arr[:-1]
+    curr = close_arr[1:]
+    ok = np.isfinite(prev) & np.isfinite(curr) & (prev > 0.0) & (curr > 0.0)
+    safe_prev = np.where(ok, prev, 1.0)
+    safe_curr = np.where(ok, curr, 1.0)
+    out[1:] = np.where(ok, safe_curr / safe_prev - 1.0, np.nan)
+    return out
+
+
+def compute_como20_corr(
+    ret_matrix: Dict[str, np.ndarray],
+    spy_ret: np.ndarray,
+    members_by_day: Sequence[Sequence[str]],
+    *,
+    window: int = COMO_WINDOW,
+    min_overlap: int = COMO_MIN_OVERLAP,
+    min_members: int = COMO_MIN_MEMBERS,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute causal rolling equal-weighted pairwise Pearson correlation of SPY-orthogonalized residuals."""
+    spy_arr = np.asarray(spy_ret, dtype=np.float64)
+    n_days = int(spy_arr.shape[0])
+    como20_corr = np.full(n_days, np.nan, dtype=np.float64)
+    como20_n_valid = np.zeros(n_days, dtype=np.int64)
+    if window < 2 or n_days < window:
+        return como20_corr, como20_n_valid
+
+    pair_min_overlap = max(2, 2 * min_overlap - window)
+
+    for t in range(window - 1, n_days):
+        start = t - window + 1
+        end = t + 1
+        spy_w = spy_arr[start:end]
+        spy_fin = np.isfinite(spy_w)
+        if int(np.sum(spy_fin)) < min_overlap:
+            continue
+        if float(np.var(spy_w[spy_fin])) <= 1e-18:
+            continue
+
+        syms_t = [s for s in dict.fromkeys(members_by_day[t]) if s in ret_matrix]
+        if not syms_t:
+            continue
+
+        R_w = np.asarray([ret_matrix[s][start:end] for s in syms_t], dtype=np.float64)
+        common = spy_fin[None, :] & np.isfinite(R_w)
+        counts = common.sum(axis=1)
+        idx_ok = np.flatnonzero(counts >= min_overlap)
+        if idx_ok.size == 0:
+            continue
+
+        C_ok = common[idx_ok]
+        n_ok = counts[idx_ok].astype(np.float64)
+        spy_clean = np.where(spy_fin, spy_w, 0.0)
+        R_clean = np.where(C_ok, R_w[idx_ok], 0.0)
+
+        x_mean = np.where(C_ok, spy_clean[None, :], 0.0).sum(axis=1) / n_ok
+        y_mean = R_clean.sum(axis=1) / n_ok
+        dx = np.where(C_ok, spy_clean[None, :] - x_mean[:, None], 0.0)
+        dy = np.where(C_ok, R_clean - y_mean[:, None], 0.0)
+        ss_x = np.sum(dx * dx, axis=1)
+        valid_x = (ss_x / n_ok) > 1e-18
+
+        safe_ss_x = np.where(valid_x, ss_x, 1.0)
+        beta = np.where(valid_x, np.sum(dx * dy, axis=1) / safe_ss_x, 0.0)
+        alpha = np.where(valid_x, y_mean - beta * x_mean, 0.0)
+        resid_clean = np.where(C_ok, R_clean - (alpha[:, None] + beta[:, None] * spy_clean[None, :]), 0.0)
+        ss_e = np.sum(resid_clean * resid_clean, axis=1)
+        keep = valid_x & np.isfinite(ss_e) & (ss_e > 1e-18)
+
+        K = int(np.sum(keep))
+        como20_n_valid[t] = K
+        if K < min_members:
+            continue
+
+        E = np.where(C_ok[keep], resid_clean[keep], np.nan)
+        fin_mask = C_ok[keep]
+        col_all = np.all(fin_mask, axis=0)
+        col_any = np.any(fin_mask, axis=0)
+
+        if np.array_equal(col_all, col_any):
+            E_sub = E[:, col_all]
+            n_w = int(E_sub.shape[1])
+            if n_w < 2:
+                continue
+            Ec = E_sub - E_sub.mean(axis=1, keepdims=True)
+            stds = np.sqrt(np.sum(Ec * Ec, axis=1, keepdims=True) / (n_w - 1))
+            if not bool(np.all(stds > 0.0)):
+                continue
+            Z = Ec / stds
+            z_sum = Z.sum(axis=0)
+            mean_corr = (float(np.dot(z_sum, z_sum)) / (n_w - 1) - K) / (K * (K - 1))
+        else:
+            corr_sum = 0.0
+            n_pairs = 0
+            for a in range(K):
+                for b_i in range(a + 1, K):
+                    m = fin_mask[a] & fin_mask[b_i]
+                    n_ab = int(np.sum(m))
+                    if n_ab < pair_min_overlap:
+                        continue
+                    ea = E[a, m]
+                    eb = E[b_i, m]
+                    da = ea - float(np.mean(ea))
+                    db = eb - float(np.mean(eb))
+                    va = float(np.dot(da, da))
+                    vb = float(np.dot(db, db))
+                    if va / n_ab <= 1e-18 or vb / n_ab <= 1e-18:
+                        continue
+                    r_ab = float(np.dot(da, db) / math.sqrt(va * vb))
+                    if math.isfinite(r_ab):
+                        corr_sum += r_ab
+                        n_pairs += 1
+            if n_pairs == 0:
+                continue
+            mean_corr = corr_sum / n_pairs
+
+        if math.isfinite(mean_corr):
+            como20_corr[t] = float(np.clip(mean_corr, -1.0, 1.0))
+
+    return como20_corr, como20_n_valid
+
+
+def classify_dual_track_action(
+    *,
+    state_code: str,
+    prev_state_code: Optional[str] = None,
+    crowd: Optional[float],
+    s_como: Optional[float],
+    crowd_4d_hi: Optional[float],
+    prev_crowd_4d_hi: Optional[float] = None,
+) -> dict:
+    """Classify dual-track (V2.2 crowding + independent CoMo_20) action state with strict priority."""
+    como_ok = s_como is not None and math.isfinite(float(s_como))
+    c4d_ok = crowd_4d_hi is not None and math.isfinite(float(crowd_4d_hi))
+    prev_c4d_ok = prev_crowd_4d_hi is not None and math.isfinite(float(prev_crowd_4d_hi))
+
+    if state_code == "CROWDED" and como_ok and float(s_como) >= COMO_HIGH_THRESH:
+        return {
+            "code": "HOT_CROWDED_HIGH_COMO",
+            "label": "红灯+高抱团 (真过热)",
+            "tier": "danger",
+            "is_alert": True,
+            "is_new_trigger": prev_state_code != "CROWDED",
+            "hint": "全板块齐涨抱团，历史40日超额显著为负、尾部回撤加深，严禁追高并收紧风控",
+        }
+    if state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) >= COMO_HIGH_THRESH:
+        return {
+            "code": "E7_S_PANIC_WASH",
+            "label": "E7+高抱团 (S级错杀)",
+            "tier": "opportunity_s",
+            "is_alert": True,
+            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
+            "hint": "低分放量急跌且全板块泥沙俱下无差别抛售，优先核对基本面后分批左侧加仓",
+        }
+    if state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) < COMO_HIGH_THRESH:
+        return {
+            "code": "E7_A_SPLIT_WASH",
+            "label": "E7+低抱团 (A级分化)",
+            "tier": "opportunity_a",
+            "is_alert": True,
+            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
+            "hint": "低分放量但成分股走势分化，需逐票排查基本面雷区后再决定是否加仓",
+        }
+    if state_code == "PULLBACK_HIGHVOL" and not como_ok:
+        return {
+            "code": "E7_COMO_NA",
+            "label": "E7放量回调 (抱团样本不足)",
+            "tier": "watch",
+            "is_alert": True,
+            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
+            "hint": "触发低分放量洗盘，但抱团分位历史不足500日，请人工核对成分股是否普跌",
+        }
+    if c4d_ok and float(crowd_4d_hi) >= COMO_4D_WARM_THRESH:
+        return {
+            "code": "WARM_4D",
+            "label": "四维风控偏热 (≥8.0)",
+            "tier": "warn",
+            "is_alert": True,
+            "is_new_trigger": bool(prev_c4d_ok and float(prev_crowd_4d_hi) < COMO_4D_WARM_THRESH),
+            "hint": "综合拥挤度与门控抱团度已达四维警戒线，警惕高位震荡、停止追涨",
+        }
+    if not como_ok:
+        return {
+            "code": "COMO_INSUFFICIENT",
+            "label": "抱团样本不足",
+            "tier": "na",
+            "is_alert": False,
+            "is_new_trigger": False,
+            "hint": "当前有效成分股或500日历史样本不足，已展示现有原始相关性与V2.2状态",
+        }
+    if state_code == "CROWDED":
+        return {
+            "code": "CROWDED_LOW_COMO",
+            "label": "红灯+低抱团 (单票拉升)",
+            "tier": "watch",
+            "is_alert": False,
+            "is_new_trigger": prev_state_code != "CROWDED",
+            "hint": "虽亮拥挤红灯但内部未全面抱团，多为龙头独立走强，不必过早下车",
+        }
+    return {
+        "code": "NORMAL",
+        "label": "常态观察",
+        "tier": "normal",
+        "is_alert": False,
+        "is_new_trigger": False,
+        "hint": "当前无极端抱团或恐慌错杀信号，按常规趋势纪律跟踪",
+    }
 
 
 def run_hysteresis_states(
@@ -1326,6 +1547,63 @@ def compute_basket_series(
 
     state_codes, state_labels, hyst_entries = run_hysteresis_states(crowd, dd_gate, d_vol, first_i)
 
+    # Independent CoMo_20 crowding-comovement dimension (strictly post-V2.2; never alters crowd/states/valid)
+    if strict_pit_disclosures:
+        cac_matrix = shared["causal_adj_close_matrix"]
+        basket_syms = {s for m in members_by_day for s in m}
+        como_ret_matrix = {
+            s: _causal_ret_from_close(cac_matrix[s])
+            for s in basket_syms
+            if s in cac_matrix
+        }
+        como_spy_ret = _causal_ret_from_close(cac_matrix["SPY"]) if "SPY" in cac_matrix else spy_ret
+    else:
+        como_ret_matrix = ret_matrix
+        como_spy_ret = spy_ret
+
+    como20_corr, como20_n_valid = compute_como20_corr(
+        como_ret_matrix,
+        como_spy_ret,
+        members_by_day,
+        window=COMO_WINDOW,
+        min_overlap=COMO_MIN_OVERLAP,
+        min_members=COMO_MIN_MEMBERS,
+    )
+    if series_start_idx is not None and series_start_idx > 0:
+        como_cut = min(n_days, int(series_start_idx) + COMO_WINDOW - 1)
+        como20_corr[:como_cut] = np.nan
+        como20_n_valid[:como_cut] = 0
+
+    p_como_raw, _ = roll_pctile_bounded(como20_corr, PCTILE_WINDOW, PCTILE_WINDOW)
+    s_como_raw = p_como_raw / 10.0
+    s_como_valid = np.isfinite(s_como_raw)
+    if extra_valid_mask is not None:
+        s_como_valid &= np.asarray(extra_valid_mask, dtype=bool)
+    s_como = ema_joint_valid(s_como_raw, s_como_valid, POST_EMA_SPAN)
+
+    s_como_gated_raw = s_como_raw * dd_gate
+    s_como_gated_valid = np.isfinite(s_como_gated_raw)
+    if extra_valid_mask is not None:
+        s_como_gated_valid &= np.asarray(extra_valid_mask, dtype=bool)
+    s_como_gated = ema_joint_valid(s_como_gated_raw, s_como_gated_valid, POST_EMA_SPAN)
+
+    crowd_4d_hi = np.where(
+        np.isfinite(crowd) & np.isfinite(s_como_gated),
+        (1.0 - COMO_4D_HI_WEIGHT) * crowd + COMO_4D_HI_WEIGHT * s_como_gated,
+        np.nan,
+    )
+    como20_valid_corr_days = int(np.sum(np.isfinite(como20_corr[: last_i + 1])))
+    prev_state_code = state_codes[last_i - 1] if last_i > first_i else None
+    prev_crowd_4d_hi = float(crowd_4d_hi[last_i - 1]) if last_i > first_i else None
+    dual_action = classify_dual_track_action(
+        state_code=state_codes[last_i],
+        prev_state_code=prev_state_code,
+        crowd=float(crowd[last_i]),
+        s_como=float(s_como[last_i]),
+        crowd_4d_hi=float(crowd_4d_hi[last_i]),
+        prev_crowd_4d_hi=prev_crowd_4d_hi,
+    )
+
     p_mom243_v1, _ = roll_pctile_bounded(mom243, PCTILE_WINDOW, PCTILE_WINDOW)
     p_dvs1_v1, _ = roll_pctile_bounded(dv_share_1d, PCTILE_WINDOW, PCTILE_WINDOW)
     p_trn1_v1, _ = roll_pctile_bounded(turnover_1d, PCTILE_WINDOW, PCTILE_WINDOW)
@@ -1467,6 +1745,7 @@ def compute_basket_series(
                 "s_dvs": _safe_round(s_dvshare[i], 2),
                 "s_trn": _safe_round(s_turn[i], 2),
                 "s_val": _safe_round(s_val[i], 2),
+                "s_como": None if np.isnan(s_como[i]) else _safe_round(s_como[i], 2),
             }
         )
 
@@ -1508,6 +1787,21 @@ def compute_basket_series(
         "s_val": _safe_round(s_val[last_i], 2),
         "max_crowding_hist": _safe_round(float(np.nanmax(crowd)), 2),
         "max_crowding_date": calendar[int(np.nanargmax(crowd))],
+        "como20_corr": _safe_round(como20_corr[last_i], 3),
+        "como20_n_valid": int(como20_n_valid[last_i]),
+        "como20_valid_days": como20_valid_corr_days,
+        "p_como_raw": _safe_round(p_como_raw[last_i], 1),
+        "s_como_raw": _safe_round(s_como_raw[last_i], 2),
+        "s_como": _safe_round(s_como[last_i], 2),
+        "s_como_gated_raw": _safe_round(s_como_gated_raw[last_i], 2),
+        "s_como_gated": _safe_round(s_como_gated[last_i], 2),
+        "crowd_4d_hi": _safe_round(crowd_4d_hi[last_i], 2),
+        "dual_action_code": dual_action["code"],
+        "dual_action_label": dual_action["label"],
+        "dual_action_tier": dual_action["tier"],
+        "dual_action_is_alert": bool(dual_action["is_alert"]),
+        "dual_action_is_new": bool(dual_action["is_new_trigger"]),
+        "dual_action_hint": dual_action["hint"],
     }
 
     payload_b = {
@@ -1568,6 +1862,13 @@ def compute_basket_series(
             "turn": s_turn,
             "val": s_val,
         },
+        "como20_corr": como20_corr,
+        "como20_n_valid": como20_n_valid,
+        "s_como_raw": s_como_raw,
+        "s_como": s_como,
+        "s_como_gated_raw": s_como_gated_raw,
+        "s_como_gated": s_como_gated,
+        "crowd_4d_hi": crowd_4d_hi,
     }
 
 

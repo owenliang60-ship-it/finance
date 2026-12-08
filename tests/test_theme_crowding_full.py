@@ -477,3 +477,144 @@ def test_strict_pit_split_truncation_invariance_before_split_date(tmp_path: Path
             equal_nan=True,
         ), f"b_on prefix mismatch on {code}"
 
+
+def test_como20_end_to_end_dual_track_and_strict_pit_split_causality(tmp_path: Path) -> None:
+    """CoMo_20 integrates without altering V2.2, handles <500d gaps, and has zero split look-ahead under strict PIT."""
+    import json
+    import shutil
+
+    db_path = tmp_path / "como_e2e.db"
+    meta = _build_synthetic_market_db(db_path, n_days=740)
+    dates = meta["dates"]
+    rng = np.random.default_rng(2026)
+
+    # Give SEMI_EQUIP (5 stocks), HYPERSCALERS (5 stocks), and MEMORY (4 stocks) distinct idiosyncratic returns
+    # so SPY OLS residuals are non-zero; also make SNDK IPO late (day 360) so MEMORY has <500 valid como20 days.
+    idio_syms = [
+        "ASML", "AMAT", "LRCX", "KLAC", "TER",
+        "MSFT", "AMZN", "GOOGL", "META", "ORCL",
+        "MU", "WDC", "STX", "SNDK",
+    ]
+    conn = sqlite3.connect(db_path)
+    common_theme = rng.normal(0.0, 0.012, size=len(dates))
+    for s in idio_syms:
+        if s == "MSFT":
+            # Keep MSFT split pattern intact; only perturb subtly via cumulative factor
+            continue
+        eps = rng.normal(0.0, 0.010, size=len(dates))
+        mult = np.cumprod(1.0 + 0.5 * common_theme + eps)
+        rows = conn.execute(
+            "SELECT date, open, high, low, close FROM daily_price WHERE symbol=? ORDER BY date",
+            (s,),
+        ).fetchall()
+        updates = []
+        for idx, (d, o, h, l, c) in enumerate(rows):
+            if s == "SNDK" and idx < 360:
+                continue
+            m = float(mult[idx])
+            updates.append((o * m, h * m, l * m, c * m, s, d))
+        if s == "SNDK":
+            conn.execute("DELETE FROM daily_price WHERE symbol='SNDK' AND date < ?", (dates[360],))
+            conn.execute("DELETE FROM historical_market_cap WHERE symbol='SNDK' AND date < ?", (dates[360],))
+        conn.executemany(
+            "UPDATE daily_price SET open=?, high=?, low=?, close=? WHERE symbol=? AND date=?",
+            updates,
+        )
+    conn.commit()
+    conn.close()
+
+    payload, full = compute_crowding_full(db_path, strict_pit_disclosures=False)
+    # Strict JSON serialization with allow_nan=False
+    json.dumps(payload, allow_nan=False)
+
+    # V2.2 sub_raw / sub_ema key sets remain strictly unchanged
+    for code, bf in full["baskets"].items():
+        assert set(bf["sub_raw"].keys()) == {"mom", "exvol", "exvol_ug", "dvshare", "turn", "val", "val500"}
+        assert set(bf["sub_ema"].keys()) == {"mom", "exvol", "dvshare", "turn", "val"}
+        for k in ("como20_corr", "como20_n_valid", "s_como_raw", "s_como", "s_como_gated_raw", "s_como_gated", "crowd_4d_hi"):
+            assert k in bf
+            assert len(bf[k]) == len(dates)
+
+    # SEMI_EQUIP has 5 valid stocks from day 30 -> full 500-day percentile available at end
+    se_p = payload["baskets"]["SEMI_EQUIP"]
+    se_f = full["baskets"]["SEMI_EQUIP"]
+    se_L = se_p["latest"]
+    assert se_L["como20_n_valid"] == 5
+    assert se_L["como20_valid_days"] >= 500
+    assert se_L["como20_corr"] is not None
+    assert se_L["s_como"] is not None
+    assert se_L["s_como_gated"] is not None
+    assert se_L["crowd_4d_hi"] is not None
+    assert se_L["dual_action_code"] in {
+        "HOT_CROWDED_HIGH_COMO", "E7_S_PANIC_WASH", "E7_A_SPLIT_WASH",
+        "E7_COMO_NA", "WARM_4D", "COMO_INSUFFICIENT", "CROWDED_LOW_COMO", "NORMAL",
+    }
+    # Verify exact 4D formula wherever both finite
+    both_fin = np.isfinite(se_f["crowd"]) & np.isfinite(se_f["s_como_gated"])
+    assert np.any(both_fin)
+    expected_4d = 0.75 * se_f["crowd"][both_fin] + 0.25 * se_f["s_como_gated"][both_fin]
+    assert np.allclose(se_f["crowd_4d_hi"][both_fin], expected_4d, atol=1e-12)
+    # Series s_como matches full_b["s_como"] rounded
+    valid_idxs = np.flatnonzero(se_f["valid"])
+    for idx_i, row in zip(valid_idxs, se_p["series"]):
+        exp_sc = None if np.isnan(se_f["s_como"][idx_i]) else round(float(se_f["s_como"][idx_i]), 2)
+        assert row["s_como"] == exp_sc
+
+    # MEMORY has SNDK entering at day 360 (+30 IPO warmup +19 como window => ~331 valid days < 500)
+    mem_L = payload["baskets"]["MEMORY"]["latest"]
+    assert mem_L["como20_n_valid"] == 4
+    assert 0 < mem_L["como20_valid_days"] < 500
+    assert mem_L["como20_corr"] is not None
+    assert mem_L["s_como"] is None
+    assert mem_L["crowd_4d_hi"] is None
+    assert mem_L["dual_action_code"] in {"COMO_INSUFFICIENT", "E7_COMO_NA"}
+
+    # XLF has only 1 member (< 4) -> fail-closed NaN
+    xlf_L = payload["baskets"]["XLF"]["latest"]
+    assert xlf_L["como20_n_valid"] < 4
+    assert xlf_L["como20_corr"] is None
+    assert xlf_L["s_como"] is None
+
+    # Strict PIT zero split look-ahead check on CoMo_20:
+    # Insert a delayed 2:1 split for AMAT where raw price drops at day 716 and split is recorded at day 720
+    db_long = tmp_path / "como_split_long.db"
+    shutil.copy2(db_path, db_long)
+    early_jump_idx = 716
+    split_record_idx = 720
+    sd = dates[split_record_idx]
+    conn_l = sqlite3.connect(db_long)
+    for j in range(early_jump_idx, len(dates)):
+        conn_l.execute(
+            "UPDATE daily_price SET open=open*0.5, high=high*0.5, low=low*0.5, close=close*0.5 "
+            "WHERE symbol='AMAT' AND date=?",
+            (dates[j],),
+        )
+    conn_l.execute(
+        "INSERT INTO fmp_stock_splits VALUES (?,?,?,?,?,?,?)",
+        ("AMAT", sd, 2.0, 1.0, "stock-split", "fmp", "2026-01-01"),
+    )
+    conn_l.commit()
+    conn_l.close()
+
+    db_short = tmp_path / "como_split_short.db"
+    shutil.copy2(db_long, db_short)
+    conn_s = sqlite3.connect(db_short)
+    conn_s.execute("DELETE FROM daily_price WHERE date >= ?", (sd,))
+    conn_s.execute("DELETE FROM historical_market_cap WHERE date >= ?", (sd,))
+    conn_s.commit()
+    conn_s.close()
+
+    _, full_short = compute_crowding_full(db_short, strict_pit_disclosures=True)
+    _, full_long = compute_crowding_full(db_long, strict_pit_disclosures=True)
+    assert np.array_equal(
+        full_short["baskets"]["SEMI_EQUIP"]["como20_corr"][:split_record_idx],
+        full_long["baskets"]["SEMI_EQUIP"]["como20_corr"][:split_record_idx],
+        equal_nan=True,
+    )
+    assert np.array_equal(
+        full_short["baskets"]["SEMI_EQUIP"]["s_como"][:split_record_idx],
+        full_long["baskets"]["SEMI_EQUIP"]["s_como"][:split_record_idx],
+        equal_nan=True,
+    )
+
+
