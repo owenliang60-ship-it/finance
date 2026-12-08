@@ -608,6 +608,12 @@ function fmtNum(v, digits = 2, suffix = "") {
   return isFiniteNum(v) ? v.toFixed(digits) + suffix : "—";
 }
 
+function isHighComo(L) {
+  if (!L) return false;
+  if (L.como_is_high !== undefined) return L.como_is_high === true;
+  return isFiniteNum(L.s_como) && L.s_como >= 6.0;
+}
+
 function dualTierBadgeClass(tier) {
   if (tier === "danger") return "badge-red";
   if (tier === "opportunity_s") return "badge-green";
@@ -626,6 +632,15 @@ function renderActionBanner() {
   const el = document.getElementById("actionBanner");
   if (!el) return;
   const codes = ALL_CODES.filter(c => DATA.baskets && DATA.baskets[c]);
+  const hasDualTrack = codes.some(c => {
+    const L = DATA.baskets[c] && DATA.baskets[c].latest;
+    return L && L.dual_action_code !== undefined;
+  });
+  if (!hasDualTrack) {
+    el.className = "action-banner is-quiet";
+    el.innerHTML = `<div class="action-quiet-line">旧版快照无抱团双轨数据，请查看下方各篮子 V2.2 状态</div>`;
+    return;
+  }
   const hasComoPayload = codes.some(c => {
     const L = (DATA.baskets[c] && DATA.baskets[c].latest) || {};
     return L.como20_corr !== undefined || L.s_como !== undefined || L.dual_action_code !== undefined;
@@ -687,7 +702,7 @@ function renderActionBanner() {
   } else {
     const validComo = codes.filter(c => isFiniteNum(DATA.baskets[c].latest.s_como));
     const naComo = codes.filter(c => !isFiniteNum(DATA.baskets[c].latest.s_como));
-    const highCount = validComo.filter(c => DATA.baskets[c].latest.s_como >= 6.0).length;
+    const highCount = validComo.filter(c => isHighComo(DATA.baskets[c].latest)).length;
     const parts = [];
     if (validComo.length > 0) {
       const byComo = validComo.slice().sort((a, b) => DATA.baskets[b].latest.s_como - DATA.baskets[a].latest.s_como);
@@ -738,8 +753,9 @@ function initStatic() {
     const hotStr = isFiniteNum(sm.hot_r60)
       ? `${fmtSigned(sm.hot_r60)} (<span class="${sm.hot_vs_base >= 0 ? 'pos' : 'neg'}">${fmtSigned(sm.hot_vs_base, 2, 'pp')}</span>)`
       : "—";
+    const highComo = isHighComo(L);
     const comoScoreHtml = isFiniteNum(L.s_como)
-      ? `<strong style="color:${L.s_como >= 6.0 ? 'var(--purple)' : 'var(--text)'};">${fmtNum(L.s_como, 2)}</strong>`
+      ? `<strong style="color:${highComo ? 'var(--purple)' : 'var(--text)'};">${fmtNum(L.s_como, 2)}</strong>`
       : `<span style="color:#8C939E;">—</span>`;
     const corrHtml = isFiniteNum(L.como20_corr)
       ? ` <span style="color:#8C939E;">(r=${fmtNum(L.como20_corr, 3)})</span>`
@@ -784,11 +800,12 @@ function renderStrip() {
     const sc = L.crowding;
     const col = scoreColor(sc, L.state_code);
     const hasComo = isFiniteNum(L.s_como);
-    const comoCol = hasComo && L.s_como >= 6.0 ? "var(--purple)" : "var(--muted)";
+    const highComo = isHighComo(L);
+    const comoCol = hasComo && highComo ? "var(--purple)" : "var(--muted)";
     let comoMiniTag = "";
     if (L.dual_action_is_alert === true) {
       comoMiniTag = `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}" style="padding:0 5px;font-size:10px;">${L.dual_action_is_new ? "新触发" : "警报"}</span>`;
-    } else if (hasComo && L.s_como >= 6.0) {
+    } else if (hasComo && highComo) {
       comoMiniTag = `<span style="color:var(--purple);font-weight:600;">高抱团</span>`;
     } else if (!hasComo && (L.dual_action_code === "COMO_INSUFFICIENT" || L.como20_valid_days !== undefined)) {
       const tipTxt = isFiniteNum(L.como20_valid_days) ? `${L.como20_valid_days}/500日` : "样本不足";
@@ -805,7 +822,7 @@ function renderStrip() {
       <div class="strip-bar-bg"><div class="strip-bar-fill" style="width:${Math.min(100, sc * 10)}%;background:${col};"></div></div>
       <div class="strip-state" style="color:${col};" title="${L.state_label}">${L.state_label}</div>
       <div class="strip-como">
-        <span class="mono" style="color:${comoCol};font-weight:${hasComo && L.s_como >= 6.0 ? '600' : '500'};">抱团 ${fmtNum(L.s_como, 1)}</span>
+        <span class="mono" style="color:${comoCol};font-weight:${hasComo && highComo ? '600' : '500'};">抱团 ${fmtNum(L.s_como, 1)}</span>
         ${comoMiniTag}
       </div>
     </div>`;
@@ -1077,7 +1094,7 @@ function renderTerminalTable() {
       <td>20日剔除SPY残差相关性 <span style="color:#8C939E;">(衡量成分股齐涨齐跌程度)</span></td>
       <td class="num mono">${isFiniteNum(L.como20_corr) ? 'r = ' + fmtNum(L.como20_corr, 3) : '—'}${isFiniteNum(L.como20_n_valid) ? ` <span style="color:#8C939E;">(${L.como20_n_valid}只有效)</span>` : ''}</td>
       <td class="num mono">${isFiniteNum(L.p_como_raw) ? `${fmtNum(L.p_como_raw, 1)}% 分位` + (isFiniteNum(L.s_como_gated) ? ` <span style="color:#8C939E;">(门控 ${fmtNum(L.s_como_gated, 2)})</span>` : '') : (isFiniteNum(L.como20_valid_days) ? `<span style="color:var(--amber);">历史 ${L.como20_valid_days}/500 日</span>` : '—')}</td>
-      <td class="num mono" style="color:${isFiniteNum(L.s_como) && L.s_como >= 6.0 ? 'var(--purple)' : 'var(--text)'};font-weight:${isFiniteNum(L.s_como) && L.s_como >= 6.0 ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)} <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>` : '<span style="color:#8C939E;">—</span>'}</td>
+      <td class="num mono" style="color:${isHighComo(L) ? 'var(--purple)' : 'var(--text)'};font-weight:${isHighComo(L) ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)} <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>` : '<span style="color:#8C939E;">—</span>'}</td>
       <td class="num" style="border-left:1px solid var(--border-subtle);vertical-align:middle;">
         <div class="mono" style="font-weight:600;color:${isFiniteNum(L.crowd_4d_hi) && L.crowd_4d_hi >= 8.0 ? 'var(--amber)' : 'var(--text)'};">${isFiniteNum(L.crowd_4d_hi) ? '4D ' + fmtNum(L.crowd_4d_hi, 2) : '—'}</div>
         <div style="font-size:11px;color:var(--muted);">${L.dual_action_label || '—'}</div>

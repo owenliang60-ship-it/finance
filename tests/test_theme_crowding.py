@@ -313,8 +313,16 @@ def test_compute_como20_corr_exact_fast_slow_and_fail_closed() -> None:
 
 def test_classify_dual_track_action_priority_and_triggers() -> None:
     # 1. CROWDED + s_como >= 6.0 -> HOT_CROWDED_HIGH_COMO
+    # Same V2.2 CROWDED state, but s_como crosses 5.8 -> 6.8 (prev action CROWDED_LOW_COMO) => NEW trigger!
+    prev_crowd_low = classify_dual_track_action(
+        state_code="CROWDED", crowd=9.0, s_como=5.8, crowd_4d_hi=7.8
+    )
+    assert prev_crowd_low["code"] == "CROWDED_LOW_COMO"
+    assert prev_crowd_low["is_alert"] is False
+    assert prev_crowd_low["is_new_trigger"] is False
+
     r1 = classify_dual_track_action(
-        state_code="CROWDED", prev_state_code="WARM", crowd=9.1, s_como=6.0, crowd_4d_hi=8.3
+        state_code="CROWDED", crowd=9.1, s_como=6.8, crowd_4d_hi=8.5, prev_action_code=prev_crowd_low["code"]
     )
     assert r1["code"] == "HOT_CROWDED_HIGH_COMO"
     assert r1["tier"] == "danger"
@@ -322,23 +330,36 @@ def test_classify_dual_track_action_priority_and_triggers() -> None:
     assert r1["is_new_trigger"] is True
 
     r1_cont = classify_dual_track_action(
-        state_code="CROWDED", prev_state_code="CROWDED", crowd=9.2, s_como=7.5, crowd_4d_hi=8.7
+        state_code="CROWDED", crowd=9.2, s_como=7.5, crowd_4d_hi=8.7, prev_action_code="HOT_CROWDED_HIGH_COMO"
     )
     assert r1_cont["code"] == "HOT_CROWDED_HIGH_COMO"
     assert r1_cont["is_new_trigger"] is False
 
-    # 2. PULLBACK_HIGHVOL + s_como >= 6.0 -> E7_S_PANIC_WASH
+    # 2. PULLBACK_HIGHVOL upgrading from E7_A_SPLIT_WASH -> E7_S_PANIC_WASH (same state_code) => NEW trigger!
+    prev_e7a = classify_dual_track_action(
+        state_code="PULLBACK_HIGHVOL", crowd=4.0, s_como=5.5, crowd_4d_hi=3.2
+    )
+    assert prev_e7a["code"] == "E7_A_SPLIT_WASH"
+    assert prev_e7a["is_new_trigger"] is True  # prev_action_code=None -> True
+
     r2 = classify_dual_track_action(
-        state_code="PULLBACK_HIGHVOL", prev_state_code="NEUTRAL", crowd=3.8, s_como=6.4, crowd_4d_hi=3.2
+        state_code="PULLBACK_HIGHVOL", crowd=3.8, s_como=6.4, crowd_4d_hi=3.2, prev_action_code=prev_e7a["code"]
     )
     assert r2["code"] == "E7_S_PANIC_WASH"
     assert r2["tier"] == "opportunity_s"
     assert r2["is_alert"] is True
     assert r2["is_new_trigger"] is True
 
+    # Consecutive two days of E7_S_PANIC_WASH => is_new_trigger=False
+    r2_cont = classify_dual_track_action(
+        state_code="PULLBACK_HIGHVOL", crowd=3.7, s_como=6.8, crowd_4d_hi=3.1, prev_action_code="E7_S_PANIC_WASH"
+    )
+    assert r2_cont["code"] == "E7_S_PANIC_WASH"
+    assert r2_cont["is_new_trigger"] is False
+
     # 3. PULLBACK_HIGHVOL + s_como < 6.0 -> E7_A_SPLIT_WASH
     r3 = classify_dual_track_action(
-        state_code="PULLBACK_HIGHVOL", prev_state_code="PULLBACK_HIGHVOL", crowd=4.1, s_como=5.9, crowd_4d_hi=3.5
+        state_code="PULLBACK_HIGHVOL", crowd=4.1, s_como=5.9, crowd_4d_hi=3.5, prev_action_code="E7_A_SPLIT_WASH"
     )
     assert r3["code"] == "E7_A_SPLIT_WASH"
     assert r3["tier"] == "opportunity_a"
@@ -347,7 +368,7 @@ def test_classify_dual_track_action_priority_and_triggers() -> None:
 
     # 4. PULLBACK_HIGHVOL + s_como NA -> E7_COMO_NA
     r4 = classify_dual_track_action(
-        state_code="PULLBACK_HIGHVOL", prev_state_code="NEUTRAL", crowd=4.0, s_como=None, crowd_4d_hi=None
+        state_code="PULLBACK_HIGHVOL", crowd=4.0, s_como=None, crowd_4d_hi=None, prev_action_code="NORMAL"
     )
     assert r4["code"] == "E7_COMO_NA"
     assert r4["tier"] == "watch"
@@ -355,47 +376,41 @@ def test_classify_dual_track_action_priority_and_triggers() -> None:
     assert r4["is_new_trigger"] is True
 
     # 5. crowd_4d_hi >= 8.0 (including CROWDED with low como but 4d >= 8.0) -> WARM_4D
-    r5_default = classify_dual_track_action(
-        state_code="WARM", prev_state_code="NEUTRAL", crowd=8.1, s_como=8.5, crowd_4d_hi=8.2
-    )
-    assert r5_default["code"] == "WARM_4D"
-    assert r5_default["tier"] == "warn"
-    assert r5_default["is_alert"] is True
-    assert r5_default["is_new_trigger"] is False
-
     r5_new = classify_dual_track_action(
-        state_code="WARM", prev_state_code="WARM", crowd=8.1, s_como=8.5, crowd_4d_hi=8.0, prev_crowd_4d_hi=7.9
+        state_code="WARM", crowd=8.1, s_como=8.5, crowd_4d_hi=8.0, prev_action_code="NORMAL"
     )
     assert r5_new["code"] == "WARM_4D"
+    assert r5_new["tier"] == "warn"
+    assert r5_new["is_alert"] is True
     assert r5_new["is_new_trigger"] is True
 
-    r5_crowd_low_but_4d = classify_dual_track_action(
-        state_code="CROWDED", prev_state_code="WARM", crowd=9.1, s_como=5.5, crowd_4d_hi=8.2, prev_crowd_4d_hi=8.1
+    r5_cont = classify_dual_track_action(
+        state_code="CROWDED", crowd=9.1, s_como=5.5, crowd_4d_hi=8.2, prev_action_code="WARM_4D"
     )
-    assert r5_crowd_low_but_4d["code"] == "WARM_4D"
-    assert r5_crowd_low_but_4d["is_new_trigger"] is False
+    assert r5_cont["code"] == "WARM_4D"
+    assert r5_cont["is_new_trigger"] is False
 
     # 6. s_como NA (non-E7) -> COMO_INSUFFICIENT
     r6 = classify_dual_track_action(
-        state_code="NEUTRAL", prev_state_code="NEUTRAL", crowd=5.2, s_como=float("nan"), crowd_4d_hi=float("nan")
+        state_code="NEUTRAL", crowd=5.2, s_como=float("nan"), crowd_4d_hi=float("nan"), prev_action_code="NORMAL"
     )
     assert r6["code"] == "COMO_INSUFFICIENT"
     assert r6["tier"] == "na"
     assert r6["is_alert"] is False
     assert r6["is_new_trigger"] is False
 
-    # 7a. CROWDED + s_como < 6.0 and crowd_4d_hi < 8.0 -> CROWDED_LOW_COMO
+    # 7a. CROWDED + s_como < 6.0 and crowd_4d_hi < 8.0 -> CROWDED_LOW_COMO (non-alert => is_new_trigger=False)
     r7a = classify_dual_track_action(
-        state_code="CROWDED", prev_state_code="WARM", crowd=9.0, s_como=3.0, crowd_4d_hi=7.5
+        state_code="CROWDED", crowd=9.0, s_como=3.0, crowd_4d_hi=7.5, prev_action_code="NORMAL"
     )
     assert r7a["code"] == "CROWDED_LOW_COMO"
     assert r7a["tier"] == "watch"
     assert r7a["is_alert"] is False
-    assert r7a["is_new_trigger"] is True
+    assert r7a["is_new_trigger"] is False
 
     # 7b. NORMAL
     r7b = classify_dual_track_action(
-        state_code="NEUTRAL", prev_state_code="NEUTRAL", crowd=5.5, s_como=4.5, crowd_4d_hi=5.25
+        state_code="NEUTRAL", crowd=5.5, s_como=4.5, crowd_4d_hi=5.25, prev_action_code="WARM_4D"
     )
     assert r7b["code"] == "NORMAL"
     assert r7b["tier"] == "normal"
@@ -549,7 +564,17 @@ def test_dashboard_dual_track_js_syntax_null_gaps_and_legacy_compat(tmp_path: Pa
 
     new_payload = _make_sample_dashboard_payload(include_como=True, with_alerts=True)
     quiet_payload = _make_sample_dashboard_payload(include_como=True, with_alerts=False)
+    # Fix 3 boundary case: s_como raw float 5.99549 rounds to 6.00 in JSON, but como_is_high=False
+    quiet_payload["baskets"]["SOX"]["latest"]["s_como"] = round(5.99549, 2)
+    quiet_payload["baskets"]["SOX"]["latest"]["como_is_high"] = False
+    for code in ("SEMI_EQUIP", "QQQ", "XLF", "HYPERSCALERS", "IGV"):
+        quiet_payload["baskets"][code]["latest"]["como_is_high"] = False
+    quiet_payload["baskets"]["MEMORY"]["latest"]["como_is_high"] = None
+
     legacy_payload = _make_sample_dashboard_payload(include_como=False)
+    # Fix 2: legacy snapshot already has a PULLBACK_HIGHVOL basket -> must NOT claim "全部处于常态观察"
+    legacy_payload["baskets"]["SOX"]["latest"]["state_code"] = "PULLBACK_HIGHVOL"
+    legacy_payload["baskets"]["SOX"]["latest"]["state_label"] = "低分放量回调"
 
     html_new = render_dashboard_html(new_payload)
     html_quiet = render_dashboard_html(quiet_payload)
@@ -717,11 +742,14 @@ process.stdout.write(JSON.stringify(out));
     assert len(new_run["hoverFiniteArcs"]) == 1
     assert "6.20" in new_run["hoverFiniteTooltip"]
 
-    # Quiet payload assertions
+    # Quiet payload assertions (including Fix 3 boundary: s_como=6.00 with como_is_high=False -> 0/6 high & no "高抱团" badge)
     assert "均无极端抱团过热或恐慌错杀触发" in data["quietRun"]["actionBanner"]
+    assert "0/6" in data["quietRun"]["actionBanner"]
+    assert "高抱团" not in data["quietRun"]["basketStrip"]
 
-    # Legacy payload assertions (zero crash + graceful fallback text)
-    assert "旧版快照无抱团数据" in data["legacyRun"]["actionBanner"]
+    # Legacy payload assertions (Fix 2: zero crash, explicit legacy dual-track notice, MUST NOT claim "全部处于常态观察")
+    assert "旧版快照无抱团双轨数据" in data["legacyRun"]["actionBanner"]
+    assert "全部处于常态观察" not in data["legacyRun"]["actionBanner"]
     assert data["legacyRun"]["drawPurpleOps"] == []
     assert data["legacyRun"]["hoverNullArcs"] == []
 

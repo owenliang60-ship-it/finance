@@ -543,6 +543,7 @@ def test_como20_end_to_end_dual_track_and_strict_pit_split_causality(tmp_path: P
     assert se_L["como20_valid_days"] >= 500
     assert se_L["como20_corr"] is not None
     assert se_L["s_como"] is not None
+    assert se_L["como_is_high"] is (float(se_f["s_como"][se_f["last_i"]]) >= 6.0)
     assert se_L["s_como_gated"] is not None
     assert se_L["crowd_4d_hi"] is not None
     assert se_L["dual_action_code"] in {
@@ -566,6 +567,7 @@ def test_como20_end_to_end_dual_track_and_strict_pit_split_causality(tmp_path: P
     assert 0 < mem_L["como20_valid_days"] < 500
     assert mem_L["como20_corr"] is not None
     assert mem_L["s_como"] is None
+    assert mem_L["como_is_high"] is None
     assert mem_L["crowd_4d_hi"] is None
     assert mem_L["dual_action_code"] in {"COMO_INSUFFICIENT", "E7_COMO_NA"}
 

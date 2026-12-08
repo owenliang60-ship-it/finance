@@ -697,88 +697,84 @@ def compute_como20_corr(
 def classify_dual_track_action(
     *,
     state_code: str,
-    prev_state_code: Optional[str] = None,
     crowd: Optional[float],
     s_como: Optional[float],
     crowd_4d_hi: Optional[float],
+    prev_action_code: Optional[str] = None,
+    prev_state_code: Optional[str] = None,
     prev_crowd_4d_hi: Optional[float] = None,
 ) -> dict:
     """Classify dual-track (V2.2 crowding + independent CoMo_20) action state with strict priority."""
+    del prev_state_code, prev_crowd_4d_hi  # Retained only for signature compatibility; triggers track prev_action_code.
     como_ok = s_como is not None and math.isfinite(float(s_como))
     c4d_ok = crowd_4d_hi is not None and math.isfinite(float(crowd_4d_hi))
-    prev_c4d_ok = prev_crowd_4d_hi is not None and math.isfinite(float(prev_crowd_4d_hi))
 
     if state_code == "CROWDED" and como_ok and float(s_como) >= COMO_HIGH_THRESH:
-        return {
+        out = {
             "code": "HOT_CROWDED_HIGH_COMO",
             "label": "红灯+高抱团 (真过热)",
             "tier": "danger",
             "is_alert": True,
-            "is_new_trigger": prev_state_code != "CROWDED",
             "hint": "全板块齐涨抱团，历史40日超额显著为负、尾部回撤加深，严禁追高并收紧风控",
         }
-    if state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) >= COMO_HIGH_THRESH:
-        return {
+    elif state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) >= COMO_HIGH_THRESH:
+        out = {
             "code": "E7_S_PANIC_WASH",
             "label": "E7+高抱团 (S级错杀)",
             "tier": "opportunity_s",
             "is_alert": True,
-            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
             "hint": "低分放量急跌且全板块泥沙俱下无差别抛售，优先核对基本面后分批左侧加仓",
         }
-    if state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) < COMO_HIGH_THRESH:
-        return {
+    elif state_code == "PULLBACK_HIGHVOL" and como_ok and float(s_como) < COMO_HIGH_THRESH:
+        out = {
             "code": "E7_A_SPLIT_WASH",
             "label": "E7+低抱团 (A级分化)",
             "tier": "opportunity_a",
             "is_alert": True,
-            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
             "hint": "低分放量但成分股走势分化，需逐票排查基本面雷区后再决定是否加仓",
         }
-    if state_code == "PULLBACK_HIGHVOL" and not como_ok:
-        return {
+    elif state_code == "PULLBACK_HIGHVOL" and not como_ok:
+        out = {
             "code": "E7_COMO_NA",
             "label": "E7放量回调 (抱团样本不足)",
             "tier": "watch",
             "is_alert": True,
-            "is_new_trigger": prev_state_code != "PULLBACK_HIGHVOL",
             "hint": "触发低分放量洗盘，但抱团分位历史不足500日，请人工核对成分股是否普跌",
         }
-    if c4d_ok and float(crowd_4d_hi) >= COMO_4D_WARM_THRESH:
-        return {
+    elif c4d_ok and float(crowd_4d_hi) >= COMO_4D_WARM_THRESH:
+        out = {
             "code": "WARM_4D",
             "label": "四维风控偏热 (≥8.0)",
             "tier": "warn",
             "is_alert": True,
-            "is_new_trigger": bool(prev_c4d_ok and float(prev_crowd_4d_hi) < COMO_4D_WARM_THRESH),
             "hint": "综合拥挤度与门控抱团度已达四维警戒线，警惕高位震荡、停止追涨",
         }
-    if not como_ok:
-        return {
+    elif not como_ok:
+        out = {
             "code": "COMO_INSUFFICIENT",
             "label": "抱团样本不足",
             "tier": "na",
             "is_alert": False,
-            "is_new_trigger": False,
             "hint": "当前有效成分股或500日历史样本不足，已展示现有原始相关性与V2.2状态",
         }
-    if state_code == "CROWDED":
-        return {
+    elif state_code == "CROWDED":
+        out = {
             "code": "CROWDED_LOW_COMO",
             "label": "红灯+低抱团 (单票拉升)",
             "tier": "watch",
             "is_alert": False,
-            "is_new_trigger": prev_state_code != "CROWDED",
             "hint": "虽亮拥挤红灯但内部未全面抱团，多为龙头独立走强，不必过早下车",
         }
-    return {
-        "code": "NORMAL",
-        "label": "常态观察",
-        "tier": "normal",
-        "is_alert": False,
-        "is_new_trigger": False,
-        "hint": "当前无极端抱团或恐慌错杀信号，按常规趋势纪律跟踪",
-    }
+    else:
+        out = {
+            "code": "NORMAL",
+            "label": "常态观察",
+            "tier": "normal",
+            "is_alert": False,
+            "hint": "当前无极端抱团或恐慌错杀信号，按常规趋势纪律跟踪",
+        }
+    out["is_new_trigger"] = bool(out["is_alert"] and prev_action_code != out["code"])
+    return out
 
 
 def run_hysteresis_states(
@@ -1593,15 +1589,20 @@ def compute_basket_series(
         np.nan,
     )
     como20_valid_corr_days = int(np.sum(np.isfinite(como20_corr[: last_i + 1])))
-    prev_state_code = state_codes[last_i - 1] if last_i > first_i else None
-    prev_crowd_4d_hi = float(crowd_4d_hi[last_i - 1]) if last_i > first_i else None
+    prev_action_code: Optional[str] = None
+    if last_i > first_i:
+        prev_action_code = classify_dual_track_action(
+            state_code=state_codes[last_i - 1],
+            crowd=float(crowd[last_i - 1]),
+            s_como=float(s_como[last_i - 1]),
+            crowd_4d_hi=float(crowd_4d_hi[last_i - 1]),
+        )["code"]
     dual_action = classify_dual_track_action(
         state_code=state_codes[last_i],
-        prev_state_code=prev_state_code,
         crowd=float(crowd[last_i]),
         s_como=float(s_como[last_i]),
         crowd_4d_hi=float(crowd_4d_hi[last_i]),
-        prev_crowd_4d_hi=prev_crowd_4d_hi,
+        prev_action_code=prev_action_code,
     )
 
     p_mom243_v1, _ = roll_pctile_bounded(mom243, PCTILE_WINDOW, PCTILE_WINDOW)
@@ -1793,6 +1794,7 @@ def compute_basket_series(
         "p_como_raw": _safe_round(p_como_raw[last_i], 1),
         "s_como_raw": _safe_round(s_como_raw[last_i], 2),
         "s_como": _safe_round(s_como[last_i], 2),
+        "como_is_high": None if np.isnan(s_como[last_i]) else bool(float(s_como[last_i]) >= COMO_HIGH_THRESH),
         "s_como_gated_raw": _safe_round(s_como_gated_raw[last_i], 2),
         "s_como_gated": _safe_round(s_como_gated[last_i], 2),
         "crowd_4d_hi": _safe_round(crowd_4d_hi[last_i], 2),
