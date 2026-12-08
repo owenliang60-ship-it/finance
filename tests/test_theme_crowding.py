@@ -401,3 +401,327 @@ def test_classify_dual_track_action_priority_and_triggers() -> None:
     assert r7b["tier"] == "normal"
     assert r7b["is_alert"] is False
     assert r7b["is_new_trigger"] is False
+
+
+def _make_sample_dashboard_payload(*, include_como: bool, with_alerts: bool = True) -> dict:
+    codes = ("SEMI_EQUIP", "QQQ", "XLF", "MEMORY", "SOX", "HYPERSCALERS", "IGV")
+    baskets = {}
+    for c in codes:
+        latest = {
+            "crowding": 5.0,
+            "crowding_raw": 5.0,
+            "state_code": "NEUTRAL",
+            "state_label": "常态中性",
+            "d_ret": 5.0,
+            "d_vol": 5.0,
+            "d_val": 5.0,
+            "bias200_pct": 1.0,
+            "p_bias200": 50.0,
+            "s_mom_raw": 5.0,
+            "s_mom": 5.0,
+            "exvol20_pct": 15.0,
+            "p_exvol_raw": 50.0,
+            "dd60_pct": 2.0,
+            "dd_gate": 1.0,
+            "s_exvol_raw": 5.0,
+            "s_exvol": 5.0,
+            "dv5_usd_bn": 10.0,
+            "dv5_share_pct": 2.0,
+            "p_dvshare": 50.0,
+            "s_dvshare_raw": 5.0,
+            "s_dvshare": 5.0,
+            "turn5_pct": 1.0,
+            "p_turn": 50.0,
+            "s_turn_raw": 5.0,
+            "s_turn": 5.0,
+            "sp_pct": 10.0,
+            "ps_multiple": 10.0,
+            "val_window_days": 500,
+            "p_sp_crowd": 50.0,
+            "s_val_raw": 5.0,
+            "s_val": 5.0,
+        }
+        series = [
+            {"d": "2026-11-20", "nav_full": 100.0, "nav_2026": 100.0, "c": 5.0, "c_raw": 5.0, "c_v1": 5.0, "st": "NEUTRAL", "st_lbl": "常态中性", "s_mom": 5.0, "s_vol": 5.0, "s_dvs": 5.0, "s_trn": 5.0, "s_val": 5.0},
+            {"d": "2026-11-21", "nav_full": 101.0, "nav_2026": 101.0, "c": 5.2, "c_raw": 5.3, "c_v1": 5.1, "st": "NEUTRAL", "st_lbl": "常态中性", "s_mom": 5.2, "s_vol": 5.1, "s_dvs": 5.0, "s_trn": 5.0, "s_val": 5.0},
+            {"d": "2026-11-24", "nav_full": 102.0, "nav_2026": 102.0, "c": 5.4, "c_raw": 5.5, "c_v1": 5.2, "st": "NEUTRAL", "st_lbl": "常态中性", "s_mom": 5.4, "s_vol": 5.2, "s_dvs": 5.0, "s_trn": 5.0, "s_val": 5.0},
+            {"d": "2026-11-25", "nav_full": 103.0, "nav_2026": 103.0, "c": 5.6, "c_raw": 5.7, "c_v1": 5.3, "st": "NEUTRAL", "st_lbl": "常态中性", "s_mom": 5.6, "s_vol": 5.3, "s_dvs": 5.0, "s_trn": 5.0, "s_val": 5.0},
+            {"d": "2026-11-26", "nav_full": 104.0, "nav_2026": 104.0, "c": 5.8, "c_raw": 5.9, "c_v1": 5.4, "st": "NEUTRAL", "st_lbl": "常态中性", "s_mom": 5.8, "s_vol": 5.4, "s_dvs": 5.0, "s_trn": 5.0, "s_val": 5.0},
+        ]
+        if include_como:
+            if c == "SOX" and with_alerts:
+                latest.update({
+                    "crowding": 9.2, "crowding_raw": 9.4, "state_code": "CROWDED", "state_label": "拥挤红灯",
+                    "como20_corr": 0.612, "como20_n_valid": 30, "como20_valid_days": 820,
+                    "p_como_raw": 82.0, "s_como_raw": 8.2, "s_como": 7.8,
+                    "s_como_gated_raw": 8.2, "s_como_gated": 7.8, "crowd_4d_hi": 8.85,
+                    "dual_action_code": "HOT_CROWDED_HIGH_COMO",
+                    "dual_action_label": "红灯+高抱团 (真过热)",
+                    "dual_action_tier": "danger",
+                    "dual_action_is_alert": True,
+                    "dual_action_is_new": True,
+                    "dual_action_hint": "严禁追高并收紧风控",
+                })
+                for r in series:
+                    r["s_como"] = 7.8
+            elif c == "IGV" and with_alerts:
+                latest.update({
+                    "crowding": 3.8, "crowding_raw": 3.5, "state_code": "PULLBACK_HIGHVOL", "state_label": "低分放量回调",
+                    "como20_corr": 0.540, "como20_n_valid": 24, "como20_valid_days": 820,
+                    "p_como_raw": 71.0, "s_como_raw": 7.1, "s_como": 6.9,
+                    "s_como_gated_raw": 0.0, "s_como_gated": 0.0, "crowd_4d_hi": 2.85,
+                    "dual_action_code": "E7_S_PANIC_WASH",
+                    "dual_action_label": "E7+高抱团 (S级错杀)",
+                    "dual_action_tier": "opportunity_s",
+                    "dual_action_is_alert": True,
+                    "dual_action_is_new": False,
+                    "dual_action_hint": "分批左侧加仓",
+                })
+                for r in series:
+                    r["s_como"] = 6.9
+            elif c == "MEMORY":
+                latest.update({
+                    "como20_corr": 0.751, "como20_n_valid": 4, "como20_valid_days": 440,
+                    "p_como_raw": None, "s_como_raw": None, "s_como": None,
+                    "s_como_gated_raw": None, "s_como_gated": None, "crowd_4d_hi": None,
+                    "dual_action_code": "COMO_INSUFFICIENT",
+                    "dual_action_label": "抱团样本不足",
+                    "dual_action_tier": "na",
+                    "dual_action_is_alert": False,
+                    "dual_action_is_new": False,
+                    "dual_action_hint": "样本不足",
+                })
+                # Include null -> finite -> finite -> null -> finite to test gap breaking in drawChart + tooltip
+                vals = [None, 6.2, 6.8, None, 7.1]
+                for r, sv in zip(series, vals):
+                    r["s_como"] = sv
+            else:
+                latest.update({
+                    "como20_corr": 0.312, "como20_n_valid": 10, "como20_valid_days": 820,
+                    "p_como_raw": 42.0, "s_como_raw": 4.2, "s_como": 4.4,
+                    "s_como_gated_raw": 4.2, "s_como_gated": 4.4, "crowd_4d_hi": 4.85,
+                    "dual_action_code": "NORMAL",
+                    "dual_action_label": "常态观察",
+                    "dual_action_tier": "normal",
+                    "dual_action_is_alert": False,
+                    "dual_action_is_new": False,
+                    "dual_action_hint": "常态观察",
+                })
+                for r in series:
+                    r["s_como"] = 4.4
+        baskets[c] = {
+            "id": c,
+            "name": f"Basket {c}",
+            "kind": "curated_core",
+            "weekly_pit_start": None,
+            "source_note": "test",
+            "n_members": 4,
+            "valid_start": "2023-11-17",
+            "valid_end": "2026-11-26",
+            "n_valid_days": len(series),
+            "latest": latest,
+            "bucket_stats": [{"bucket": "全部日期基线 (无条件平均)", "n_days": 5, "fwd60_mean": 5.0, "fwd60_vs_base": 0.0, "fwd60_mdd_mean": -5.0, "prob_dd15_60d": 0.0, "is_baseline": True}],
+            "episodes_ge8": [],
+            "constituents_top": [],
+            "constituents_total_count": 0,
+            "series": series,
+        }
+    return {
+        "version": "v2.2_codex_audited",
+        "as_of": "2026-11-26",
+        "baskets": baskets,
+        "equal_basket_regime_summary": [
+            {"code": c, "name": c, "latest_crowd": baskets[c]["latest"]["crowding"], "state_code": baskets[c]["latest"]["state_code"], "state_label": baskets[c]["latest"]["state_label"], "base_r60": 5.0, "base_p15": 0.0, "low_r60": None, "hot_n": 0, "hot_r60": None, "hot_vs_base": None, "hot_p15": None}
+            for c in codes
+        ],
+    }
+
+
+def _extract_dashboard_script(html: str) -> str:
+    start = html.index("<script>") + len("<script>")
+    end = html.rindex("</script>")
+    return html[start:end]
+
+
+def test_dashboard_dual_track_js_syntax_null_gaps_and_legacy_compat(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    new_payload = _make_sample_dashboard_payload(include_como=True, with_alerts=True)
+    quiet_payload = _make_sample_dashboard_payload(include_como=True, with_alerts=False)
+    legacy_payload = _make_sample_dashboard_payload(include_como=False)
+
+    html_new = render_dashboard_html(new_payload)
+    html_quiet = render_dashboard_html(quiet_payload)
+    html_legacy = render_dashboard_html(legacy_payload)
+
+    # Structural assertions
+    assert 'id="actionBanner"' in html_new
+    assert "renderActionBanner" in html_new
+    assert "isFiniteNum" in html_new
+    assert "fmtNum" in html_new
+    assert 'data-sub="s_como"' in html_new
+    assert "独立抱团 CoMo_20" in html_new
+    assert "高位四维 / 双轨提示" in html_new
+
+    # 1. node --check on both new and legacy scripts
+    for name, html in (("new", html_new), ("quiet", html_quiet), ("legacy", html_legacy)):
+        js_path = tmp_path / f"dash_{name}.js"
+        js_path.write_text(_extract_dashboard_script(html), encoding="utf-8")
+        chk = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
+        assert chk.returncode == 0, f"node --check failed for {name}: {chk.stderr}"
+
+    # 2. Headless Node DOM harness to execute rendered JS and verify runtime invariants
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+function runScript(jsPath, opts) {
+  const code = fs.readFileSync(jsPath, 'utf8');
+  const elements = {};
+  const purpleOps = [];
+  let inPurple = false;
+
+  function makeEl(id) {
+    const el = {
+      id,
+      textContent: '',
+      _innerHTML: '',
+      className: '',
+      style: {},
+      offsetWidth: 180,
+      attrs: {},
+      listeners: {},
+      classList: { add() {}, remove() {} },
+      getAttribute(k) { return this.attrs[k] || null; },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 340 }; },
+      getContext() {
+        let strokeStyle = '';
+        let fillStyle = '';
+        return {
+          set strokeStyle(v) { strokeStyle = v; inPurple = (v === '#7C3AED'); },
+          get strokeStyle() { return strokeStyle; },
+          set fillStyle(v) { fillStyle = v; },
+          get fillStyle() { return fillStyle; },
+          lineWidth: 1, font: '', textBaseline: '', textAlign: '',
+          scale() {}, clearRect() {}, fillRect() {}, setLineDash() {},
+          fillText() {}, save() {}, restore() {}, stroke() {}, fill() {},
+          beginPath() {},
+          moveTo(x, y) { if (inPurple) purpleOps.push({ op: 'moveTo', x, y }); },
+          lineTo(x, y) { if (inPurple) purpleOps.push({ op: 'lineTo', x, y }); },
+          arc(x, y) { if (fillStyle === '#7C3AED') purpleOps.push({ op: 'arc', x, y }); },
+        };
+      },
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) { this._innerHTML = String(v); },
+    };
+    return el;
+  }
+
+  const document = {
+    getElementById(id) {
+      if (!elements[id]) elements[id] = makeEl(id);
+      return elements[id];
+    },
+    querySelectorAll() { return []; },
+  };
+  const window = {
+    devicePixelRatio: 1,
+    scrollTo() {},
+    addEventListener() {},
+  };
+  const ctx = vm.createContext({ document, window, console, Number, Math, String, Object, Array });
+  vm.runInContext(code, ctx);
+
+  if (opts.selectBasket) {
+    vm.runInContext(`window.selectBasket(${JSON.stringify(opts.selectBasket)});`, ctx);
+  }
+  if (opts.toggleSub) {
+    purpleOps.length = 0;
+    vm.runInContext(`toggleSubKey(${JSON.stringify(opts.toggleSub)});`, ctx);
+  }
+  const drawPurpleOps = purpleOps.slice();
+  let hoverNullArcs = [];
+  let hoverNullTooltip = '';
+  let hoverFiniteArcs = [];
+  let hoverFiniteTooltip = '';
+  if (opts.hoverClientX !== undefined) {
+    purpleOps.length = 0;
+    const canvas = document.getElementById('crowdChart');
+    canvas.listeners.mousemove({ clientX: opts.hoverClientX });
+    hoverNullArcs = purpleOps.filter(p => p.op === 'arc');
+    hoverNullTooltip = document.getElementById('chartTooltip').innerHTML;
+  }
+  if (opts.hoverFiniteClientX !== undefined) {
+    purpleOps.length = 0;
+    const canvas = document.getElementById('crowdChart');
+    canvas.listeners.mousemove({ clientX: opts.hoverFiniteClientX });
+    hoverFiniteArcs = purpleOps.filter(p => p.op === 'arc');
+    hoverFiniteTooltip = document.getElementById('chartTooltip').innerHTML;
+  }
+  return {
+    actionBanner: document.getElementById('actionBanner').innerHTML,
+    basketStrip: document.getElementById('basketStrip').innerHTML,
+    overviewBody: document.getElementById('overviewBody').innerHTML,
+    termTableBody: document.getElementById('termTableBody').innerHTML,
+    drawPurpleOps,
+    hoverNullArcs,
+    hoverNullTooltip,
+    hoverFiniteArcs,
+    hoverFiniteTooltip,
+  };
+}
+
+const out = {
+  newRun: runScript(process.argv[2], { selectBasket: 'MEMORY', toggleSub: 's_como', hoverClientX: 40, hoverFiniteClientX: 217 }),
+  quietRun: runScript(process.argv[3], {}),
+  legacyRun: runScript(process.argv[4], { selectBasket: 'SOX', toggleSub: 's_como', hoverClientX: 40 }),
+};
+process.stdout.write(JSON.stringify(out));
+"""
+    harness_path = tmp_path / "harness.js"
+    harness_path.write_text(harness, encoding="utf-8")
+    res = subprocess.run(
+        [
+            "node",
+            str(harness_path),
+            str(tmp_path / "dash_new.js"),
+            str(tmp_path / "dash_quiet.js"),
+            str(tmp_path / "dash_legacy.js"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"Node harness failed: {res.stderr}"
+    data = json.loads(res.stdout)
+
+    # New payload assertions
+    new_run = data["newRun"]
+    assert "今日新触发" in new_run["actionBanner"]
+    assert "持续中" in new_run["actionBanner"]
+    assert "红灯+高抱团 (真过热)" in new_run["actionBanner"]
+    assert "E7+高抱团 (S级错杀)" in new_run["actionBanner"]
+    assert "440/500" in new_run["actionBanner"]
+    assert "0.751" in new_run["overviewBody"]
+    assert "440/500" in new_run["termTableBody"]
+    # MEMORY series s_como is [None, 6.2, 6.8, None, 7.1] -> 2 separate segments: moveTo, lineTo, moveTo (NO y=0 point!)
+    ops = [p["op"] for p in new_run["drawPurpleOps"]]
+    assert ops == ["moveTo", "lineTo", "moveTo"], f"Expected broken segments on null gaps, got {new_run['drawPurpleOps']}"
+    # Hover at x=40 (index 0 where s_como is None): no purple dot drawn, tooltip shows "—"
+    assert new_run["hoverNullArcs"] == []
+    assert "—" in new_run["hoverNullTooltip"]
+    # Hover at index 1 where s_como is 6.2: purple dot IS drawn and tooltip shows 6.20
+    assert len(new_run["hoverFiniteArcs"]) == 1
+    assert "6.20" in new_run["hoverFiniteTooltip"]
+
+    # Quiet payload assertions
+    assert "均无极端抱团过热或恐慌错杀触发" in data["quietRun"]["actionBanner"]
+
+    # Legacy payload assertions (zero crash + graceful fallback text)
+    assert "旧版快照无抱团数据" in data["legacyRun"]["actionBanner"]
+    assert data["legacyRun"]["drawPurpleOps"] == []
+    assert data["legacyRun"]["hoverNullArcs"] == []
+

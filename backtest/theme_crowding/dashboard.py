@@ -33,6 +33,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     --blue: #1D4ED8;
     --blue-soft: rgba(29, 78, 216, 0.08);
     --purple: #7C3AED;
+    --purple-soft: rgba(124, 58, 237, 0.09);
     --price-line: #64748B;
   }
   * { box-sizing: border-box; }
@@ -77,7 +78,68 @@ TEMPLATE = r"""<!DOCTYPE html>
   .badge-amber { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(180,83,9,0.28); }
   .badge-red { background: var(--red-soft); color: var(--red); border: 1px solid rgba(200,30,30,0.28); }
   .badge-blue { background: var(--blue-soft); color: var(--blue); border: 1px solid rgba(29,78,216,0.22); }
+  .badge-purple { background: var(--purple-soft); color: var(--purple); border: 1px solid rgba(124,58,237,0.24); }
   .badge-neutral { background: #F1F0EC; color: #4B5563; border: 1px solid #D8D5CC; }
+
+  /* Dual-Track Action Banner */
+  .action-banner {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+  }
+  .action-banner.has-danger { border-left: 3px solid var(--red); }
+  .action-banner.has-opp { border-left: 3px solid var(--green); }
+  .action-banner.has-warn { border-left: 3px solid var(--amber); }
+  .action-banner.is-quiet { border-left: 3px solid #9CA3AF; }
+  .action-banner-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .action-banner-title { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .action-items { display: flex; flex-direction: column; }
+  .action-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 6px;
+    border-top: 1px solid var(--border-subtle);
+    cursor: pointer;
+    font-size: 12.5px;
+    transition: background 0.12s;
+  }
+  .action-item:hover { background: #F8F7F3; }
+  .action-item-name { font-weight: 600; color: var(--text); min-width: 112px; }
+  .action-item-metrics { color: var(--muted); font-size: 12px; }
+  .action-item-hint { color: var(--body-text); flex: 1; min-width: 220px; }
+  .action-trig {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .action-trig-new { background: rgba(200, 30, 30, 0.11); color: var(--red); border: 1px solid rgba(200, 30, 30, 0.25); }
+  .action-trig-cont { background: #F1F0EC; color: var(--muted); border: 1px solid #D8D5CC; }
+  .action-quiet-line { font-size: 13px; color: var(--body-text); }
+  .action-summary {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border-subtle);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    align-items: center;
+  }
 
   /* 7-Basket Strip */
   .strip-grid {
@@ -110,6 +172,17 @@ TEMPLATE = r"""<!DOCTYPE html>
   .strip-bar-bg { height: 5px; background: #EAE8E1; border-radius: 3px; overflow: hidden; }
   .strip-bar-fill { height: 100%; border-radius: 3px; }
   .strip-state { font-size: 11px; margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .strip-como {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    margin-top: 5px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-subtle);
+    font-size: 11px;
+    color: var(--muted);
+  }
 
   /* Main Dashboard Box */
   .terminal-box {
@@ -243,6 +316,9 @@ TEMPLATE = r"""<!DOCTYPE html>
   }
   table.term-table tr.sub-row:hover { background: #F8F7F3; }
   table.term-table tr.sub-row.selected-sub { background: rgba(124, 58, 237, 0.07); }
+  table.term-table tr.como-row td { border-top: 2px solid var(--border); background: #FCFBF9; }
+  table.term-table tr.como-row:hover td { background: #F6F4EE; }
+  table.term-table tr.como-row.selected-sub td { background: rgba(124, 58, 237, 0.07); }
   table.term-table th.num, table.term-table td.num { text-align: right; }
   .score-hot { color: var(--red); font-weight: 600; }
   .score-warm { color: var(--amber); font-weight: 600; }
@@ -318,6 +394,9 @@ TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- 双轨重点行动摘要与整体抱团态势 -->
+  <div class="action-banner" id="actionBanner"></div>
+
   <!-- 7大篮子温度条 -->
   <div class="strip-grid" id="basketStrip"></div>
 
@@ -361,7 +440,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="sub-hint">
-      <span>💡 <strong>提示</strong>：点击下方任意一行子指标，可在上方走势图中叠加查看该子指标的 <span class="mono">EMA3</span> 历史曲线；三维度均分相加 <strong>100% 严格等于</strong> 总分。</span>
+      <span>💡 <strong>提示</strong>：点击下方任意子指标行（含底部独立抱团 <span class="mono">CoMo_20</span>），可在上方走势图中叠加查看该 <span class="mono">EMA3</span> 历史曲线；前三维度均分相加 <strong>100% 严格等于</strong> V2.2 总分，抱团维度独立展示不计入总分。</span>
       <span id="clearSubBtn" style="color:var(--purple);cursor:pointer;display:none;font-weight:500;">✕ 取消子指标叠加</span>
     </div>
 
@@ -463,6 +542,8 @@ TEMPLATE = r"""<!DOCTYPE html>
           <th class="num">收益率维</th>
           <th class="num">交易量维</th>
           <th class="num">估值维(SP)</th>
+          <th class="num">独立抱团 CoMo_20 (20日相关性)</th>
+          <th>高位四维 / 双轨提示</th>
           <th class="num">5日均成交额 (全美股占比)</th>
           <th class="num">&ge;8.0后60日均涨 (vs基线)</th>
         </tr>
@@ -482,7 +563,8 @@ const SUB_META = {
   s_vol: "门控超额波动分(EMA3)",
   s_dvs: "5日成交占比分(EMA3)",
   s_trn: "5日换手率分(EMA3)",
-  s_val: "市销率SP估值分(EMA3)"
+  s_val: "市销率SP估值分(EMA3)",
+  s_como: "抱团维度 CoMo_20 (EMA3 · 独立)"
 };
 
 let curBasket = "SOX";
@@ -518,9 +600,123 @@ function scoreClass(val) {
   return "score-norm";
 }
 
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function fmtNum(v, digits = 2, suffix = "") {
+  return isFiniteNum(v) ? v.toFixed(digits) + suffix : "—";
+}
+
+function dualTierBadgeClass(tier) {
+  if (tier === "danger") return "badge-red";
+  if (tier === "opportunity_s") return "badge-green";
+  if (tier === "opportunity_a") return "badge-blue";
+  if (tier === "warn") return "badge-amber";
+  if (tier === "watch") return "badge-purple";
+  return "badge-neutral";
+}
+
 function fmtSigned(v, digits = 2, suffix = "%") {
-  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  if (!isFiniteNum(v)) return "—";
   return (v >= 0 ? "+" : "") + v.toFixed(digits) + suffix;
+}
+
+function renderActionBanner() {
+  const el = document.getElementById("actionBanner");
+  if (!el) return;
+  const codes = ALL_CODES.filter(c => DATA.baskets && DATA.baskets[c]);
+  const hasComoPayload = codes.some(c => {
+    const L = (DATA.baskets[c] && DATA.baskets[c].latest) || {};
+    return L.como20_corr !== undefined || L.s_como !== undefined || L.dual_action_code !== undefined;
+  });
+
+  const tierRank = { danger: 0, opportunity_s: 1, opportunity_a: 2, warn: 3, watch: 4, na: 5, normal: 6 };
+  const alerts = codes
+    .filter(c => DATA.baskets[c].latest && DATA.baskets[c].latest.dual_action_is_alert === true)
+    .sort((a, b) => {
+      const La = DATA.baskets[a].latest;
+      const Lb = DATA.baskets[b].latest;
+      const ra = tierRank[La.dual_action_tier] !== undefined ? tierRank[La.dual_action_tier] : 9;
+      const rb = tierRank[Lb.dual_action_tier] !== undefined ? tierRank[Lb.dual_action_tier] : 9;
+      if (ra !== rb) return ra - rb;
+      return (Lb.crowding || 0) - (La.crowding || 0);
+    });
+
+  let bannerCls = "action-banner is-quiet";
+  let bodyHtml = "";
+  if (alerts.length > 0) {
+    const topTier = DATA.baskets[alerts[0]].latest.dual_action_tier;
+    if (topTier === "danger") bannerCls = "action-banner has-danger";
+    else if (topTier === "opportunity_s" || topTier === "opportunity_a") bannerCls = "action-banner has-opp";
+    else bannerCls = "action-banner has-warn";
+
+    const rowsHtml = alerts.map(code => {
+      const b = DATA.baskets[code];
+      const L = b.latest;
+      const trigHtml = L.dual_action_is_new
+        ? `<span class="action-trig action-trig-new">今日新触发</span>`
+        : `<span class="action-trig action-trig-cont">持续中</span>`;
+      const comoTxt = isFiniteNum(L.s_como)
+        ? fmtNum(L.s_como, 2)
+        : (isFiniteNum(L.como20_valid_days) ? `样本不足(${L.como20_valid_days}/500日)` : "—");
+      const c4dTxt = isFiniteNum(L.crowd_4d_hi) ? ` · 四维 ${fmtNum(L.crowd_4d_hi, 2)}` : "";
+      return `<div class="action-item" onclick="selectBasket('${code}')">
+        <span class="action-item-name">${b.name}</span>
+        <span class="badge ${dualTierBadgeClass(L.dual_action_tier)}">${L.dual_action_label || L.dual_action_code || "重点关注"}</span>
+        ${trigHtml}
+        <span class="action-item-metrics mono">V2.2 ${fmtNum(L.crowding, 2)} · 抱团 ${comoTxt}${c4dTxt}</span>
+        <span class="action-item-hint">${L.dual_action_hint || ""}</span>
+      </div>`;
+    }).join("");
+
+    bodyHtml = `
+      <div class="action-banner-head">
+        <span class="action-banner-title">双轨重点行动摘要（${alerts.length} 个篮子触发）</span>
+        <span style="font-size:11.5px;color:var(--muted);">点击任意条目快速跳转对应篮子详情</span>
+      </div>
+      <div class="action-items">${rowsHtml}</div>
+    `;
+  } else {
+    bodyHtml = `<div class="action-quiet-line">当前 7 大主题均无极端抱团过热或恐慌错杀触发，全部处于常态观察</div>`;
+  }
+
+  let summaryHtml = "";
+  if (!hasComoPayload) {
+    summaryHtml = `<div class="action-summary"><span>整体抱团态势：旧版快照无抱团数据（已按 V2.2 三维模式兼容展示）</span></div>`;
+  } else {
+    const validComo = codes.filter(c => isFiniteNum(DATA.baskets[c].latest.s_como));
+    const naComo = codes.filter(c => !isFiniteNum(DATA.baskets[c].latest.s_como));
+    const highCount = validComo.filter(c => DATA.baskets[c].latest.s_como >= 6.0).length;
+    const parts = [];
+    if (validComo.length > 0) {
+      const byComo = validComo.slice().sort((a, b) => DATA.baskets[b].latest.s_como - DATA.baskets[a].latest.s_como);
+      const topC = byComo[0];
+      const botC = byComo[byComo.length - 1];
+      parts.push(`最高 <strong>${DATA.baskets[topC].name}</strong> <span class="mono">${fmtNum(DATA.baskets[topC].latest.s_como, 2)}</span>`);
+      parts.push(`最低 <strong>${DATA.baskets[botC].name}</strong> <span class="mono">${fmtNum(DATA.baskets[botC].latest.s_como, 2)}</span>`);
+      parts.push(`高抱团(&ge;6.0) <strong class="mono">${highCount}/${validComo.length}</strong> 只`);
+    } else {
+      parts.push("当前无满足500日样本的抱团分位");
+    }
+    if (naComo.length > 0) {
+      const naDetails = naComo.map(c => {
+        const L = DATA.baskets[c].latest;
+        if (isFiniteNum(L.como20_valid_days) && L.como20_valid_days < 500) {
+          return `${c} ${L.como20_valid_days}/500日`;
+        }
+        if (isFiniteNum(L.como20_n_valid) && L.como20_n_valid < 4) {
+          return `${c} 有效成分${L.como20_n_valid}只`;
+        }
+        return c;
+      });
+      parts.push(`<span style="color:var(--amber);font-weight:500;">抱团样本不足 ${naComo.length} 只（${naDetails.join("、")}）</span>`);
+    }
+    summaryHtml = `<div class="action-summary"><span><strong>整体抱团态势</strong>：${parts.join(" · ")}</span></div>`;
+  }
+
+  el.className = bannerCls;
+  el.innerHTML = bodyHtml + summaryHtml;
 }
 
 function initStatic() {
@@ -538,21 +734,39 @@ function initStatic() {
   document.getElementById("overviewBody").innerHTML = sorted.map(code => {
     const b = DATA.baskets[code];
     const L = b.latest;
-    const sm = sumMap[code];
-    const hotStr = sm.hot_r60 !== null
+    const sm = sumMap[code] || {};
+    const hotStr = isFiniteNum(sm.hot_r60)
       ? `${fmtSigned(sm.hot_r60)} (<span class="${sm.hot_vs_base >= 0 ? 'pos' : 'neg'}">${fmtSigned(sm.hot_vs_base, 2, 'pp')}</span>)`
       : "—";
+    const comoScoreHtml = isFiniteNum(L.s_como)
+      ? `<strong style="color:${L.s_como >= 6.0 ? 'var(--purple)' : 'var(--text)'};">${fmtNum(L.s_como, 2)}</strong>`
+      : `<span style="color:#8C939E;">—</span>`;
+    const corrHtml = isFiniteNum(L.como20_corr)
+      ? ` <span style="color:#8C939E;">(r=${fmtNum(L.como20_corr, 3)})</span>`
+      : "";
+    const progHtml = (!isFiniteNum(L.s_como) && isFiniteNum(L.como20_valid_days) && L.como20_valid_days < 500)
+      ? ` <span style="color:#8C939E;font-size:11px;">${L.como20_valid_days}/500日</span>`
+      : "";
+    const c4dHtml = isFiniteNum(L.crowd_4d_hi)
+      ? `<span class="mono" style="margin-right:6px;font-weight:600;color:${L.crowd_4d_hi >= 8.0 ? 'var(--amber)' : 'var(--muted)'};">4D ${fmtNum(L.crowd_4d_hi, 2)}</span>`
+      : "";
+    const dualBadgeHtml = L.dual_action_label
+      ? `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}">${L.dual_action_label}</span>`
+      : `<span style="color:#8C939E;">—</span>`;
     return `<tr style="cursor:pointer;" onclick="selectBasket('${code}')">
       <td><strong>${b.name}</strong></td>
-      <td class="num mono"><strong style="color:${scoreColor(L.crowding, L.state_code)};">${L.crowding.toFixed(2)}</strong> <span style="color:#8C939E;">(${L.crowding_raw.toFixed(2)})</span></td>
+      <td class="num mono"><strong style="color:${scoreColor(L.crowding, L.state_code)};">${fmtNum(L.crowding, 2)}</strong> <span style="color:#8C939E;">(${fmtNum(L.crowding_raw, 2)})</span></td>
       <td><span class="badge ${stateBadgeClass(L.state_code)}">${L.state_label}</span></td>
-      <td class="num mono">${L.d_ret.toFixed(2)}</td>
-      <td class="num mono ${scoreClass(L.d_vol)}">${L.d_vol.toFixed(2)}</td>
-      <td class="num mono ${scoreClass(L.d_val)}">${L.d_val.toFixed(2)}</td>
-      <td class="num mono">$${L.dv5_usd_bn.toFixed(1)}B (${L.dv5_share_pct.toFixed(2)}%)</td>
+      <td class="num mono">${fmtNum(L.d_ret, 2)}</td>
+      <td class="num mono ${scoreClass(L.d_vol)}">${fmtNum(L.d_vol, 2)}</td>
+      <td class="num mono ${scoreClass(L.d_val)}">${fmtNum(L.d_val, 2)}</td>
+      <td class="num mono">${comoScoreHtml}${corrHtml}${progHtml}</td>
+      <td>${c4dHtml}${dualBadgeHtml}</td>
+      <td class="num mono">$${fmtNum(L.dv5_usd_bn, 1)}B (${fmtNum(L.dv5_share_pct, 2)}%)</td>
       <td class="num mono">${hotStr}</td>
     </tr>`;
   }).join("");
+  renderActionBanner();
 }
 
 window.selectBasket = function(code) {
@@ -569,14 +783,31 @@ function renderStrip() {
     const L = b.latest;
     const sc = L.crowding;
     const col = scoreColor(sc, L.state_code);
+    const hasComo = isFiniteNum(L.s_como);
+    const comoCol = hasComo && L.s_como >= 6.0 ? "var(--purple)" : "var(--muted)";
+    let comoMiniTag = "";
+    if (L.dual_action_is_alert === true) {
+      comoMiniTag = `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}" style="padding:0 5px;font-size:10px;">${L.dual_action_is_new ? "新触发" : "警报"}</span>`;
+    } else if (hasComo && L.s_como >= 6.0) {
+      comoMiniTag = `<span style="color:var(--purple);font-weight:600;">高抱团</span>`;
+    } else if (!hasComo && (L.dual_action_code === "COMO_INSUFFICIENT" || L.como20_valid_days !== undefined)) {
+      const tipTxt = isFiniteNum(L.como20_valid_days) ? `${L.como20_valid_days}/500日` : "样本不足";
+      comoMiniTag = `<span style="color:var(--dim);" title="${tipTxt}">样本不足</span>`;
+    } else if (hasComo) {
+      comoMiniTag = `<span style="color:var(--dim);">正常</span>`;
+    }
     return `<div class="strip-item ${code === curBasket ? 'active' : ''}" data-code="${code}">
       <div class="strip-code" title="${b.name}">${b.name}</div>
       <div class="strip-score-row mono">
-        <span class="strip-score" style="color:${col};">${sc.toFixed(2)}</span>
-        <span class="strip-raw">瞬时 ${L.crowding_raw.toFixed(1)}</span>
+        <span class="strip-score" style="color:${col};">${fmtNum(sc, 2)}</span>
+        <span class="strip-raw">瞬时 ${fmtNum(L.crowding_raw, 1)}</span>
       </div>
       <div class="strip-bar-bg"><div class="strip-bar-fill" style="width:${Math.min(100, sc * 10)}%;background:${col};"></div></div>
       <div class="strip-state" style="color:${col};" title="${L.state_label}">${L.state_label}</div>
+      <div class="strip-como">
+        <span class="mono" style="color:${comoCol};font-weight:${hasComo && L.s_como >= 6.0 ? '600' : '500'};">抱团 ${fmtNum(L.s_como, 1)}</span>
+        ${comoMiniTag}
+      </div>
     </div>`;
   }).join("");
 
@@ -734,7 +965,10 @@ function drawChart() {
     ctx.beginPath();
     let started = false;
     ser.forEach((pt, i) => {
-      if (pt.c_v1 === null || pt.c_v1 === undefined) return;
+      if (!isFiniteNum(pt.c_v1)) {
+        started = false;
+        return;
+      }
       const x = xOf(i), y = yCrowd(pt.c_v1);
       if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
     });
@@ -742,14 +976,20 @@ function drawChart() {
     ctx.setLineDash([]);
   }
 
-  // Optional selected sub-indicator curve
+  // Optional selected sub-indicator curve (breaks cleanly on null/non-finite gaps; never plots null as 0)
   if (selectedSubKey) {
     ctx.strokeStyle = "#7C3AED";
     ctx.lineWidth = 1.65;
     ctx.beginPath();
+    let started = false;
     ser.forEach((pt, i) => {
-      const x = xOf(i), y = yCrowd(pt[selectedSubKey]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      const v = pt[selectedSubKey];
+      if (!isFiniteNum(v)) {
+        started = false;
+        return;
+      }
+      const x = xOf(i), y = yCrowd(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
     });
     ctx.stroke();
   }
@@ -830,7 +1070,18 @@ function renderTerminalTable() {
       <td class="num mono">SP ${L.sp_pct.toFixed(2)}% <span style="color:#8C939E;">(即 P/S ${L.ps_multiple !== null ? L.ps_multiple.toFixed(2) + 'x' : '—'})</span></td>
       <td class="num mono">昂贵分位 ${L.p_sp_crowd.toFixed(1)}%</td>
       <td class="num mono ${scoreClass(L.s_val)}">${L.s_val.toFixed(2)} <span style="color:#8C939E;">(${L.s_val_raw.toFixed(1)})</span></td>
-      <td class="num mono ${scoreClass(L.d_val)}" style="font-weight:600;border-left:1px solid var(--border-subtle);">${L.d_val.toFixed(2)}</td>
+      <td class="num mono ${scoreClass(L.d_val)}" style="font-weight:600;border-left:1px solid var(--border-subtle);">${fmtNum(L.d_val, 2)}</td>
+    </tr>
+    <tr class="${selCls('s_como')} como-row" data-sub="s_como">
+      <td><strong>抱团</strong> <span style="color:var(--purple);font-size:11.5px;font-weight:500;">(独立·不计总分)</span></td>
+      <td>20日剔除SPY残差相关性 <span style="color:#8C939E;">(衡量成分股齐涨齐跌程度)</span></td>
+      <td class="num mono">${isFiniteNum(L.como20_corr) ? 'r = ' + fmtNum(L.como20_corr, 3) : '—'}${isFiniteNum(L.como20_n_valid) ? ` <span style="color:#8C939E;">(${L.como20_n_valid}只有效)</span>` : ''}</td>
+      <td class="num mono">${isFiniteNum(L.p_como_raw) ? `${fmtNum(L.p_como_raw, 1)}% 分位` + (isFiniteNum(L.s_como_gated) ? ` <span style="color:#8C939E;">(门控 ${fmtNum(L.s_como_gated, 2)})</span>` : '') : (isFiniteNum(L.como20_valid_days) ? `<span style="color:var(--amber);">历史 ${L.como20_valid_days}/500 日</span>` : '—')}</td>
+      <td class="num mono" style="color:${isFiniteNum(L.s_como) && L.s_como >= 6.0 ? 'var(--purple)' : 'var(--text)'};font-weight:${isFiniteNum(L.s_como) && L.s_como >= 6.0 ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)} <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>` : '<span style="color:#8C939E;">—</span>'}</td>
+      <td class="num" style="border-left:1px solid var(--border-subtle);vertical-align:middle;">
+        <div class="mono" style="font-weight:600;color:${isFiniteNum(L.crowd_4d_hi) && L.crowd_4d_hi >= 8.0 ? 'var(--amber)' : 'var(--text)'};">${isFiniteNum(L.crowd_4d_hi) ? '4D ' + fmtNum(L.crowd_4d_hi, 2) : '—'}</div>
+        <div style="font-size:11px;color:var(--muted);">${L.dual_action_label || '—'}</div>
+      </td>
     </tr>
   `;
 
@@ -941,7 +1192,7 @@ function setupInteractions() {
     ctx.fillStyle = "#16A34A";
     ctx.beginPath(); ctx.arc(x, g.yCrowd(pt.c), 4, 0, Math.PI * 2); ctx.fill();
 
-    if (selectedSubKey) {
+    if (selectedSubKey && isFiniteNum(pt[selectedSubKey])) {
       ctx.fillStyle = "#7C3AED";
       ctx.beginPath(); ctx.arc(x, g.yCrowd(pt[selectedSubKey]), 3.5, 0, Math.PI * 2); ctx.fill();
     }
@@ -950,13 +1201,14 @@ function setupInteractions() {
     ctx.beginPath(); ctx.arc(x, g.yPrice(pt.nav), 3.5, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
 
+    const comoTipPart = pt.s_como !== undefined ? ` · 抱团 ${fmtNum(pt.s_como, 1)}` : "";
     tip.innerHTML = `
       <div class="mono" style="font-weight:600;color:#1C1F24;margin-bottom:3px;">${pt.d} · <span style="color:${scoreColor(pt.c, pt.st)};">${pt.st_lbl || pt.st}</span></div>
-      <div>EMA3 拥挤度：<strong class="mono" style="color:${scoreColor(pt.c, pt.st)};">${pt.c.toFixed(2)}</strong> <span class="mono" style="color:#8C939E;">(瞬时 ${pt.c_raw.toFixed(2)})</span></div>
-      ${cmpMode === "v1_ref" && pt.c_v1 !== null ? `<div style="color:#6B7280;">原图 V1 口径：<span class="mono">${pt.c_v1.toFixed(2)}</span></div>` : ''}
-      ${selectedSubKey ? `<div style="color:#7C3AED;">${SUB_META[selectedSubKey]}：<strong class="mono">${pt[selectedSubKey].toFixed(2)}</strong></div>` : ''}
-      <div>价格指数：<span class="mono">${pt.nav.toFixed(2)}</span></div>
-      <div style="color:#5F6672;margin-top:3px;" class="mono">年线 ${pt.s_mom.toFixed(1)} · 波动 ${pt.s_vol.toFixed(1)} · 占比 ${pt.s_dvs.toFixed(1)} · 换手 ${pt.s_trn.toFixed(1)} · 估值 ${pt.s_val.toFixed(1)}</div>
+      <div>EMA3 拥挤度：<strong class="mono" style="color:${scoreColor(pt.c, pt.st)};">${fmtNum(pt.c, 2)}</strong> <span class="mono" style="color:#8C939E;">(瞬时 ${fmtNum(pt.c_raw, 2)})</span></div>
+      ${cmpMode === "v1_ref" && isFiniteNum(pt.c_v1) ? `<div style="color:#6B7280;">原图 V1 口径：<span class="mono">${fmtNum(pt.c_v1, 2)}</span></div>` : ''}
+      ${selectedSubKey ? `<div style="color:#7C3AED;">${SUB_META[selectedSubKey] || selectedSubKey}：<strong class="mono">${fmtNum(pt[selectedSubKey], 2)}</strong></div>` : ''}
+      <div>价格指数：<span class="mono">${fmtNum(pt.nav, 2)}</span></div>
+      <div style="color:#5F6672;margin-top:3px;" class="mono">年线 ${fmtNum(pt.s_mom, 1)} · 波动 ${fmtNum(pt.s_vol, 1)} · 占比 ${fmtNum(pt.s_dvs, 1)} · 换手 ${fmtNum(pt.s_trn, 1)} · 估值 ${fmtNum(pt.s_val, 1)}${comoTipPart}</div>
     `;
     tip.style.display = "block";
     const tipW = tip.offsetWidth;
