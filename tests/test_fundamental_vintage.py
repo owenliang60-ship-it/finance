@@ -507,8 +507,10 @@ def test_reviewed_identity_update_cross_statement_lowercase_and_filters(tmp_stor
 
 def test_rename_target_collision_tiebreak_and_delete_before_rename(tmp_store):
     # Case 1: equal seen (Z vs +00:00) -> native target-date row beats renamed row
+    # Use a forward rename (2024-08-30 -> 2024-09-30) so the renamed row arrives
+    # FIRST in SQL ORDER BY fiscal_date, forcing the tie-break rule to actually fire.
     tmp_store.record_vintage(
-        "AEM", "income", [{"date": "2024-10-30", "revenue": 111}],
+        "AEM", "income", [{"date": "2024-08-30", "revenue": 111}],
         "2026-09-01T10:00:00Z", "latest_known",
     )
     tmp_store.record_vintage(
@@ -517,7 +519,7 @@ def test_rename_target_collision_tiebreak_and_delete_before_rename(tmp_store):
     )
     _seed_archive(
         tmp_store, symbol="AEM", source_table="income_quarterly",
-        original_date="2024-10-30", archived_at="2026-10-10T07:00:00Z",
+        original_date="2024-08-30", archived_at="2026-10-10T07:00:00Z",
         reason="reviewed_identity_update",
         context={"plan": {"changes": {"date": "2024-09-30"}}},
     )
@@ -528,7 +530,7 @@ def test_rename_target_collision_tiebreak_and_delete_before_rename(tmp_store):
 
     # Case 2: newer seen on renamed row beats older native target-date row
     tmp_store.record_vintage(
-        "AEM", "income", [{"date": "2024-10-30", "revenue": 333}],
+        "AEM", "income", [{"date": "2024-08-30", "revenue": 333}],
         "2026-09-05T10:00:00Z", "revised",
     )
     newer = tmp_store.known_as_of("AEM", "income", "2026-10-10")
