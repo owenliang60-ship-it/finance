@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from zoneinfo import ZoneInfo
@@ -191,6 +192,8 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
             payload, summary = compute(args.market_db, prev_summary_loader=lambda day: _previous_summary(out_dir, day))
             if payload["as_of"] != as_of or summary["as_of"] != as_of:
                 raise WeeklyGateError(f"Computed calendar as_of {payload['as_of']} does not match preflight {as_of}")
+            if args.dry_run and archive.exists():
+                shutil.rmtree(archive)
             _write_archive(archive, payload, summary)
 
         print(f"Weekly archive: {html} ({html.stat().st_size:,} bytes)")

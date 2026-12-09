@@ -654,16 +654,17 @@ function sortedCodes(codes) {
   return codes.slice().sort((a, b) => (DATA.baskets[b].latest.crowding ?? -1) - (DATA.baskets[a].latest.crowding ?? -1));
 }
 
+const WEEKLY_TIERS = { HOT: "badge-red", E7_S: "badge-green", EDGE: "badge-amber" };
+
 function renderWeeklyBanner(el) {
   const { signals, counts } = DATA.weekly;
-  const tiers = { HOT: "badge-red", E7_S: "badge-green", EDGE: "badge-amber" };
   const rows = Object.keys(WEEKLY_LABELS).flatMap(cls => ALL_CODES.filter(code => signals[code]?.cls === cls).map(code => {
     const hit = signals[code];
     const active = hit.active_at_as_of === null ? "末日未知" : hit.active_at_as_of ? "末日仍命中" : "末日未命中";
     const notes = (hit.tags || []).map(tag => WEEKLY_TAGS[tag]).join(" · ");
     return `<div class="action-item" onclick="selectBasket('${code}')">
       <span class="action-item-name">${escapeHtml(DATA.baskets[code].name)}</span>
-      <span class="badge ${tiers[cls]}">${WEEKLY_LABELS[cls]}</span>
+      <span class="badge ${WEEKLY_TIERS[cls]}">${WEEKLY_LABELS[cls]}</span>
       <span class="action-item-metrics mono">命中 ${hit.n_hit_days} 日 · 末次 ${hit.last_hit_day} · ${active}</span>
       ${notes ? `<span class="action-item-hint">${notes}</span>` : ""}
     </div>`;
@@ -872,7 +873,8 @@ function renderStrip() {
     const comoCol = hasComo && highComo ? "var(--purple)" : "var(--muted)";
     let comoMiniTag = "";
     if (DATA.partitions ? DATA.weekly.signals[code]?.cls : L.dual_action_is_alert === true) {
-      comoMiniTag = `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}" style="padding:0 5px;font-size:10px;">${DATA.partitions ? WEEKLY_LABELS[DATA.weekly.signals[code].cls] : L.dual_action_is_new ? "新触发" : "警报"}</span>`;
+      const badgeCls = DATA.partitions ? WEEKLY_TIERS[DATA.weekly.signals[code].cls] : dualTierBadgeClass(L.dual_action_tier);
+      comoMiniTag = `<span class="badge ${badgeCls}" style="padding:0 5px;font-size:10px;">${DATA.partitions ? WEEKLY_LABELS[DATA.weekly.signals[code].cls] : L.dual_action_is_new ? "新触发" : "警报"}</span>`;
     } else if (hasComo && highComo) {
       comoMiniTag = `<span style="color:var(--purple);font-weight:600;">高抱团</span>`;
     } else if (!hasComo && (L.dual_action_code === "COMO_INSUFFICIENT" || L.como20_valid_days !== undefined)) {
