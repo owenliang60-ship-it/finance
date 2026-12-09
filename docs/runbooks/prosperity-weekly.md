@@ -235,13 +235,12 @@ replay 模式（`--as-of`、`--rebuild-chain`）也接受这个参数，但不�
    池文件不可用或不是本周时只写原因，不比较，也不列成员。
 3. F2 体检报告 `prosperity-health-F2-<冻结日>.html`：库里 F2 最新季末冻结榜晚于上次发送（或基线）的冻结日时才发，
    包括回放出来的较早冻结和连续失败后的补发。`code_version` 变了就把最新冻结当新的发一次。
-4. 动量榜文本（M16，2026-11-26 改为 U70 + UDV，`scoring='udv1'`）：14 周（70 交易日）U70 + UDV 上涨榜前 `board_top_cut` 名（`min(ceil(|U70|/5), ceil(|E|/2))`），精选池成员标 ★。
+4. 动量2号榜单文本（M16，2026-12-08 升级为「动量2号」，`scoring='mom2'`，`schema_version=2`）：14 周（70 交易日）`E70` 按 20/25/30D WLS 加速分 `m2_ens` 排名前 `board_top_cut` 名（`min(ceil(|U70|/5), ceil(|E70|/2))`），行内展示 `#名次 代码 得分 14周涨幅 UDV`，精选池成员标 ★。
    标题行写有效、不可用、上涨合格及 70 日过半 Top100（含不可用成员）的只数。池不可信时不标 ★。
-5. 景气动量精选文本（M16）：精选池 ∩ 14 周动量榜前 `board_top_cut` 名（2026-11-26 Boss），带 14 周主战场上涨榜名次，
-   与第 4 条里标 ★ 的行相同。一条发完。池不可信时只写原因。
-   精选池成员无法评分时，行尾列 `未评分（n）: 代码（原因）`，表示缺价或拆股未决，不代表没涨。
+5. 景气动量精选文本（M16）：直读 `momentum-<YYYYMMDD>.json` 的权威 `selection` 段（新进点火 / 锁仓续持 / 本周退出，最多 10 只；首周冷启动明示提示），强校验 `pool_binding` 绑定本周 F2 精选池与 `code_version`。池文件缺失或过期时降级发送"池文件不可用"；若为错池（`criteria_mismatch` / `board_mismatch` / `as_of_mismatch` 或 `pool_binding` 不符），`combo_text` 拒发且不记台账，待换回正确池后 20:30 补发。
+   精选池成员无法评分时，单列 `未评分（n）: 代码（中文原因）`，不代表没涨。
 
-台账每一项记 `code_version`（两条动量文本另记 `scoring: 'udv1'`）。同一周升级引擎或升级动量打分口径后，对应项按新版本成对重发一次。
+台账每一项记 `code_version`（两条动量文本另记 `scoring: 'mom2'`）。同一周升级引擎或升级动量打分口径后，对应项按新版本成对重发一次。
 `--db`、`--market-db`、`--pool-path` 不能放在投递目录里（结束时会删 `tmp/` 和旧的 `out/`），否则 rc 4。
 
 投递只读：先给 `prosperity.db`（发体检报告时加 `market.db`）拍 `.backup` 快照，再用子进程调用 M11/M12/M16 三个 CLI。
@@ -276,11 +275,17 @@ data/prosperity-delivery/
 | `momentum_window_short` | SPY 日历不足 71 个交易日 | 行情库异常，查 `daily_price` |
 | `momentum_coverage_below_floor` | 有效股票不足主池 90% | 多为价格缺口；补齐价格后重跑。不要改门槛 |
 | `weekly_board_missing` | 快照里没有本周 F2 live 周榜 | 不应出现（投递前已取到周榜）；查 `code_version` |
-| `momentum_payload_invalid` | JSON 不是本周的或结构不对 | 删 `out/<周六>/momentum-*.json` 后重跑。删后到重跑写出前，晨报 0d 显示"动量榜尚未生成" |
-| `message_too_long` | 消息超过 4096 字符 | 当前约 850–900 主池下（上榜 ≤39 只、未评分受 90% 覆盖率约束 ≤90 只）约 3,300 字符，不会出现；若未来主池大幅扩容触发超长，回北极星讨论 |
+| `momentum_chain_gap: <a> -> <b>` | 同 `code_version` 的 F2 `live` 周榜链存在间隔 `!= 7` 天的缺周 | 绝不自动空仓冷启动；先核对缺周原因，若因某周停发需按 Boss 确认决定是否升 `code_version` 或补录后再重跑 |
+| `momentum_pool_unreplayable: <as_of>` | 链上某历史周的 F2 池覆盖率 `< 90%` 或流动性窗口不足 | 补齐该周行情后重跑；不降级跳过历史周 |
+| `momentum_chain_week_failed: <as_of>` | 链上某历史周动量行情过期/窗短/覆盖率不足 | 补齐对应交易日行情后重跑 |
+| `momentum_payload_invalid` | JSON 不是本周的或结构/自洽校验失败 | 删 `out/<周六>/momentum-*.json` 后重跑。删后到重跑写出前，晨报 0d 显示"动量榜尚未生成" |
+| `prosperity_pool_criteria_mismatch` / `pool_board_mismatch` / `pool_as_of_mismatch` / `momentum pool_binding` | 池文件与本周 F2 榜或动量 JSON 绑定不符 | `momentum_text` 无星标照发，`combo_text` 拒发不记台账；修好池文件后 20:30 或手动重跑仅补发 `combo_text` |
+| `message_too_long` | 消息超过 4096 字符 | 当前主池规模下不会出现；若未来主池大幅扩容触发超长，回北极星讨论 |
+
+**冷启动与缺周说明**：不维护外部 `state.json`，每次由 `scripts/momentum_board.py` 从当前 `code_version` 下最早一张 F2 `mode='live'` 周榜开始流式确定性重放（自动忽略 `mode='replay'` 季末榜）。首次升级 `code_version` 时该版本只有本周 1 张 `live` 榜（`chain.weeks == 1`），属于正常首周冷启动（无上周锁仓续持），周六精选消息与晨报 0d 副标题均会明示「首周冷启动」。
 
 消息里"不可用"的股票不参与打分。原因在 JSON 的 `boards.14w.unavailable` 里逐票列出：`price_gap`（窗口内缺收盘价）、
-`split_unresolved` / `split_suspect`（拆股三态未决）、`volume_missing`、`no_price`。
+`split_unresolved` / `split_suspect`（拆股三态未决）、`volume_missing`（单日缺成交额，但 71 日收盘价有效时保留在 `trend_ok` 中，老仓可继续锁仓）、`no_price`。
 
 单独运行（本地，两库只读）：
 
@@ -289,26 +294,25 @@ python scripts/momentum_board.py --db data/prosperity.db --market-db data/market
   --code-version <当前> --as-of <周六> --out /tmp/momentum.json
 ```
 
-（注：`reports/prosperity/m16-momentum-20261113/verify.py` 为 2026-11-13 初版 `v4` 归档验收脚本，硬编码检查 `scoring == 'v4'`，不适用于 `2026-11-26` 起的 `udv1` 输出；`udv1` 结构与行级资格不变量由共享函数 `momentum_board.check_header` / `check_board` 校验。）
+（注：`mom2` 结构、打分、绑定与选择不变量由共享函数 `momentum_board.check_header` / `check_board` / `check_pool_binding` / `check_selection` 校验；5 周真库只读验收脚本见 `reports/prosperity/mom2-acceptance-20261209/replay_check.py`。）
 
 CLI 退出码：0 已写出；4 `--out` 无效（是目录、父目录不存在，或与 `--db` / `--market-db` 及其 `-wal` / `-shm` / `.state` 是同一个文件）；6 其他失败，什么都不写。
 
 ## 晨报试运行段（M14）
 
 晨报 08:00 在 0b 成交集中度之后显示"0d. 景气动量精选池（试运行）"。Premium 照旧驱动 🔴；原 0c 选股罗盘已于 2026-11-10 删除（Boss），编号 0d 不变。
-2026-11-19 Boss：0d 只显示景气动量精选池，删去与 Premium 的对比（分支 `morning/0d-prosperity-momentum` 已于 2026-11-19 merge main（`17588c94`））。2026-11-26 Boss：动量榜升级为 `udv1`（U70 + UDV），切点改为每周动态 `board_top_cut`。
+2026-12-08 Boss（OWE-48）：动量榜升级为「动量2号」（`scoring='mom2'`，`schema_version=2`），0d 直读周六权威 `selection`。
 
-- 0d 只列景气动量精选池 = 景气精选池 ∩ 14 周动量榜前 `board_top_cut`，与周六私聊"景气动量精选"同一份名单。按 14 周主战场动量名次升序，
-  10 列：标的、动量名次、14周涨幅、景气排名、评级、景气分、收盘、EMA30、相对EMA30、当前市值。`相对EMA30` 写上方 / 下方 / —
-  （价格不够算 EMA30，例如上市不满 127 个交易日的新股）。小标题的 `EMA30 x/y` 与 `站上EMA30 n 只` 只数入选行。
+- 0d 按动量2号 `cap_key` 优先级顺序展示当周权威精选（最多 10 只，含新进点火与锁仓续持），与周六私聊"景气动量精选"同一份名单。
+  10 列：标的、状态·名次（`新进 #n` / `锁k周 #n` / `锁k周 —`）、14周涨幅（缺成交额老仓显示 `—`）、景气排名、评级、景气分、收盘、EMA30、相对EMA30、当前市值。小标题只列统计数字（新/锁/退只数、冷启动标记、EMA30 覆盖与站上只数），绝不把退出名单拼进副标题（防图片 2,248px 裁切）。
+- 本周退出标的与未评分标的在文本中各另起一行，在 HTML 与图片中各复用 2 列副表（`[300, 1948]`），所有状态与原因全中文无裸下划线。
 - P2-16（2026-11-25）起，EMA30 与 7 天市值只对入选行计算，不再用全量景气池的覆盖率门控：入选行缺价显示 —，缺当前市值显示 N/A，整段照常出表；非入选成员缺数不影响本段。
-- 精选池成员在动量榜里无法评分（缺价、拆股未决等）时，表后单列"未评分（N 只，不代表没涨）"，原因写中文。
 - 第 1 段 PMARP、第 2 段量能异常先列"▶ 景气精选池（N）"，再列"▶ 其他 Extended（N）"（2026-11-09）。分组用全量景气精选池（约 35 只），
   不是动量精选池。组内排序不变，🔴 仍标 Premium 成员。池不可用时不分组，段首写"景气池不可用（原因），本段不分组"；
   只有动量榜不可用时照常分组。
 - 读三个文件，都只读：`data/pool/prosperity_pool.json`（8 天新鲜度）、`data/prosperity.db`（按池文件里的 `as_of` 与
   `source.code_version` 取 F2 live 周榜，做 `pool_binding` 两步核对）、`data/prosperity-delivery/out/<as_of>/momentum-<YYYYMMDD>.json`
-  （周六 M16 写出；`as_of` 取池文件的，不回退读上一周；须与池文件同一主池：`universe` 的只数与 `symbols_sha256` 相同）。
+  （周六 M16 写出；`as_of` 取池文件的，不回退读上一周；强校验 `pool_binding` 的 `as_of`、`scheme_id='F2'`、`scheme_hash`、`code_version` 与排序池名单，不符报 `prosperity_momentum_pool_mismatch`）。
 - 本段显示"不可用（原因）"时，原因与排查：
 
 | 显示 | reason | 查什么 |

@@ -230,22 +230,22 @@ Python 冻结 dataclass（因子与权重、变换方式、闸门、行业豁免
   8. **短史因子**：forward 族标 UNKNOWN（n=x），不给显著性结论。
 - **收益口径**（2026-11-01 Boss 拍板修订）：**价格收益，不含分红**。用 `daily_price` 收盘价，有记录的拆股按三态处理：价格跳变与拆股比例吻合的就复权；价格已复权的不动；无法判定的记未决，跨过未决记录的收益记"收益未知"。所有档位和对照组用同一个起点。持有期未满的样本不进完整窗口统计，单独标"进行中"。持有期内价格提前结束、价格缺口、未决拆股、无记录的疑似拆股，**一律记"收益未知"**，不进统计，不建人工并购名单；报告头部写收益覆盖率，附录列未知名单与原因。没有任何价格的历史成员也列入附录，作为幸存者偏差说明。
 
-### 4.4 动量榜与景气动量精选（M16，2026-11-13 Boss 新增；2026-11-26 改为 U70 + UDV）
+### 4.4 动量榜与景气动量精选（M16，2026-11-13 Boss 新增；2026-12-08 升级为「动量2号」`mom2`）
 
 景气榜只看基本面。Boss 的择时靠量价，所以周报另发两条 Telegram 文本，把"景气好"和"正在涨"叠在一起看。
 
-- **口径**（2026-11-26 Boss 拍板，`scoring='udv1'`，取代 2026-11-13 的 V4 前 30）：股票是本周 F2 主方案周榜的成员（Extended 主池，2026-11-27 由 F1 切换），窗口只有一个：14 周（70 个交易日）。
-  1. **U70（主战场）**：近 70 个交易日里至少 36 天（过半）进当日成交额（收盘价 × 成交量）前 100 名。缺价或拆股未决、不能评分的成员，当天有成交额也参与排名。
-  2. **E（上涨合格集）**：U70 里 14 周涨幅 > 0、对数价格斜率 > 0、距窗口高点回撤 ≤ 30% 的股票。
-  3. **打分**：只在 E 内算五个维度的百分位，按 V4 的权重比 45/12.5/12.5/5/25 合成：涨幅、ER、R²、回撤（越小越好）、UDV。UDV = 上涨日成交额中位数 ÷ 下跌日成交额中位数，占原来成交额分的位置。没有下跌日或下跌日成交额中位数为 0 时，JSON 存 `null`，排名时算最高。E 以外的股票记 0 分，没有名次。
-  4. **切点**：`min(ceil(|U70| / 5), ceil(|E| / 2))`，每周从名单行现算（`board_top_cut`），JSON 不存汇总计数。|U70| 含不能评分的成员：它们的天数逐只存在 `unavailable_top100_days`（`board_u70_count`）。纯周换：没有缓冲带，不记跨周持仓。
-- **两条消息**：动量榜列上涨榜前"切点"名。景气动量精选 = 景气精选池 ∩ 动量榜前"切点"名，按动量名次排序，就是动量榜里标 ★ 的几行，单独成条发出。晨报 0d 显示同一份名单。
-- **回测**（同一套 270 周回放，每周换仓）：毛年化 +31.3%，扣 10bp 费用后 +27.4%；alpha +18.2%（t = 1.54，不显著）；最大回撤 −32.0%，Calmar 0.98；平均每周 5.7 只，没有空仓周，周换手 21%。
-- **为什么是 14 周**（2026-11-13 Boss 拍板，取代最初的"7 周 ∩ 14 周"）：把周榜回放到 2021-09，比较 13 个单窗口（2–25 周）。按当时"池内上涨合格的全部"口径，14 周和 5 周的选股 alpha 并列最高，差距在噪声以内；选 14 周是因为周换手更低（15% 对 25%）、最大回撤更小（−26.5% 对 −30.5%）。证据有限：开发段没有任何窗口明显有效，全程 t 约 1.4。证据 `reports/prosperity/m16-window-backtest-20261113/`。
-- **已知弱点**：名单集中，平均不到 6 只，单周波动大。U70 只看成交额前 100 名，名单天然偏大票。
-- **价格**：拆股沿用体检报告的三态规则（`PriceBook`）。窗口内有未决或疑似拆股的股票标为不可用，不打分。窗口内任何一天缺成交额的股票也标为不可用（`volume_missing`）。
-- **缺数不放行**：有效股票不足主池 90%、最后交易日早于榜单日 3 天以上、交易日不足 71 个，整榜失败，两条都不发，任务 rc 7。投递和晨报用同一套校验（`check_header` / `check_board`）：`scoring` 不是 `udv1`，或任一行的上涨资格与 U70、涨幅、斜率、回撤不自洽，两端都拒收。台账给两条动量文本记 `scoring`，换算法版本后两条成对重发。精选池成员若无法评分（缺价、拆股未决），在景气动量精选里单列"未评分"并写原因，不当作没涨。
-- **边界**：只读，不进 `code_version`，不改景气打分和精选池规则；不进网页。晨报 0d 只显示景气动量精选池（2026-11-19 Boss；晨报读周六已写出的动量 JSON，不另算；分支 `morning/0d-prosperity-momentum` 已于 2026-11-19 merge main（`17588c94`））。这是参考名单，不是验证过的策略：做过 270 周回放，但 t 约 1.54，不显著，只有一段历史样本。
+- **口径**（2026-12-08 Boss 拍板冻结，`scoring='mom2'`，`schema_version=2`，取代 `udv1`；冻结规格见 `docs/plans/2026-12-08-prosperity-m16-momentum-no2-frozen-spec.md`）：股票是本周 F2 主方案周榜的成员（Extended 主池），窗口为 14 周（70 个交易日），拆股与日历严格按当周 `as_of` 点时截断（`PriceBook.load(..., as_of=w)`）。
+  1. **U70（主战场）与 `trend_ok`（14 周大趋势完好）**：`U70` 为近 70 个交易日至少 36 天进当日成交额前 100 名（含不可用成员，`board_u70_count`）。`trend_ok` 对全部有完整 71 日收盘价的成员独立判定（不绑 `in_u70`，缺单日成交额 `volume_missing` 仍保留于 `trend_ok`）：`ret70 > 0`、`slp70 > 0`、`dd70 <= 0.30`。`E70` 为同时满足 `in_u70`、70 日成交额齐全且在 `trend_ok` 内的合格候选集；动态切点 `cut = min(ceil(|U70|/5), ceil(|E70|/2))`（`board_top_cut`）。
+  2. **三窗 WLS 加速分 `m2_ens` 与 `UDV`**：仅对 `E70` 计算 20/25/30 日线性递增权重（首日 1.0、末日 2.0）WLS 加速分 `M2(w) = (252 * slp_w / sqrt(max(vol_w, 0.10))) * r2_w`，在 `E70` 内以整数分子一次除法合成三窗百分位均值 `m2_ens` 并按 `(-m2_ens, symbol)` 排序；同时计算 70 日涨跌日成交额中位数比 `UDV`（无下跌日或下跌量为 0 时存 `null` 视作极强放量 `udv_ok=True`，否则 `udv >= 1.0`）。
+  3. **新进点火、双保险锁仓续持与 10 只封顶（状态机 `select_week`）**：
+     - 新进点火 `ign`：位于当周 `E70` 前 `cut` 名 ∩ 当周 F2 精选池 ∩ `udv_ok`。
+     - 老仓双保险续持 `kept_pre`：上周持仓 ∩ 当周 F2 精选池 ∩ `trend_ok`（不要求留在前 `cut` 或 `U70`）。退出归因：`dropped_from_pool`（掉出景气池）优先于 `trend_broken`（跌破 14 周趋势 / 缺价拆股未决）。
+     - 合并后超过 10 只按 `cap_key(s) = (0, -m2_ens, s)`（在 `E70` 内）优先于 `(1, 0.0, s)`（滑出 `E70` 的老仓排末位）取前 10，被淘汰老仓记 `cap_evicted`（满 10 只优胜劣汰）。
+- **无外置状态库、单一权威 `selection`**：不建易损 `state.json`。每次由 `scripts/momentum_board.py` 沿 `prosperity.db` 同 `code_version` + F2 `mode='live'` 连续 7 天周榜链（忽略 `mode='replay'`）流式确定性重放（首周空仓冷启动），将 `pool_binding`（绑定 F2 方案哈希、版本与排序池名单）、`chain: {weeks, first_as_of}` 与权威 `selection`（`selected_picks` / `new_picks` / `locked_picks` / `exited_picks`）写入 `out/<as_of>/momentum-<YYYYMMDD>.json`。周六 Telegram 与周一至周五晨报 0d 共用 `check_header` / `check_board` / `check_pool_binding` / `check_selection` 直读同一份 `selection`，绝不各自现算。
+- **两条消息**：动量2号榜单列 `E70` 前 `cut` 名（含 `score`、`ret70`、`UDV` 与 `★`）；景气动量精选展示冷启动提示（首周）、新进点火、锁仓续持（连持周数与名次）、本周退出（中文原因与原连持周数）及未评分成员。
+- **回测**（270 周因果 F2 景气精选池，逐日截断拆股、漂移权重、单边 10bp 费用）：净年化 `+33.18%`（较 `udv1` `+4.95pp`），25bp 净年化 `+29.63%`，净夏普 `1.06`，最大回撤 `31.47%`，真实单边周换手 `17.37%`；2025H2–2026.12 实盘段累计净收益 `+122.76%`（MDD `21.35%`，Sharpe `1.69`）。
+- **价格与缺数不放行**：拆股沿用三态规则（`PriceBook.load(..., as_of=w)`）。有效股票不足主池 90%、最后交易日早于榜单日 3 天以上、交易日不足 71 个、周链存在 `!= 7` 天缺周（`momentum_chain_gap`）、任一历史周池不可重放（`momentum_pool_unreplayable`），均 fail-closed 退出 rc 6 且不写文件。周六错池（`criteria_mismatch` / `board_mismatch` / `as_of_mismatch` 或 `pool_binding` 不符）时 `combo_text` 拒发且不记台账，20:30 修池后自动补发；台账按 `(code_version, scoring='mom2')` 防重，切换算法后成对重发。
+- **边界**：只读，不进 `code_version`，不改景气打分和精选池规则；不进网页。晨报 0d 直读周六 `selection` 并复用 2 列副表展示本周退出与未评分标的。
 
 ---
 
@@ -257,7 +257,7 @@ Python 冻结 dataclass（因子与权重、变换方式、闸门、行业豁免
 
 | 阶段 | 做什么 | 退出条件 |
 |---|---|---|
-| **并行期** | Premium 照旧驱动 🔴（Premium 的 EMA30 段 0c 已于 2026-11-10 删除）；新增一段"景气池（试运行）"：景气池成员跑同一个 EMA30 门，并列出与 Premium 的交集、新增、移出（M14，`src/data/prosperity_morning.py`，晨报 0d 段）。2026-11-09 Boss：0d 列全部成员（站上 EMA30 在前）；第 1 段 PMARP、第 2 段量能异常先列景气精选池、再列其他 Extended，组内排序不变，🔴 保留到 M15；景气池不可用时不分组并写原因。2026-11-19 Boss：0d 改为只显示景气动量精选池（景气池 ∩ 14 周动量榜前 30，按动量名次）；删去与 Premium 的对比；第 1/2 段仍按全量景气精选池分组（分支 `morning/0d-prosperity-momentum` 已于 2026-11-19 merge main（`17588c94`））。P2-16（2026-11-25）：EMA30 与市值只对入选行计算、按行显示，不因非入选成员缺数打掉整段。2026-11-26 Boss：动量榜改为 U70 + UDV（`scoring='udv1'`），0d 切点同步改为当周 `board_top_cut` | 首份体检报告出来、Boss 看过 |
+| **并行期** | Premium 照旧驱动 🔴（Premium 的 EMA30 段 0c 已于 2026-11-10 删除）；新增一段"景气池（试运行）"：景气池成员跑同一个 EMA30 门，并列出与 Premium 的交集、新增、移出（M14，`src/data/prosperity_morning.py`，晨报 0d 段）。2026-11-09 Boss：0d 列全部成员（站上 EMA30 在前）；第 1 段 PMARP、第 2 段量能异常先列景气精选池、再列其他 Extended，组内排序不变，🔴 保留到 M15；景气池不可用时不分组并写原因。2026-11-19 Boss：0d 改为只显示景气动量精选池；删去与 Premium 的对比；第 1/2 段仍按全量景气精选池分组。P2-16（2026-11-25）：EMA30 与市值只对入选行计算、按行显示，不因非入选成员缺数打掉整段。2026-12-08 Boss（OWE-48）：动量榜升级为「动量2号」（`scoring='mom2'`，`schema_version=2`），0d 直读周六权威 `selection`（第 2 列改"状态·名次"显示新进/锁仓周数，支持锁仓股名次超切点或为 `—`，退出名单以 2 列副表展示，严格校验 `pool_binding`） | 首份体检报告出来、Boss 看过 |
 | **切换** | 新增配置 `SELECTION_POOL_SOURCE = premium / prosperity`，加一个统一的 `load_selection_pool()`，两种池返回同样的结构；晨报文案里的池名改为取自池文件，不再写死"精选Premium池"。Boss 拍板后改配置 | 切换后连续 4 周正常 |
 | **Premium 退役** | 停 Premium 的周更构建；代码归档，不删；`premium_pool.json` 冻结留档 | Boss 确认 |
 
@@ -317,7 +317,7 @@ flowchart LR
 | 14 | M13 Telegram 投递 | 12, 13 | 外围 | ❌ 网页投递（MVP，"网页可访问"靠它）；体检报告投递 ✅；🟡 2026-11-09 push main 33bcbcda，待 11-14 首次自然投递核对 | 周更后发送网页与精选池进出，冻结后附 F2（原 F1）体检报告；台账按项与 `code_version` 防重、rc 7 告警、20:30 补发；输入不得落在投递目录内；证据 `reports/prosperity/m13-delivery-20261103/` |
 | 15 | M14 晨报并行接入 | 11 | 核心 | ✅ 可延后；🟡 2026-11-09 push main 33bcbcda，11-10 起晨报上线 | "景气池（试运行）"段：池文件按原榜绑定（正向判断）→ 同一个 `scan_selection_compass` → 文本/HTML/图片三处 0d；计算与显示各自兜底，失败只让本段显示原因；证据 `reports/prosperity/m14-morning-20261105/`。2026-11-09 Boss 加：0d 全部成员、第 1/2 段按景气池分组（分支 `prosperity/pool-display` 已于 2026-11-09 merge main（`39962019`）；证据 `reports/prosperity/pool-display-20261109/`）。2026-11-19 Boss：0d 只显示景气动量精选池、删 Premium 对比（分支 `morning/0d-prosperity-momentum` 已于 2026-11-19 merge main（`17588c94`）；证据 `reports/prosperity/morning-0d-momentum-20261119/`） |
 | 16 | M15 晨报切换与 Premium 退役 | 13, 15 | 外围 | ✅ | S4，Boss 看完首份体检报告后 |
-| 17 | M16 动量榜与景气动量精选 | 11, 14 | 外围 | ✅；🟡 2026-11-13 本地验收，分支 `prosperity/m16-momentum` 已于 2026-11-13 merge main（`07ea7f82`） | 周报多发两条私聊文本：14 周 U70 + UDV 上涨榜前"切点"名，切点 = `min(ceil(|U70|/5), ceil(|E|/2))`；景气精选池 ∩ 同一切点（2026-11-26 Boss 改口径，`scoring='udv1'`，取代 V4 前 30，见 §4.4；分支 `prosperity/m16-udv-momentum`；单一窗口，窗口回测见 `reports/prosperity/m16-window-backtest-20261113/`）。`backtest/research/momentum_board.py` + CLI `scripts/momentum_board.py`，由 M13 的 `deliver_week` 以子进程调用；证据 `reports/prosperity/m16-momentum-20261113/`。2026-11-19 起晨报 0d 读同一份 JSON（分支 `morning/0d-prosperity-momentum` 已于 2026-11-19 merge main（`17588c94`）） |
+| 17 | M16 动量榜与景气动量精选 | 11, 14 | 外围 | ✅；🟡 2026-12-09 升级「动量2号」（`mom2`，OWE-48，分支 `feat/prosperity-m16-mom2`） | 周报多发两条私聊文本：14 周动量2号（`scoring='mom2'`、`schema_version=2`，20/25/30D WLS 加速分 `m2_ens` + UDV 点火 + 双保险锁仓续持 + 10 只封顶，见 §4.4）；CLI `scripts/momentum_board.py` 沿 `prosperity.db` F2 `live` 连续周榜链流式重放并写出权威 `selection` 与 `pool_binding`，M13 与晨报 0d 共用 `check_header`/`check_board`/`check_pool_binding`/`check_selection` 直读；5 周真库只读对拍证据 `reports/prosperity/mom2-acceptance-20261209/replay_check.py` |
 | 18 | M17 季末冻结改日历 | 10 | 基础 | ❌ | 每个自然季度最后一个周六冻结上一财季，覆盖率只记录（真实到库率，不因过期门控剔除未到库股）；冻结周门控不过则下周按计划日回放补冻。🟡 2026-11-26 Batch 2 + 改日历已合入 main（`2fb04dfe`），复审 4 项 P2 抛光与新全链验收（`896 passed`、`code_version = 4c9da30bd5001102`，A3/A4/A5 全过，证据 `reports/prosperity/freeze-calendar-20261113/`）在分支 `fix/prosperity-p2-polish`，待 merge；上线前按 plan `docs/plans/2026-11-13-prosperity-freeze-calendar.md` §10 重建云端冻结链 |
 
 ## 建设路径
