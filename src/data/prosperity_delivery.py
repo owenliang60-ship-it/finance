@@ -568,6 +568,12 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
             except Exception as exc:
                 fail('momentum', exc)
             trusted = by_rank if members is not None else None
+            if payload is not None and trusted is not None:
+                try:
+                    check_pool_binding(payload, as_of=as_of, pool_symbols=sorted(members),
+                                       code_version=code_version)
+                except ValueError:
+                    trusted = None
             if payload is not None and not _sent(items, 'momentum_text', code_version):
                 try:
                     if not send_message(momentum_text(payload, trusted), channel='private'):

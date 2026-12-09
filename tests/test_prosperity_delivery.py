@@ -821,10 +821,14 @@ def test_deliver_pool_binding_mismatch_fails_combo_without_recording(env):
                 payload = _env_payload(as_of=WEEK, pool_symbols=['S0000'])  # differs from env['members']
                 Path(cmd[cmd.index('--out') + 1]).write_text(json.dumps(payload), encoding='utf-8')
             return done
-    out = deliver(env, WrongPoolBinding(), FakeSend())
+    send = FakeSend()
+    out = deliver(env, WrongPoolBinding(), send)
     assert out.status == 'failed' and 'pool_binding' in out.error
     assert 'momentum_text' in out.sent and 'combo_text' not in out.sent
     assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
+    mom_msg = send.msgs[-1]
+    assert mom_msg.startswith('*动量2号榜单 2026-10-03*')
+    assert '★' not in mom_msg and '★ = 景气精选池成员' not in mom_msg
 
 
 def test_momentum_cli_failure_keeps_other_items_and_retries(env):

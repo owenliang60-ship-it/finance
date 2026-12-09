@@ -456,6 +456,14 @@ def check_selection(payload) -> dict:
     if len(set(sel_syms)) != len(sel_syms) or sel_cap_keys != sorted(sel_cap_keys):
         raise ValueError('momentum selected_picks order or uniqueness invalid')
 
+    expected_ign = {
+        r['symbol'] for r in e70_by_sym.values()
+        if r['rank'] <= expected_cut and r['symbol'] in pool_set and (r['udv'] is None or r['udv'] >= 1.0)
+    }
+    for s in sorted(expected_ign - set(sel_syms)):
+        if len(selected) < MAX_HOLDINGS or _cap_key(s, e70_by_sym) <= sel_cap_keys[-1]:
+            raise ValueError('momentum selection omitted eligible ignition pick')
+
     expected_new = sorted(p['symbol'] for p in selected if p['status'] == 'new')
     expected_locked = sorted(
         ({'symbol': p['symbol'], 'streak_weeks': p['streak_weeks']}

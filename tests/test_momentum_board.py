@@ -503,6 +503,19 @@ def test_validators_reject_tampering():
     with pytest.raises(ValueError):
         mb.check_selection(bad_evict)
 
+    # Omitting all or one eligible ignition pick when below cap must be rejected
+    bad_wiped = copy.deepcopy(good)
+    bad_wiped['selection']['selected_picks'] = []
+    bad_wiped['selection']['new_picks'] = []
+    with pytest.raises(ValueError, match='omitted eligible ignition'):
+        mb.check_selection(bad_wiped)
+
+    bad_drop_one = copy.deepcopy(good)
+    bad_drop_one['selection']['selected_picks'] = bad_drop_one['selection']['selected_picks'][:1]
+    bad_drop_one['selection']['new_picks'] = [bad_drop_one['selection']['selected_picks'][0]['symbol']]
+    with pytest.raises(ValueError, match='omitted eligible ignition'):
+        mb.check_selection(bad_drop_one)
+
 
 def test_load_daily_dollar_volumes_reads_close_times_volume_per_day(tmp_path):
     from src.data.market_store import MarketStore

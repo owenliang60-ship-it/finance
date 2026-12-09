@@ -177,6 +177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         week_timings: List[float] = []
         diffs = 0
         conservation_violations = 0
+        replay_t0 = time.perf_counter()
 
         for idx, week in enumerate(CHECK_WEEKS):
             f2_board, members = _compute_f2_board(market, week, frozen=frozen_params, version=version, cache=cache)
@@ -234,6 +235,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f'    EXPECTED: new={exp["new"]} locked={exp["locked"]} exited={exp["exited"]}')
 
             held_prev = {p['symbol']: p['streak_weeks'] for p in sel['selected_picks']}
+        replay_total = time.perf_counter() - replay_t0
     finally:
         market.close()
 
@@ -248,7 +250,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f'  5-week truth diffs:     {diffs}')
     print(f'  conservation violations:{conservation_violations}')
     print(f'  DB size/mtime unchanged:{db_unchanged}')
-    print(f'  single-week mom2 time:  avg={t1_avg:.2f}s, max={t1_max:.2f}s -> max*52={est_52w:.1f}s (limit 600s)')
+    print(f'  single-week mom2 compute time (excl. get_board/build_pool DB I/O): '
+          f'avg={t1_avg:.2f}s, max={t1_max:.2f}s -> max*52={est_52w:.1f}s (limit 600s)')
+    print(f'  full 5-week in-memory replay (incl. F2 scoring + pool): {replay_total:.2f}s')
 
     if diffs != 0 or conservation_violations != 0 or not db_unchanged or est_52w > 600.0:
         return 1
