@@ -37,6 +37,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     --price-line: #64748B;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     padding: 0;
@@ -375,6 +376,8 @@ TEMPLATE = r"""<!DOCTYPE html>
     color: var(--body-text);
   }
   table.data-table th.num, table.data-table td.num { text-align: right; }
+  .partition-title { grid-column: 1 / -1; color: var(--muted); font-weight: 600; margin: 0; }
+  .data-table .partition-title { background: var(--panel-alt); }
   .pos { color: var(--green); font-weight: 500; }
   .neg { color: var(--red); font-weight: 500; }
   .warn { color: var(--amber); font-weight: 500; }
@@ -385,11 +388,11 @@ TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="page-header">
     <div>
-      <h1 class="page-title">美股主题篮子拥挤度看板（双脑终局定稿版）</h1>
+      <h1 class="page-title" id="pageTitle">美股主题篮子拥挤度看板（双脑终局定稿版）</h1>
       <div class="page-sub">数据截至 <span class="mono" id="hdrAsOf"></span> · 五子项统一 <span class="mono">EMA3</span> 线性平滑 · 量价 500 日窗 + 估值 <span class="mono">500..1000</span> 日封顶窗 · 状态灯 <span class="mono">8.0/7.5</span> 迟滞</div>
     </div>
     <div style="display:flex; gap:8px; align-items:center;">
-      <span class="badge badge-green">V2.2 终局定稿</span>
+      <span class="badge badge-green" id="versionBadge">V2.2 终局定稿</span>
       <span class="badge badge-blue" id="hdrSpan"></span>
     </div>
   </div>
@@ -466,16 +469,16 @@ TEMPLATE = r"""<!DOCTYPE html>
         <span id="constTitle">成分股成交额与市值贡献明细</span>
         <span class="badge badge-blue" id="constCountBadge"></span>
       </div>
-      <div class="card-desc">篮子交易量按<strong>全部成分股真实成交额加总</strong>计算（不含 ETF 自身代码），按近 5 日日均成交额排序：</div>
+      <div class="card-desc" id="constDesc">篮子交易量按<strong>全部成分股真实成交额加总</strong>计算（不含 ETF 自身代码），按近 5 日日均成交额排序：</div>
       <div style="max-height: 365px; overflow-y: auto;">
         <table class="data-table">
           <thead>
             <tr>
               <th>代码</th>
-              <th>公司</th>
-              <th class="num">5日均成交额</th>
-              <th class="num">占篮子量</th>
-              <th class="num">市值权重</th>
+              <th class="benchmark-const-col">公司</th>
+              <th class="num benchmark-const-col">5日均成交额</th>
+              <th class="num benchmark-const-col">占篮子量</th>
+              <th class="num" id="constWeightHead">市值权重</th>
             </tr>
           </thead>
           <tbody id="constBody"></tbody>
@@ -484,7 +487,7 @@ TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div style="display:flex; flex-direction:column; gap:18px;">
-      <div class="card">
+      <div class="card" id="bucketCard">
         <div class="card-title">
           <span id="bucketCardTitle">分档后 60 交易日表现（基于平滑序列重算）</span>
           <span class="badge badge-amber">对比自身基线</span>
@@ -505,7 +508,7 @@ TEMPLATE = r"""<!DOCTYPE html>
         </table>
       </div>
 
-      <div class="card">
+      <div class="card" id="episodeCard">
         <div class="card-title">
           <span id="episodeCardTitle">偏热状态灯亮起事件簿（进 8.0 亮 / 退 7.5 灭）</span>
           <span class="badge badge-green">物理迟滞去重</span>
@@ -531,7 +534,7 @@ TEMPLATE = r"""<!DOCTYPE html>
   <!-- 横向全览对比表 -->
   <div class="card">
     <div class="card-title">
-      <span>七大主题篮子横向总览（最新定稿读数、状态灯标签 &amp; 偏热区对比）</span>
+      <span id="overviewTitle">七大主题篮子横向总览（最新定稿读数、状态灯标签 &amp; 偏热区对比）</span>
     </div>
     <table class="data-table" style="margin-top:8px;">
       <thead>
@@ -539,6 +542,7 @@ TEMPLATE = r"""<!DOCTYPE html>
           <th>主题篮子</th>
           <th class="num">最新 EMA3 (瞬时)</th>
           <th>当前状态判定</th>
+          <th id="admissionHead" hidden>季度准入</th>
           <th class="num">收益率维</th>
           <th class="num">交易量维</th>
           <th class="num">估值维(SP)</th>
@@ -557,7 +561,15 @@ TEMPLATE = r"""<!DOCTYPE html>
 <script>
 const DATA = __CROWDING_JSON_PAYLOAD__;
 
-const ALL_CODES = ["SEMI_EQUIP", "QQQ", "XLF", "MEMORY", "SOX", "HYPERSCALERS", "IGV"];
+const PARTITIONS = DATA.partitions || [
+  { codes: ["SEMI_EQUIP", "QQQ", "XLF", "MEMORY", "SOX", "HYPERSCALERS", "IGV"] },
+];
+const ALL_CODES = PARTITIONS.flatMap(part => part.codes);
+const WEEKLY_LABELS = { HOT: "真过热", E7_S: "S 级错杀", EDGE: "擦边放量" };
+const WEEKLY_TAGS = {
+  deep_dd: "同时深跌放量", e7_a: "同时 E7 A 级", e7_como_na: "同时 E7，抱团未知",
+  also_e7_s: "周内也曾命中 S 级错杀", also_edge: "周内也曾命中擦边放量",
+};
 const SUB_META = {
   s_mom: "MA200年线偏离分(EMA3)",
   s_vol: "门控超额波动分(EMA3)",
@@ -628,9 +640,52 @@ function fmtSigned(v, digits = 2, suffix = "%") {
   return (v >= 0 ? "+" : "") + v.toFixed(digits) + suffix;
 }
 
+function escapeHtml(text) {
+  const chars = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(text).replace(/[&<>"']/g, ch => chars[ch]);
+}
+
+function admissionLabel(code) {
+  const status = DATA.admission[code].status;
+  return { ADMITTED: "已准入", REJECTED: "未准入", UNKNOWN: "准入未知", NA: "不设准入" }[status];
+}
+
+function sortedCodes(codes) {
+  return codes.slice().sort((a, b) => (DATA.baskets[b].latest.crowding ?? -1) - (DATA.baskets[a].latest.crowding ?? -1));
+}
+
+function renderWeeklyBanner(el) {
+  const { signals, counts } = DATA.weekly;
+  const tiers = { HOT: "badge-red", E7_S: "badge-green", EDGE: "badge-amber" };
+  const rows = Object.keys(WEEKLY_LABELS).flatMap(cls => ALL_CODES.filter(code => signals[code]?.cls === cls).map(code => {
+    const hit = signals[code];
+    const active = hit.active_at_as_of === null ? "末日未知" : hit.active_at_as_of ? "末日仍命中" : "末日未命中";
+    const notes = (hit.tags || []).map(tag => WEEKLY_TAGS[tag]).join(" · ");
+    return `<div class="action-item" onclick="selectBasket('${code}')">
+      <span class="action-item-name">${escapeHtml(DATA.baskets[code].name)}</span>
+      <span class="badge ${tiers[cls]}">${WEEKLY_LABELS[cls]}</span>
+      <span class="action-item-metrics mono">命中 ${hit.n_hit_days} 日 · 末次 ${hit.last_hit_day} · ${active}</span>
+      ${notes ? `<span class="action-item-hint">${notes}</span>` : ""}
+    </div>`;
+  }));
+  const tier = rows.length === 0 ? "is-quiet" :
+    Object.values(signals).some(hit => hit.cls === "HOT") ? "has-danger" :
+    Object.values(signals).some(hit => hit.cls === "E7_S") ? "has-opp" : "has-warn";
+  el.className = `action-banner ${tier}`;
+  const summary = [
+    counts.unknown_asof ? `末日读数 UNKNOWN ${counts.unknown_asof} 组` : "",
+    counts.unadmitted_triggered ? `未准入且曾触发 ${counts.unadmitted_triggered} 组` : "",
+  ].filter(Boolean);
+  el.innerHTML = rows.length
+    ? `<div class="action-banner-head"><span class="action-banner-title">本周重点信号（${rows.length} 组）</span></div><div class="action-items">${rows.join("")}</div>`
+    : '<div class="action-quiet-line">本周无重点信号</div>';
+  if (summary.length) el.innerHTML += `<div class="action-summary">${summary.join(" · ")}</div>`;
+}
+
 function renderActionBanner() {
   const el = document.getElementById("actionBanner");
   if (!el) return;
+  if (DATA.partitions) return renderWeeklyBanner(el);
   const codes = ALL_CODES.filter(c => DATA.baskets && DATA.baskets[c]);
   const hasDualTrack = codes.some(c => {
     const L = DATA.baskets[c] && DATA.baskets[c].latest;
@@ -745,8 +800,15 @@ function initStatic() {
   const sumMap = {};
   DATA.equal_basket_regime_summary.forEach(r => { sumMap[r.code] = r; });
 
-  const sorted = ALL_CODES.slice().sort((a, b) => DATA.baskets[b].latest.crowding - DATA.baskets[a].latest.crowding);
-  document.getElementById("overviewBody").innerHTML = sorted.map(code => {
+  if (DATA.partitions) {
+    const title = "美股主题拥挤度周报";
+    document.title = title;
+    document.getElementById("pageTitle").textContent = title;
+    document.getElementById("versionBadge").textContent = `${ALL_CODES.length} 组`;
+    document.getElementById("overviewTitle").textContent = "主题篮子周末读数总览";
+    document.getElementById("admissionHead").hidden = false;
+  }
+  const row = code => {
     const b = DATA.baskets[code];
     const L = b.latest;
     const sm = sumMap[code] || {};
@@ -769,18 +831,25 @@ function initStatic() {
     const dualBadgeHtml = L.dual_action_label
       ? `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}">${L.dual_action_label}</span>`
       : `<span style="color:#8C939E;">—</span>`;
+    const main = b.kind === "main20";
+    const raw = main ? "" : ` <span style="color:#8C939E;">(${fmtNum(L.crowding_raw, 2)})</span>`;
     return `<tr style="cursor:pointer;" onclick="selectBasket('${code}')">
-      <td><strong>${b.name}</strong></td>
-      <td class="num mono"><strong style="color:${scoreColor(L.crowding, L.state_code)};">${fmtNum(L.crowding, 2)}</strong> <span style="color:#8C939E;">(${fmtNum(L.crowding_raw, 2)})</span></td>
+      <td><strong>${escapeHtml(b.name)}</strong></td>
+      <td class="num mono"><strong style="color:${scoreColor(L.crowding, L.state_code)};">${fmtNum(L.crowding, 2)}</strong>${raw}</td>
       <td><span class="badge ${stateBadgeClass(L.state_code)}">${L.state_label}</span></td>
+      ${DATA.partitions ? `<td>${admissionLabel(code)}</td>` : ""}
       <td class="num mono">${fmtNum(L.d_ret, 2)}</td>
       <td class="num mono ${scoreClass(L.d_vol)}">${fmtNum(L.d_vol, 2)}</td>
       <td class="num mono ${scoreClass(L.d_val)}">${fmtNum(L.d_val, 2)}</td>
       <td class="num mono">${comoScoreHtml}${corrHtml}${progHtml}</td>
       <td>${c4dHtml}${dualBadgeHtml}</td>
-      <td class="num mono">$${fmtNum(L.dv5_usd_bn, 1)}B (${fmtNum(L.dv5_share_pct, 2)}%)</td>
+      <td class="num mono">${main ? "—" : `$${fmtNum(L.dv5_usd_bn, 1)}B (${fmtNum(L.dv5_share_pct, 2, "%")})`}</td>
       <td class="num mono">${hotStr}</td>
     </tr>`;
+  };
+  document.getElementById("overviewBody").innerHTML = PARTITIONS.map(part => {
+    const heading = part.label ? `<tr class="partition-title"><th colspan="11">${escapeHtml(part.label)}</th></tr>` : "";
+    return heading + sortedCodes(part.codes).map(row).join("");
   }).join("");
   renderActionBanner();
 }
@@ -792,9 +861,8 @@ window.selectBasket = function(code) {
 };
 
 function renderStrip() {
-  const sortedCodes = ALL_CODES.slice().sort((a, b) => DATA.baskets[b].latest.crowding - DATA.baskets[a].latest.crowding);
   const wrap = document.getElementById("basketStrip");
-  wrap.innerHTML = sortedCodes.map(code => {
+  const tile = code => {
     const b = DATA.baskets[code];
     const L = b.latest;
     const sc = L.crowding;
@@ -803,8 +871,8 @@ function renderStrip() {
     const highComo = isHighComo(L);
     const comoCol = hasComo && highComo ? "var(--purple)" : "var(--muted)";
     let comoMiniTag = "";
-    if (L.dual_action_is_alert === true) {
-      comoMiniTag = `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}" style="padding:0 5px;font-size:10px;">${L.dual_action_is_new ? "新触发" : "警报"}</span>`;
+    if (DATA.partitions ? DATA.weekly.signals[code]?.cls : L.dual_action_is_alert === true) {
+      comoMiniTag = `<span class="badge ${dualTierBadgeClass(L.dual_action_tier)}" style="padding:0 5px;font-size:10px;">${DATA.partitions ? WEEKLY_LABELS[DATA.weekly.signals[code].cls] : L.dual_action_is_new ? "新触发" : "警报"}</span>`;
     } else if (hasComo && highComo) {
       comoMiniTag = `<span style="color:var(--purple);font-weight:600;">高抱团</span>`;
     } else if (!hasComo && (L.dual_action_code === "COMO_INSUFFICIENT" || L.como20_valid_days !== undefined)) {
@@ -814,18 +882,22 @@ function renderStrip() {
       comoMiniTag = `<span style="color:var(--dim);">正常</span>`;
     }
     return `<div class="strip-item ${code === curBasket ? 'active' : ''}" data-code="${code}">
-      <div class="strip-code" title="${b.name}">${b.name}</div>
+      <div class="strip-code" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</div>
       <div class="strip-score-row mono">
         <span class="strip-score" style="color:${col};">${fmtNum(sc, 2)}</span>
-        <span class="strip-raw">瞬时 ${fmtNum(L.crowding_raw, 1)}</span>
+        <span class="strip-raw">${b.kind === "main20" ? admissionLabel(code) : `瞬时 ${fmtNum(L.crowding_raw, 1)}`}</span>
       </div>
-      <div class="strip-bar-bg"><div class="strip-bar-fill" style="width:${Math.min(100, sc * 10)}%;background:${col};"></div></div>
+      <div class="strip-bar-bg"><div class="strip-bar-fill" style="width:${Math.min(100, (sc ?? 0) * 10)}%;background:${col};"></div></div>
       <div class="strip-state" style="color:${col};" title="${L.state_label}">${L.state_label}</div>
       <div class="strip-como">
         <span class="mono" style="color:${comoCol};font-weight:${hasComo && highComo ? '600' : '500'};">抱团 ${fmtNum(L.s_como, 1)}</span>
         ${comoMiniTag}
       </div>
     </div>`;
+  };
+  wrap.innerHTML = PARTITIONS.map(part => {
+    const heading = part.label ? `<div class="partition-title">${escapeHtml(part.label)}</div>` : "";
+    return heading + sortedCodes(part.codes).map(tile).join("");
   }).join("");
 
   wrap.querySelectorAll(".strip-item").forEach(el => {
@@ -839,7 +911,7 @@ function renderStrip() {
 function getActiveSeries(b) {
   if (curRange === "ytd") {
     const ytdStart = `${DATA.as_of.slice(0, 4)}-01-01`;
-    const sub = b.series.filter(x => x.d >= ytdStart).map(x => ({ ...x, nav: x.nav_2026 }));
+    const sub = b.series.filter(x => x.d >= ytdStart).map(x => ({ ...x, nav: b.kind === "main20" ? x.nav_ytd : x.nav_2026 }));
     if (sub.length > 0) return sub;
   }
   return b.series.map(x => ({ ...x, nav: x.nav_full }));
@@ -867,6 +939,14 @@ function drawChart() {
   const plotH = H - padT - padB;
 
   ctx.clearRect(0, 0, W, H);
+  if (!ser.length) {
+    canvas._chartGeom = null;
+    ctx.fillStyle = "#6B7280";
+    ctx.font = "14px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("暂无有效读数", W / 2, H / 2);
+    return;
+  }
 
   const yOf = v => padT + (1 - v / 10.0) * plotH;
   ctx.fillStyle = "rgba(200, 30, 30, 0.035)";
@@ -928,7 +1008,7 @@ function drawChart() {
   ctx.textAlign = "center";
   ctx.textBaseline = "top";
   for (let t = 0; t < tickCount; t++) {
-    const idx = Math.round((t / (tickCount - 1)) * (ser.length - 1));
+    const idx = tickCount === 1 ? 0 : Math.round((t / (tickCount - 1)) * (ser.length - 1));
     ctx.fillText(ser[idx].d, xOf(idx), H - padB + 8);
   }
 
@@ -943,7 +1023,7 @@ function drawChart() {
   ctx.stroke();
 
   // Faint unsmoothed raw crowding line (default reference)
-  if (cmpMode === "raw_ref") {
+  if (b.kind !== "main20" && cmpMode === "raw_ref") {
     ctx.strokeStyle = "rgba(22, 163, 74, 0.27)";
     ctx.lineWidth = 1.15;
     ctx.beginPath();
@@ -975,7 +1055,7 @@ function drawChart() {
   }
 
   // Optional V1 original overlay
-  if (cmpMode === "v1_ref") {
+  if (b.kind !== "main20" && cmpMode === "v1_ref") {
     ctx.strokeStyle = "#9CA3AF";
     ctx.lineWidth = 1.35;
     ctx.setLineDash([4, 3]);
@@ -1020,6 +1100,10 @@ function drawChart() {
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.stroke();
+  if (ser.length === 1) {
+    ctx.fillStyle = "#16A34A";
+    ctx.beginPath(); ctx.arc(xOf(0), yCrowd(ser[0].c), 3, 0, Math.PI * 2); ctx.fill();
+  }
 
   canvas._chartGeom = { padL, padR, padT, padB, plotW, plotH, W, H, xOf, yCrowd, yPrice };
 }
@@ -1045,8 +1129,14 @@ function renderTerminalTable() {
   badge.className = `badge ${stateBadgeClass(L.state_code)}`;
   badge.textContent = L.state_label;
 
+  const main = b.kind === "main20";
+  const span = ser.length ? `${ser[0].d} 至 ${ser[ser.length - 1].d} (${ser.length} 个交易日)` : "暂无有效读数";
+  const gate = main ? DATA.admission[curBasket] : null;
+  const details = main
+    ? `${gate.quarter} ${admissionLabel(curBasket)} · 季初合格 ${fmtNum(gate.n_elig, 0)} 只 · 波动率 ${fmtNum(gate.vol_252 == null ? null : gate.vol_252 * 100, 1, "%")} / 门槛 ${fmtNum(gate.vol_threshold == null ? null : gate.vol_threshold * 100, 1, "%")} · 按本周成员回算`
+    : `成分 ${b.n_members} 只 · ${b.source_note}`;
   document.getElementById("termSubtitle").textContent =
-    `${ser[0].d} 至 ${ser[ser.length - 1].d} (${ser.length} 个交易日) · 成分 ${b.n_members} 只 · ${b.source_note} · 最新 EMA3 总分 ${L.crowding.toFixed(2)} (当日瞬时 ${L.crowding_raw.toFixed(2)})`;
+    `${span} · ${details} · 最新 EMA3 总分 ${fmtNum(L.crowding, 2)}${main ? "" : ` (当日瞬时 ${fmtNum(L.crowding_raw, 2)})`}`;
 
   const selCls = k => (selectedSubKey === k ? "sub-row selected-sub" : "sub-row");
 
@@ -1055,38 +1145,38 @@ function renderTerminalTable() {
       <td><strong>收益率 (1/3)</strong></td>
       <td>MA200 年线偏离度 <span style="color:#8C939E;">(500日窗)</span></td>
       <td class="num mono">${fmtSigned(L.bias200_pct, 2, "%")}</td>
-      <td class="num mono">${L.p_bias200.toFixed(1)}% 分位</td>
-      <td class="num mono ${scoreClass(L.s_mom)}">${L.s_mom.toFixed(2)} <span style="color:#8C939E;">(${L.s_mom_raw.toFixed(1)})</span></td>
-      <td class="num mono" rowspan="2" style="vertical-align:middle;font-weight:600;border-left:1px solid var(--border-subtle);">${L.d_ret.toFixed(2)}</td>
+      <td class="num mono">${isFiniteNum(L.p_bias200) ? fmtNum(L.p_bias200, 1, "% 分位") : "—"}</td>
+      <td class="num mono ${scoreClass(L.s_mom)}">${fmtNum(L.s_mom, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_mom_raw, 1)})</span>`}</td>
+      <td class="num mono" rowspan="2" style="vertical-align:middle;font-weight:600;border-left:1px solid var(--border-subtle);">${fmtNum(L.d_ret, 2)}</td>
     </tr>
     <tr class="${selCls('s_vol')}" data-sub="s_vol">
       <td></td>
       <td>20日超额波动率 × 60日回撤门控 <span style="color:#8C939E;">(500日窗)</span></td>
-      <td class="num mono">${L.exvol20_pct.toFixed(2)}% <span style="color:#8C939E;">(回撤 -${L.dd60_pct.toFixed(1)}%)</span></td>
-      <td class="num mono">${L.p_exvol_raw.toFixed(1)}% × 门控 ${L.dd_gate.toFixed(2)}</td>
-      <td class="num mono ${scoreClass(L.s_exvol)}">${L.s_exvol.toFixed(2)} <span style="color:#8C939E;">(${L.s_exvol_raw.toFixed(1)})</span></td>
+      <td class="num mono">${main ? fmtNum(L.dd60_pct, 1, "%") + " 回撤" : `${fmtNum(L.exvol20_pct, 2)}% <span style="color:#8C939E;">(回撤 -${fmtNum(L.dd60_pct, 1)}%)</span>`}</td>
+      <td class="num mono">${main ? "" : fmtNum(L.p_exvol_raw, 1, "%") + " × "}门控 ${fmtNum(L.dd_gate, 2)}</td>
+      <td class="num mono ${scoreClass(L.s_exvol)}">${fmtNum(L.s_exvol, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_exvol_raw, 1)})</span>`}</td>
     </tr>
     <tr class="${selCls('s_dvs')}" data-sub="s_dvs">
       <td><strong>交易量 (1/3)</strong></td>
-      <td>5日均值 · 成分股成交占本库美股普通股比 <span style="color:#8C939E;">(500日窗)</span></td>
-      <td class="num mono">$${L.dv5_usd_bn.toFixed(2)}B/日 (占 ${L.dv5_share_pct.toFixed(2)}%)</td>
-      <td class="num mono">${L.p_dvshare.toFixed(1)}% 分位</td>
-      <td class="num mono ${scoreClass(L.s_dvshare)}">${L.s_dvshare.toFixed(2)} <span style="color:#8C939E;">(${L.s_dvshare_raw.toFixed(1)})</span></td>
-      <td class="num mono ${scoreClass(L.d_vol)}" rowspan="2" style="vertical-align:middle;font-weight:600;border-left:1px solid var(--border-subtle);">${L.d_vol.toFixed(2)}</td>
+      <td>${main ? "成分股成交额占全美股比" : "5日均值 · 成分股成交占本库美股普通股比"} <span style="color:#8C939E;">(500日窗)</span></td>
+      <td class="num mono">${main ? fmtNum(L.dvs_pct, 2, "%") + "（末日）" : `$${fmtNum(L.dv5_usd_bn, 2)}B/日 (占 ${fmtNum(L.dv5_share_pct, 2)}%)`}</td>
+      <td class="num mono">${isFiniteNum(L.p_dvshare) ? fmtNum(L.p_dvshare, 1, "% 分位") : "—"}</td>
+      <td class="num mono ${scoreClass(L.s_dvshare)}">${fmtNum(L.s_dvshare, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_dvshare_raw, 1)})</span>`}</td>
+      <td class="num mono ${scoreClass(L.d_vol)}" rowspan="2" style="vertical-align:middle;font-weight:600;border-left:1px solid var(--border-subtle);">${fmtNum(L.d_vol, 2)}</td>
     </tr>
     <tr class="${selCls('s_trn')}" data-sub="s_trn">
       <td></td>
-      <td>5日均值 · 成分股合计日换手率 <span style="color:#8C939E;">(500日窗)</span></td>
-      <td class="num mono">${L.turn5_pct.toFixed(3)}%/日</td>
-      <td class="num mono">${L.p_turn.toFixed(1)}% 分位</td>
-      <td class="num mono ${scoreClass(L.s_turn)}">${L.s_turn.toFixed(2)} <span style="color:#8C939E;">(${L.s_turn_raw.toFixed(1)})</span></td>
+      <td>${main ? "成分股合计日换手率" : "5日均值 · 成分股合计日换手率"} <span style="color:#8C939E;">(500日窗)</span></td>
+      <td class="num mono">${main ? fmtNum(L.turn_pct, 3, "%") + "（末日）" : fmtNum(L.turn5_pct, 3, "%/日")}</td>
+      <td class="num mono">${isFiniteNum(L.p_turn) ? fmtNum(L.p_turn, 1, "% 分位") : "—"}</td>
+      <td class="num mono ${scoreClass(L.s_turn)}">${fmtNum(L.s_turn, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_turn_raw, 1)})</span>`}</td>
     </tr>
     <tr class="${selCls('s_val')}" data-sub="s_val">
       <td><strong>估值 (1/3)</strong></td>
-      <td>市销率倒数 TTM SP <span style="color:#15803D;font-weight:500;">(有界 ${L.val_window_days}日窗)</span></td>
-      <td class="num mono">SP ${L.sp_pct.toFixed(2)}% <span style="color:#8C939E;">(即 P/S ${L.ps_multiple !== null ? L.ps_multiple.toFixed(2) + 'x' : '—'})</span></td>
-      <td class="num mono">昂贵分位 ${L.p_sp_crowd.toFixed(1)}%</td>
-      <td class="num mono ${scoreClass(L.s_val)}">${L.s_val.toFixed(2)} <span style="color:#8C939E;">(${L.s_val_raw.toFixed(1)})</span></td>
+      <td>市销率倒数 TTM SP <span style="color:#15803D;font-weight:500;">${main ? "(500–1000 日窗)" : `(有界 ${L.val_window_days}日窗)`}</span></td>
+      <td class="num mono">SP ${fmtNum(L.sp_pct, 2, "%")}${main ? "" : ` <span style="color:#8C939E;">(即 P/S ${fmtNum(L.ps_multiple, 2, "x")})</span>`}</td>
+      <td class="num mono">${isFiniteNum(L.p_sp_crowd) ? "昂贵分位 " + fmtNum(L.p_sp_crowd, 1, "%") : "—"}</td>
+      <td class="num mono ${scoreClass(L.s_val)}">${fmtNum(L.s_val, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_val_raw, 1)})</span>`}</td>
       <td class="num mono ${scoreClass(L.d_val)}" style="font-weight:600;border-left:1px solid var(--border-subtle);">${fmtNum(L.d_val, 2)}</td>
     </tr>
     <tr class="${selCls('s_como')} como-row" data-sub="s_como">
@@ -1094,7 +1184,7 @@ function renderTerminalTable() {
       <td>20日剔除SPY残差相关性 <span style="color:#8C939E;">(衡量成分股齐涨齐跌程度)</span></td>
       <td class="num mono">${isFiniteNum(L.como20_corr) ? 'r = ' + fmtNum(L.como20_corr, 3) : '—'}${isFiniteNum(L.como20_n_valid) ? ` <span style="color:#8C939E;">(${L.como20_n_valid}只有效)</span>` : ''}</td>
       <td class="num mono">${isFiniteNum(L.p_como_raw) ? `${fmtNum(L.p_como_raw, 1)}% 分位` + (isFiniteNum(L.s_como_gated) ? ` <span style="color:#8C939E;">(门控 ${fmtNum(L.s_como_gated, 2)})</span>` : '') : (isFiniteNum(L.como20_valid_days) ? `<span style="color:var(--amber);">历史 ${L.como20_valid_days}/500 日</span>` : '—')}</td>
-      <td class="num mono" style="color:${isHighComo(L) ? 'var(--purple)' : 'var(--text)'};font-weight:${isHighComo(L) ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)} <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>` : '<span style="color:#8C939E;">—</span>'}</td>
+      <td class="num mono" style="color:${isHighComo(L) ? 'var(--purple)' : 'var(--text)'};font-weight:${isHighComo(L) ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)}${main ? "" : ` <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>`}` : '<span style="color:#8C939E;">—</span>'}</td>
       <td class="num" style="border-left:1px solid var(--border-subtle);vertical-align:middle;">
         <div class="mono" style="font-weight:600;color:${isFiniteNum(L.crowd_4d_hi) && L.crowd_4d_hi >= 8.0 ? 'var(--amber)' : 'var(--text)'};">${isFiniteNum(L.crowd_4d_hi) ? '4D ' + fmtNum(L.crowd_4d_hi, 2) : '—'}</div>
         <div style="font-size:11px;color:var(--muted);">${L.dual_action_label || '—'}</div>
@@ -1110,8 +1200,27 @@ function renderTerminalTable() {
 function renderBasketDetails() {
   const b = DATA.baskets[curBasket];
 
-  document.getElementById("constTitle").textContent = `${b.name} — 成分股成交额与权重明细`;
   const topList = b.constituents_top || [];
+  if (DATA.partitions) {
+    const main = b.kind === "main20";
+    document.getElementById("bucketCard").hidden = !b.bucket_stats;
+    document.getElementById("episodeCard").hidden = !b.episodes_ge8;
+    document.getElementById("constDesc").hidden = main;
+    document.getElementById("constWeightHead").textContent = main ? "最近调仓权重" : "市值权重";
+    document.querySelectorAll(".benchmark-const-col").forEach(th => { th.hidden = main; });
+    if (main) {
+      document.getElementById("constTitle").textContent = `${b.name} — 最近调仓成分`;
+      const date = b.latest.rebalance_date || "—";
+      document.getElementById("constCountBadge").textContent =
+        `${date} · 有效 ${fmtNum(b.latest.n_active, 0)} 只 · 展示 ${topList.length} 只`;
+      document.getElementById("constBody").innerHTML = topList.map(c => `
+        <tr><td class="mono"><strong>${escapeHtml(c.symbol)}</strong></td>
+        <td class="num mono">${fmtNum(c.rebalance_weight_pct, 2, "%")}</td></tr>
+      `).join("");
+      return;
+    }
+  }
+  document.getElementById("constTitle").textContent = `${b.name} — 成分股成交额与权重明细`;
   document.getElementById("constCountBadge").textContent =
     b.constituents_total_count > topList.length ? `前 ${topList.length} / 共 ${b.constituents_total_count} 只` : `共 ${b.constituents_total_count} 只`;
 
@@ -1119,9 +1228,9 @@ function renderBasketDetails() {
     <tr>
       <td class="mono"><strong>${c.symbol}</strong></td>
       <td style="color:var(--muted);">${c.name}</td>
-      <td class="num mono">$${c.dv5_bn.toFixed(2)}B</td>
-      <td class="num mono">${c.dv_wt_pct.toFixed(1)}%</td>
-      <td class="num mono">${c.mcap_wt_pct.toFixed(1)}%</td>
+      <td class="num mono">$${fmtNum(c.dv5_bn, 2)}B</td>
+      <td class="num mono">${fmtNum(c.dv_wt_pct, 1)}%</td>
+      <td class="num mono">${fmtNum(c.mcap_wt_pct, 1)}%</td>
     </tr>
   `).join("");
 
@@ -1138,8 +1247,8 @@ function renderBasketDetails() {
       <td class="num mono">${st.n_days}</td>
       <td class="num mono ${st.fwd60_mean >= 0 ? 'pos' : 'neg'}">${fmtSigned(st.fwd60_mean)}</td>
       <td class="num mono ${vsCls}">${vsBase}</td>
-      <td class="num mono neg">${st.fwd60_mdd_mean.toFixed(2)}%</td>
-      <td class="num mono ${st.prob_dd15_60d >= 50 ? 'neg' : ''}">${st.prob_dd15_60d.toFixed(1)}%</td>
+      <td class="num mono neg">${fmtNum(st.fwd60_mdd_mean, 2)}%</td>
+      <td class="num mono ${st.prob_dd15_60d >= 50 ? 'neg' : ''}">${fmtNum(st.prob_dd15_60d, 1)}%</td>
     </tr>`;
   }).join("");
 
@@ -1150,10 +1259,10 @@ function renderBasketDetails() {
   } else {
     eBody.innerHTML = b.episodes_ge8.slice().reverse().map(ep => `<tr>
       <td class="mono">${ep.date}</td>
-      <td class="num mono warn">${ep.score.toFixed(2)} <span style="color:#8C939E;">(${ep.raw_score.toFixed(1)})</span></td>
+      <td class="num mono warn">${fmtNum(ep.score, 2)} <span style="color:#8C939E;">(${fmtNum(ep.raw_score, 1)})</span></td>
       <td class="num mono ${ep.fwd20_ret !== null ? (ep.fwd20_ret >= 0 ? 'pos' : 'neg') : ''}">${ep.fwd20_ret !== null ? fmtSigned(ep.fwd20_ret) : '未满20日'}</td>
       <td class="num mono ${ep.fwd60_ret !== null ? (ep.fwd60_ret >= 0 ? 'pos' : 'neg') : ''}">${ep.fwd60_ret !== null ? fmtSigned(ep.fwd60_ret) : '未满60日'}</td>
-      <td class="num mono neg">${ep.fwd60_mdd !== null ? ep.fwd60_mdd.toFixed(2) + '%' : '—'}</td>
+      <td class="num mono neg">${ep.fwd60_mdd !== null ? fmtNum(ep.fwd60_mdd, 2) + '%' : '—'}</td>
     </tr>`).join("");
   }
 }
@@ -1221,7 +1330,7 @@ function setupInteractions() {
     const comoTipPart = pt.s_como !== undefined ? ` · 抱团 ${fmtNum(pt.s_como, 1)}` : "";
     tip.innerHTML = `
       <div class="mono" style="font-weight:600;color:#1C1F24;margin-bottom:3px;">${pt.d} · <span style="color:${scoreColor(pt.c, pt.st)};">${pt.st_lbl || pt.st}</span></div>
-      <div>EMA3 拥挤度：<strong class="mono" style="color:${scoreColor(pt.c, pt.st)};">${fmtNum(pt.c, 2)}</strong> <span class="mono" style="color:#8C939E;">(瞬时 ${fmtNum(pt.c_raw, 2)})</span></div>
+      <div>EMA3 拥挤度：<strong class="mono" style="color:${scoreColor(pt.c, pt.st)};">${fmtNum(pt.c, 2)}</strong>${isFiniteNum(pt.c_raw) ? ` <span class="mono" style="color:#8C939E;">(瞬时 ${fmtNum(pt.c_raw, 2)})</span>` : ""}</div>
       ${cmpMode === "v1_ref" && isFiniteNum(pt.c_v1) ? `<div style="color:#6B7280;">原图 V1 口径：<span class="mono">${fmtNum(pt.c_v1, 2)}</span></div>` : ''}
       ${selectedSubKey ? `<div style="color:#7C3AED;">${SUB_META[selectedSubKey] || selectedSubKey}：<strong class="mono">${fmtNum(pt[selectedSubKey], 2)}</strong></div>` : ''}
       <div>价格指数：<span class="mono">${fmtNum(pt.nav, 2)}</span></div>
@@ -1243,6 +1352,13 @@ function setupInteractions() {
 }
 
 function renderAll() {
+  if (DATA.partitions) {
+    const main = DATA.baskets[curBasket].kind === "main20";
+    document.getElementById("cmpBtns").hidden = main;
+    document.getElementById("rawLegend").style.display = !main && cmpMode === "raw_ref" ? "inline-flex" : "none";
+    document.getElementById("v1Legend").style.display = !main && cmpMode === "v1_ref" ? "inline-flex" : "none";
+    document.getElementById("chartTooltip").style.display = "none";
+  }
   renderStrip();
   renderTerminalTable();
   renderBasketDetails();

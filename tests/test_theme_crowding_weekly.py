@@ -1,0 +1,399 @@
+"""Weekly crowding contracts for the live pool and the frozen baseline."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from backtest.theme_crowding import engine, sb_engine, weekly
+
+
+LIVE_DB = Path(__file__).resolve().parents[1] / "data" / "market.db"
+
+
+@pytest.fixture(scope="module")
+def live_db():
+    if not LIVE_DB.is_file():
+        pytest.skip("live market.db is unavailable")
+    return LIVE_DB
+
+
+@pytest.fixture(scope="module")
+def benchmark_full(live_db):
+    return engine.compute_crowding_full(live_db, strict_pit_disclosures=False)[1]
+
+
+def test_fixed_ids_and_dynamic_admission_quarters():
+    manifest = json.loads(sb_engine.DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert weekly.MAIN_20_IDS == tuple(manifest["groups"]["MAIN_20"])
+    assert weekly.admission_quarters(["2021-01-04", "2026-12-07"]) == sb_engine.ADMISSION_QUARTERS
+    assert weekly.admission_quarters(["2026-12-07", "2027-01-04"]) == (*sb_engine.ADMISSION_QUARTERS, "2027Q1")
+
+
+@pytest.mark.parametrize("issue", [None, "empty", "overlap"])
+def test_live_members_use_registry_and_gate_empty_or_overlapping_buckets(monkeypatch, live_db, issue):
+    def forbidden(*args, **kwargs):
+        pytest.fail("weekly computation must not read the frozen pool")
+
+    def members(bid, *, scope, db_path):
+        assert scope == "active" and db_path == live_db
+        i = weekly.MAIN_20_IDS.index(bid)
+        symbols = ["S0" if issue == "overlap" and i == 1 else f"S{i}"]
+        return {"label_zh": f"实时主题 {i}", "members": [] if issue == "empty" and i == 1 else symbols}
+
+    monkeypatch.setattr(sb_engine, "load_pool", forbidden)
+    monkeypatch.setattr(weekly, "get_basket_members", members)
+    if issue:
+        with pytest.raises(weekly.WeeklyGateError, match=weekly.MAIN_20_IDS[1]):
+            weekly.build_live_main20_pool(live_db)
+    else:
+        pool = weekly.build_live_main20_pool(live_db)
+        assert tuple(pool["baskets"]) == weekly.MAIN_20_IDS
+        assert pool["baskets"][weekly.MAIN_20_IDS[1]] == {"label_zh": "实时主题 1", "members": ["S1"]}
+        assert {"SPY", "QQQ", "SOXX", "S19"} <= pool["wanted_syms"]
+
+
+def test_como_scores_match_all_seven_benchmark_arrays(benchmark_full):
+    assert len(benchmark_full["baskets"]) == 7
+    for code, b in benchmark_full["baskets"].items():
+        score, composite = weekly.compute_como_scores(b["como20_corr"], b["dd_gate"], b["crowd"])
+        assert np.array_equal(score, b["s_como"], equal_nan=True), code
+        assert np.array_equal(composite, b["crowd_4d_hi"], equal_nan=True), code
+
+
+def test_como_uses_rebalance_members_and_clears_empty_rebalance(monkeypatch, tmp_path):
+    calendar = pd.bdate_range("2026-12-01", periods=32).strftime("%Y-%m-%d").tolist()
+    rng = np.random.default_rng(46)
+    spy = rng.normal(0, .01, len(calendar))
+    returns = {s: spy * .8 + rng.normal(0, .01, len(calendar)) for s in "ABCDE"}
+    closes = {s: np.cumprod(1 + r) for s, r in returns.items()}
+    series = {
+        "rebal_n_elig": {calendar[1]: 4, calendar[23]: 0, calendar[26]: 3, calendar[28]: 4},
+        "rebal_members": {calendar[1]: list("ABCD"), calendar[26]: list("ABC"), calendar[28]: list("ABCE")},
+        "b_ret": spy, "dd_gate": np.ones(len(calendar)), "crowd": np.full(len(calendar), 5.0),
+        "joint_valid": np.r_[np.ones(len(calendar) - 1, dtype=bool), False],
+    }
+    pool = {"baskets": {"demo": {"label_zh": "示例", "members": list("ABCDE")}}, "dual_map": {}}
+    monkeypatch.setattr(weekly, "build_live_main20_pool", lambda _: pool)
+    monkeypatch.setattr(sb_engine, "load_sb_shared_market", lambda *_: {
+        "calendar": calendar, "causal_adj_close_matrix": closes, "spy_ret": spy, "qqq_ret": spy,
+    })
+
+    def capped(*args, require_full, **kwargs):
+        assert require_full is False
+        return series
+
+    monkeypatch.setattr(sb_engine, "build_basket_capped_series", capped)
+    result = weekly.build_main20_weekly(tmp_path)["baskets"]["demo"]
+
+    def manual_corr(end, symbols):
+        window = slice(end - 19, end + 1)
+        x = np.column_stack([np.ones(20), spy[window]])
+        y = np.column_stack([returns[s][window] for s in symbols])
+        residual = y - x @ np.linalg.lstsq(x, y, rcond=None)[0]
+        return np.corrcoef(residual.T)[np.triu_indices(len(symbols), k=1)].mean()
+
+    corr = result["como20_corr"]
+    assert result["como20_n_valid"][20:].tolist() == [4] * 3 + [0] * 3 + [3] * 2 + [4] * 4
+    assert np.isnan(corr[23:28]).all()
+    assert corr[22] == pytest.approx(manual_corr(22, "ABCD"), abs=1e-12)
+    assert corr[30] == pytest.approx(manual_corr(30, "ABCE"), abs=1e-12)
+    assert not result["joint_valid"][-1]
+
+
+def test_capped_series_can_keep_history_when_latest_crowding_is_missing():
+    calendar = pd.bdate_range("2024-01-01", periods=710).strftime("%Y-%m-%d").tolist()
+    symbols = list("ABCDEFGH")
+    prices = np.linspace(10.0, 20.0, len(calendar))
+    dv = np.r_[np.full(len(calendar) - 1, 1e6), np.nan]
+    shared = {
+        "calendar": calendar, "n_days": len(calendar), "all_syms": set(symbols),
+        "causal_cum_bars_matrix": {s: 50 + np.arange(len(calendar)) for s in symbols},
+        "causal_adj_close_matrix": {s: prices for s in symbols},
+        "causal_mcap_matrix": {s: np.full(len(calendar), 1e9) for s in symbols},
+        "raw_mcap_dates": {s: calendar for s in symbols},
+        "on_ret_matrix": {s: np.full(len(calendar), .001) for s in symbols},
+        "dv_matrix": {s: dv for s in symbols},
+        "rev_matrix": {s: np.full(len(calendar), 1e8) for s in symbols},
+        "mkt_tot_dv": np.full(len(calendar), 1e9),
+        "spy_ret": np.zeros(len(calendar)),
+    }
+    result = sb_engine.build_basket_capped_series(
+        shared, basket_id="demo", members=symbols, dual_map={}, require_full=False,
+    )
+    assert result["joint_valid"][-2] and not result["joint_valid"][-1]
+
+
+@pytest.mark.parametrize(("state", "como", "dd", "vol", "expected"), [
+    ("CROWDED", 6.0, .15, 7.0, ("HOT", ())),
+    ("CROWDED", 5.9999, .149999, 7.0, (None, ())),
+    ("PULLBACK_HIGHVOL", 6.0, .15, 7.0, ("E7_S", ("deep_dd",))),
+    ("PULLBACK_HIGHVOL", 6.0, .15, 6.9999, ("E7_S", ())),
+    ("PULLBACK_HIGHVOL", 5.9999, .15, 7.0, ("EDGE", ("e7_a",))),
+    ("PULLBACK_HIGHVOL", None, .15, 7.0, ("EDGE", ("e7_como_na",))),
+    ("NORMAL", None, .15, 7.0, ("EDGE", ())),
+    ("NORMAL", None, .149999, 7.0, (None, ())),
+    ("NORMAL", None, .15, 6.9999, (None, ())),
+    ("PULLBACK_HIGHVOL", None, None, None, (None, ())),
+])
+def test_classify_week_day_at_full_precision(state, como, dd, vol, expected):
+    assert weekly.classify_week_day(state, como, dd, vol) == expected
+
+
+def _day(day, state="NORMAL", como=None, admission="ADMITTED", valid=True, dd60=.05, d_vol=3.0):
+    return {
+        "day": day, "state_code": state, "s_como": como, "admission": admission,
+        "valid": valid, "dd60": dd60, "d_vol": d_vol,
+    }
+
+
+def test_week_checks_each_days_admission_and_lets_na_benchmarks_through():
+    result = weekly.summarize_week([
+        _day("2025-03-31", "PULLBACK_HIGHVOL", 6.4, "REJECTED"),
+        _day("2025-04-04"),
+    ], is_benchmark=False, asof_valid=True)
+    assert result["signal"]["cls"] is None
+    assert result["signal"]["eligible_at_as_of"]
+    assert result["counts"]["unadmitted_triggered"]
+
+    result = weekly.summarize_week([
+        _day("2026-12-07", "PULLBACK_HIGHVOL", 6.4, "NA"),
+    ], is_benchmark=True, asof_valid=True)
+    assert result["signal"]["cls"] == "E7_S"
+    assert result["signal"]["eligible_at_as_of"] and result["signal"]["active_at_as_of"]
+
+
+def test_week_keeps_earlier_hit_when_latest_is_missing():
+    result = weekly.summarize_week([
+        _day("2026-12-08", "PULLBACK_HIGHVOL", 6.4, dd60=.15, d_vol=7),
+        _day("2026-12-10", "PULLBACK_HIGHVOL", 6.2),
+        _day("2026-12-11", "CROWDED", 9.8, valid=False),
+    ], is_benchmark=False, asof_valid=False)
+    assert result["counts"]["unknown_asof"]
+    assert result["signal"] == {
+        "cls": "E7_S", "n_hit_days": 2, "last_hit_day": "2026-12-10",
+        "active_at_as_of": None, "asof_valid": False, "eligible_at_as_of": True,
+        "tags": ["deep_dd"],
+    }
+
+
+def test_week_picks_highest_eligible_class_and_counts_other_observations():
+    result = weekly.summarize_week([
+        _day("2026-12-07", "CROWDED", 5),
+        _day("2026-12-08", "PULLBACK_HIGHVOL", None),
+        _day("2026-12-09", "PULLBACK_HIGHVOL", 7),
+        _day("2026-12-10", "CROWDED", 7),
+        _day("2026-12-11", dd60=.16, d_vol=7.3),
+    ], is_benchmark=False, asof_valid=True)
+    signal = result["signal"]
+    assert signal["cls"] == "HOT" and signal["n_hit_days"] == 1
+    assert signal["last_hit_day"] == "2026-12-10" and signal["active_at_as_of"] is False
+    assert set(signal["tags"]) == {"also_e7_s", "also_edge"}
+    assert result["counts"]["hot_low_como_or_na"] and result["counts"]["e7_a_or_na"]
+
+
+def test_weekly_payload_rejects_calendar_drift_even_if_as_of_matches(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, "compute_crowding_full", lambda *_, **__: (
+        {"baskets": {}}, {"calendar": ["2026-12-10", "2026-12-11"], "baskets": {}},
+    ))
+    monkeypatch.setattr(weekly, "build_main20_weekly", lambda _: {
+        "calendar": ["2026-12-09", "2026-12-11"],
+    })
+    with pytest.raises(weekly.WeeklyGateError, match="calendar"):
+        weekly.build_weekly_payload(tmp_path)
+
+
+def test_live_payload_matches_benchmarks_and_compares_prior_members(live_db):
+    previous_calls = []
+    bid = weekly.MAIN_20_IDS[0]
+    old_symbols = ["EXAMPLE"]  # one artificial removal, plus all current members added
+
+    def previous(as_of):
+        previous_calls.append(as_of)
+        return {"members": {bid: {"symbols": old_symbols}}}
+
+    payload, summary = weekly.build_weekly_payload(live_db, prev_summary_loader=previous)
+    legacy = engine.compute_crowding_payload(live_db)
+    assert previous_calls == [payload["as_of"]] == [legacy["as_of"]]
+    assert [p["id"] for p in payload["partitions"]] == ["MAIN_20", "BENCHMARK_7"]
+    assert len(payload["baskets"]) == len(summary["signals"]) == 27
+    assert {c: payload["baskets"][c] for c in legacy["baskets"]} == legacy["baskets"]
+    assert payload["weekly"]["signals"] == summary["signals"]
+    assert summary["members"][bid]["sha256"] == sb_engine._members_sha256(summary["members"][bid]["symbols"])
+    assert summary["member_changes"] == {
+        bid: {"added": summary["members"][bid]["symbols"], "removed": old_symbols},
+    }
+    assert all(summary["admission"][c]["status"] == "NA" for c in legacy["baskets"])
+    assert "crowding_raw" not in payload["baskets"][bid]["latest"]
+    assert "bucket_stats" not in payload["baskets"][bid]
+    json.dumps(payload, allow_nan=False)
+    json.dumps(summary, allow_nan=False)
+    assert len(weekly.render_weekly_message(summary)) <= 3500
+
+
+def _message_summary():
+    return {
+        "as_of": "2026-12-11", "signals": {}, "baskets": {},
+        "counts": dict.fromkeys(("unknown_asof", "hot_low_como_or_na", "e7_a_or_na", "unadmitted_triggered"), 0),
+    }
+
+
+def test_message_quiet_and_unknown_count():
+    summary = _message_summary()
+    quiet = weekly.render_weekly_message(summary)
+    assert "本周无重点信号" in quiet and "UNKNOWN 0 组" in quiet
+    summary["counts"]["unknown_asof"] = 2
+    assert "UNKNOWN 2 组" in weekly.render_weekly_message(summary)
+
+
+def test_message_uses_only_eligible_week_hits_and_full_escaped_lines():
+    summary = _message_summary()
+    for i in range(27):
+        code = f"T{i:02d}"
+        summary["baskets"][code] = {"name": "主题_" + code + "*" * 160}
+        summary["signals"][code] = {
+            "cls": ("HOT", "E7_S", "EDGE")[i % 3], "last_hit_day": "2026-12-08",
+            "active_at_as_of": i != 0, "n_hit_days": 1, "tags": [], "eligible_at_as_of": i != 0,
+        }
+    summary["baskets"]["REJECTED"] = {"name": "不应入栏"}
+    summary["signals"]["REJECTED"] = weekly.summarize_week([
+        _day("2026-12-11", "CROWDED", 7.0, "REJECTED"),
+    ], is_benchmark=False, asof_valid=True)["signal"]
+
+    full = weekly.render_weekly_message(summary, max_len=20_000)
+    bounded = weekly.render_weekly_message(summary)
+    assert len(bounded) <= 3500
+    assert "主题\\_T00" in bounded  # eligible when it hit, despite being ineligible at week's end
+    assert "不应入栏" not in full
+    lines = bounded.splitlines()
+    assert all(line in full.splitlines() for line in lines[:-1])
+    shown = sum(line.startswith("• ") for line in lines)
+    assert lines[-1] == f"其余 {27 - shown} 组见附件"
+
+
+def test_weekly_dashboard_renders_all_partitions_and_clicks_through_sparse_buckets(tmp_path):
+    import shutil
+    import subprocess
+
+    from backtest.theme_crowding.dashboard import render_dashboard_html
+    from tests.test_theme_crowding import _make_sample_dashboard_payload
+
+    if shutil.which("node") is None:
+        pytest.skip("Node is required for the dashboard DOM test")
+    payload = _make_sample_dashboard_payload(include_como=True)
+    benchmark_codes = list(payload["baskets"])
+    admit = dict.fromkeys(benchmark_codes, {"status": "NA"})
+    demo, single, empty = weekly.MAIN_20_IDS[:3]
+    sox = payload["baskets"]["SOX"]
+    series = [
+        {**row, "nav_ytd": row["nav_2026"], "s_como": None}
+        for row in sox["series"]
+    ]
+    for code in weekly.MAIN_20_IDS:
+        state = "UNKNOWN" if code == empty else "CROWDED"
+        payload["baskets"][code] = {
+            "name": code, "kind": "main20", "series": [] if code == empty else series[:1] if code == single else series,
+            "latest": {
+                "state_code": state, "state_label": state, "crowding": None if code == empty else 9.7,
+                "s_como": None if code == empty else 7.8, "n_active": 9, "rebalance_date": "2026-10-01",
+            },
+            "constituents_top": [{"symbol": "AA", "rebalance_weight_pct": 11.0}],
+        }
+        admit[code] = {"status": "REJECTED" if code == single else "ADMITTED", "quarter": "2026Q4",
+                       "n_elig": 9, "vol_252": .24, "vol_threshold": .2}
+
+    payload.update(
+        partitions=[
+            {"id": "MAIN_20", "label": "核心 20 桶（按本周成员回算）", "codes": list(weekly.MAIN_20_IDS)},
+            {"id": "BENCHMARK_7", "label": "原 7 基准", "codes": benchmark_codes},
+        ],
+        admission=admit,
+        weekly={
+            "signals": {demo: {"cls": "E7_S", "n_hit_days": 1, "last_hit_day": "2026-11-25", "active_at_as_of": False}},
+            "counts": {"unknown_asof": 1, "unadmitted_triggered": 1},
+            "members": {c: {"n": 9} for c in weekly.MAIN_20_IDS},
+        },
+    )
+    html = render_dashboard_html(payload)
+    assert all(code in html for code in (*benchmark_codes, *weekly.MAIN_20_IDS))
+    script = tmp_path / "weekly.js"
+    script.write_text(html.split("<script>", 1)[1].split("</script>", 1)[0], encoding="utf-8")
+    subprocess.run(["node", "--check", str(script)], check=True, capture_output=True)
+
+    harness = tmp_path / "clicks.js"
+    harness.write_text(r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const elements = {};
+const point = (...args) => assert(args.every(Number.isFinite), args);
+function getElementById(id) {
+  if (!elements[id]) {
+    elements[id] = {
+      innerHTML: '', textContent: '', style: {}, listeners: {}, offsetWidth: 100,
+      addEventListener(name, fn) { this.listeners[name] = fn; },
+      querySelectorAll(selector) {
+        if (selector !== '.strip-item') return [];
+        return Array.from(this.innerHTML.matchAll(/data-code="([^"]+)"/g), ([_, code]) => ({
+          getAttribute() { return code; },
+          addEventListener(name, fn) { elements['click:' + code] = fn; },
+        }));
+      },
+      getBoundingClientRect() { return { left: 0, width: 800, height: 340 }; },
+      getContext() {
+        const context = {
+          moveTo: point, lineTo: point, fillRect: point, arc: point,
+          fillText(label, ...coords) { point(...coords); assert.doesNotMatch(String(label), /NaN|Infinity/); },
+        };
+        return new Proxy(context, { get: (obj, key) => obj[key] || (() => {}) });
+      },
+    };
+  }
+  return elements[id];
+}
+const window = { scrollTo() {}, addEventListener() {} };
+const document = { getElementById, querySelectorAll() { return []; } };
+const ctx = vm.createContext({ document, window });
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+const [demo, single, empty] = process.argv.slice(3);
+assert.match(elements.termTitle.textContent, /SOX/);
+const html = elements.overviewBody.innerHTML;
+assert.match(html, /核心 20 桶/);
+assert.match(html, /原 7 基准/);
+assert.match(html, /未准入/);
+assert.equal((html.match(/onclick="selectBasket/g) || []).length, 27);
+const banner = elements.actionBanner.innerHTML;
+assert.match(banner, /S 级错杀/);
+assert.match(banner, /UNKNOWN 1 组/);
+assert.match(banner, new RegExp(demo));
+assert.doesNotMatch(banner, new RegExp(single + '|今日新触发|红灯\\+高抱团'));
+elements['click:' + demo]();
+assert.match(elements.termTitle.textContent, new RegExp(demo));
+assert.match(elements.termSubtitle.textContent, /已准入/);
+assert.match(elements.constBody.innerHTML, /11\.00%/);
+assert.equal(elements.bucketCard.hidden, true);
+assert.equal(elements.episodeCard.hidden, true);
+vm.runInContext("toggleSubKey('s_como')", ctx);
+elements['click:' + single]();
+elements.crowdChart.listeners.mousemove({ clientX: 40 });
+assert.match(elements.termSubtitle.textContent, /1 个交易日/);
+assert.match(elements.chartTooltip.innerHTML, /2026-11-20/);
+elements['click:' + empty]();
+elements.crowdChart.listeners.mousemove({ clientX: 40 });
+assert.equal(elements.chartTooltip.style.display, 'none');
+assert.match(elements.termSubtitle.textContent, /暂无有效读数/);
+assert.match(elements.termStateBadge.textContent, /UNKNOWN/);
+elements['click:MEMORY']();
+assert.match(elements.termTitle.textContent, /MEMORY/);
+assert.match(elements.termTableBody.innerHTML, /440\/500/);
+assert.equal(elements.bucketCard.hidden, false);
+assert.equal(elements.episodeCard.hidden, false);
+assert.equal(elements.actionBanner.innerHTML, banner);
+""", encoding="utf-8")
+    result = subprocess.run(
+        ["node", str(harness), str(script), demo, single, empty], capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
