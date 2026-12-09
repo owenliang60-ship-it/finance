@@ -179,10 +179,10 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
         out_dir = delivery / "out"
         archive = (delivery / "dry-run" if args.dry_run else out_dir) / as_of
         html = _html_path(archive)
-        if _complete_archive(archive):
+        if not args.dry_run and _complete_archive(archive):
             summary = _load_summary(archive)
             _checked_html(html, html.stat().st_size)
-        elif archive.exists():
+        elif not args.dry_run and archive.exists():
             raise ValueError(f"Incomplete weekly archive: {archive}")
         elif args.force:
             print(f"--force requires an existing weekly archive: {archive}", file=sys.stderr)

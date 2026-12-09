@@ -238,3 +238,11 @@ def test_default_senders_loaded_at_runtime_use_group(weekly_run, monkeypatch, tm
         "--market-db", str(tmp_path / "test.db"), "--delivery-dir", str(delivery),
     ], now=SATURDAY, compute=compute) == 0
     assert [call.kwargs["channel"] for call in senders.mock_calls] == ["group", "group"]
+
+
+def test_dry_run_recomputes_when_preview_exists(weekly_run):
+    run, compute, senders, _, _, _ = weekly_run
+    assert run("--dry-run") == 0
+    assert run("--dry-run") == 0
+    assert compute.call_count == 2
+    assert senders.mock_calls == []

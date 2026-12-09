@@ -1158,7 +1158,7 @@ function renderTerminalTable() {
     </tr>
     <tr class="${selCls('s_dvs')}" data-sub="s_dvs">
       <td><strong>交易量 (1/3)</strong></td>
-      <td>${main ? "成分股成交额占全美股比" : "5日均值 · 成分股成交占本库美股普通股比"} <span style="color:#8C939E;">(500日窗)</span></td>
+      <td>${main ? "成分股成交额占本库美股普通股比" : "5日均值 · 成分股成交占本库美股普通股比"} <span style="color:#8C939E;">(500日窗)</span></td>
       <td class="num mono">${main ? fmtNum(L.dvs_pct, 2, "%") + "（末日）" : `$${fmtNum(L.dv5_usd_bn, 2)}B/日 (占 ${fmtNum(L.dv5_share_pct, 2)}%)`}</td>
       <td class="num mono">${isFiniteNum(L.p_dvshare) ? fmtNum(L.p_dvshare, 1, "% 分位") : "—"}</td>
       <td class="num mono ${scoreClass(L.s_dvshare)}">${fmtNum(L.s_dvshare, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_dvshare_raw, 1)})</span>`}</td>
@@ -1183,7 +1183,7 @@ function renderTerminalTable() {
       <td><strong>抱团</strong> <span style="color:var(--purple);font-size:11.5px;font-weight:500;">(独立·不计总分)</span></td>
       <td>20日剔除SPY残差相关性 <span style="color:#8C939E;">(衡量成分股齐涨齐跌程度)</span></td>
       <td class="num mono">${isFiniteNum(L.como20_corr) ? 'r = ' + fmtNum(L.como20_corr, 3) : '—'}${isFiniteNum(L.como20_n_valid) ? ` <span style="color:#8C939E;">(${L.como20_n_valid}只有效)</span>` : ''}</td>
-      <td class="num mono">${isFiniteNum(L.p_como_raw) ? `${fmtNum(L.p_como_raw, 1)}% 分位` + (isFiniteNum(L.s_como_gated) ? ` <span style="color:#8C939E;">(门控 ${fmtNum(L.s_como_gated, 2)})</span>` : '') : (isFiniteNum(L.como20_valid_days) ? `<span style="color:var(--amber);">历史 ${L.como20_valid_days}/500 日</span>` : '—')}</td>
+      <td class="num mono">${isFiniteNum(L.p_como_raw) ? `${fmtNum(L.p_como_raw, 1)}% 分位` + (isFiniteNum(L.s_como_gated) ? ` <span style="color:#8C939E;">(门控 ${fmtNum(L.s_como_gated, 2)})</span>` : '') : (!isFiniteNum(L.s_como) && isFiniteNum(L.como20_valid_days) ? `<span style="color:var(--amber);">历史 ${L.como20_valid_days}/500 日</span>` : '—')}</td>
       <td class="num mono" style="color:${isHighComo(L) ? 'var(--purple)' : 'var(--text)'};font-weight:${isHighComo(L) ? '600' : '500'};">${isFiniteNum(L.s_como) ? `${fmtNum(L.s_como, 2)}${main ? "" : ` <span style="color:#8C939E;">(${fmtNum(L.s_como_raw, 1)})</span>`}` : '<span style="color:#8C939E;">—</span>'}</td>
       <td class="num" style="border-left:1px solid var(--border-subtle);vertical-align:middle;">
         <div class="mono" style="font-weight:600;color:${isFiniteNum(L.crowd_4d_hi) && L.crowd_4d_hi >= 8.0 ? 'var(--amber)' : 'var(--text)'};">${isFiniteNum(L.crowd_4d_hi) ? '4D ' + fmtNum(L.crowd_4d_hi, 2) : '—'}</div>
@@ -1226,8 +1226,8 @@ function renderBasketDetails() {
 
   document.getElementById("constBody").innerHTML = topList.map(c => `
     <tr>
-      <td class="mono"><strong>${c.symbol}</strong></td>
-      <td style="color:var(--muted);">${c.name}</td>
+      <td class="mono"><strong>${escapeHtml(c.symbol)}</strong></td>
+      <td style="color:var(--muted);">${escapeHtml(c.name)}</td>
       <td class="num mono">$${fmtNum(c.dv5_bn, 2)}B</td>
       <td class="num mono">${fmtNum(c.dv_wt_pct, 1)}%</td>
       <td class="num mono">${fmtNum(c.mcap_wt_pct, 1)}%</td>

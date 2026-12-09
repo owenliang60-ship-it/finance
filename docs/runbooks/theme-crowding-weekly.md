@@ -19,7 +19,7 @@
 
 ```bash
 "/Users/owen/CC workspace/Finance/.venv/bin/python" scripts/theme_crowding_weekly.py \
-  --dry-run --delivery-dir /tmp/owe46-dryrun-verify
+  --dry-run --delivery-dir "$(mktemp -d)"
 ```
 
 云端经批准后，用同一把 `market_db_writer` 锁预览。使用单独输出目录可生成一份新预览。
@@ -28,7 +28,7 @@
 FINANCE_CRON_RESOURCE_KEY=market_db_writer FINANCE_CRON_LOCK_BUSY_RC=75 \
   /root/workspace/Finance/scripts/cron_wrapper.sh finance_theme_crowding cron_theme_crowding.log \
   /usr/bin/time -v /usr/bin/python3 /root/workspace/Finance/scripts/theme_crowding_weekly.py \
-  --dry-run --delivery-dir /tmp/owe46-dryrun-verify
+  --dry-run --delivery-dir "$(mktemp -d)"
 ```
 
 手动补发时走正式入口。先看日志和该日台账，确认库已更新到预期报告日。
