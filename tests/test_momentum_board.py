@@ -1,17 +1,24 @@
-"""M16 momentum board: U70 + UDV long-only scoring over daily windows (Boss 2026-11-26), payload, CLI."""
+"""M16 momentum board: mom2 (U70 + trend_ok + 20/25/30D WLS acceleration + dual-lock), payload, CLI."""
+import copy
 import json
+import math
 
 import numpy as np
 import pytest
 
 from backtest.research import momentum_board as mb
-from scripts.crypto_trend_rankings import V4_WEIGHTS
+from src.data.prosperity_pool import POOL_SCHEME_ID
+from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
 L = 70                                                              # the 14-week window: L days, L + 1 closes
 
 
 def _path(start, end, n=L + 1):
     return np.linspace(start, end, n)
+
+
+def _exp_path(rate, start=100.0, n=L + 1):
+    return start * np.exp(rate * np.arange(n, dtype=float))
 
 
 def _flat(v=5e8, n=L):
@@ -33,67 +40,131 @@ def _zigzag():
     return np.array(closes)
 
 
-def test_constants_are_the_boss_2026_11_26_rule():
-    assert mb.SCORING == 'udv1' and '_' not in mb.SCORING          # Telegram legacy Markdown: no bare "_"
-    assert mb.SCHEMA_VERSION == 1 and mb.WINDOWS == {'14w': 70} and mb.MAX_LAG_DAYS == 3
+def _attach_meta(payload, pool_symbols, held_prev=None, *, code_version='test-v1',
+                 weeks=1, first_as_of=None):
+    out = copy.deepcopy(payload)
+    out['pool_binding'] = {
+        'as_of': out['as_of'],
+        'scheme_id': POOL_SCHEME_ID,
+        'scheme_hash': scheme_hash(SCHEMES[POOL_SCHEME_ID]),
+        'code_version': code_version,
+        'pool_symbols': sorted(set(pool_symbols)),
+    }
+    out['chain'] = {'weeks': weeks, 'first_as_of': first_as_of or out['as_of']}
+    out['selection'] = mb.select_week(out['boards']['14w'], pool_symbols, held_prev or {})
+    return out
+
+
+def test_constants_are_the_mom2_frozen_rule():
+    assert mb.SCORING == 'mom2' and '_' not in mb.SCORING           # Telegram legacy Markdown: no bare "_"
+    assert mb.SCHEMA_VERSION == 2 and mb.WINDOWS == {'14w': 70} and mb.MAX_LAG_DAYS == 3
+    assert mb.M2_WINDOWS == (20, 25, 30) and mb.VOL_FLOOR == 0.10 and mb.MAX_HOLDINGS == 10
+    assert mb.EXIT_REASONS == ('dropped_from_pool', 'trend_broken', 'cap_evicted')
     assert mb.TOP_VOLUME_RANK == 100 and mb.LONG_DRAWDOWN_LIMIT == 0.30
-    assert mb.UDV_WEIGHTS == {'return': 0.45, 'er': 0.125, 'r_squared': 0.125, 'drawdown': 0.05, 'udv': 0.25}
-    v4 = [V4_WEIGHTS[k] for k in ('absolute_return', 'er', 'r_squared', 'drawdown', 'quote_volume')]
-    assert list(mb.UDV_WEIGHTS.values()) == v4                     # the V4 ratio; the turnover slot is now UDV
+    assert not hasattr(mb, 'UDV_WEIGHTS')
     assert [mb.min_top_volume_days(n) for n in (70, 71, 2)] == [36, 36, 2]     # a strict majority of days
 
 
-def test_score_window_ranks_longs_only_and_zeroes_the_rest():
-    closes = {'UP': _path(100, 140), 'UP2': _path(100, 110), 'DOWN': _path(100, 60), 'FLAT': np.full(L + 1, 50.0)}
+def test_m2_single_window_analytical_polyfit_and_flat_line():
+    exp_c = _exp_path(0.01)
+    expected_exp = 252.0 * 0.01 / math.sqrt(0.10)                   # ≈ 7.968939703624316
+    for w in mb.M2_WINDOWS:
+        assert mb._m2_single_window(exp_c, w) == pytest.approx(expected_exp, rel=1e-12, abs=1e-12)
+    assert mb._m2_single_window(exp_c, 20) == pytest.approx(7.968939703624316, abs=1e-12)
+
+    # Cross-check against np.polyfit(x, y, 1, w=np.sqrt(wt)) substituted back into full M2 formula.
+    rng = np.random.default_rng(42)
+    noisy = 100.0 * np.exp(np.cumsum(0.004 + rng.normal(0.0, 0.018, size=L + 1)))
+    for w in mb.M2_WINDOWS:
+        cw = noisy[-(w + 1):]
+        x = np.arange(w + 1, dtype=float)
+        y = np.log(cw)
+        wt = 1.0 + x / float(w)
+        slp_ref, intercept_ref = np.polyfit(x, y, 1, w=np.sqrt(wt))
+        yb = np.average(y, weights=wt)
+        sst = float(np.sum(wt * (y - yb) ** 2))
+        sse = float(np.sum(wt * (y - (slp_ref * x + intercept_ref)) ** 2))
+        r2_ref = max(0.0, min(1.0, 1.0 - sse / sst))
+        vol_ref = float(np.std(np.diff(y), ddof=1) * math.sqrt(252.0))
+        m2_ref = (252.0 * slp_ref / math.sqrt(max(vol_ref, 0.10))) * r2_ref
+        assert abs(mb._m2_single_window(noisy, w) - m2_ref) < 1e-12
+
+    # Flat line: sst == 0 -> M2(w) == 0.0 (no division by zero / NaN).
+    flat_c = np.full(L + 1, 50.0)
+    for w in mb.M2_WINDOWS:
+        assert mb._m2_single_window(flat_c, w) == 0.0
+
+
+def test_score_window_ranks_e70_with_m2_ens_and_zeroes_the_rest():
+    closes = {
+        'FAST': _exp_path(0.008),
+        'SLOW': _exp_path(0.003),
+        'DOWN': _path(100, 60),
+        'FLAT': np.full(L + 1, 50.0),
+    }
     rows = _score(closes)
-    assert [r['symbol'] for r in rows] == ['UP', 'UP2', 'DOWN', 'FLAT']         # eligible first, then by symbol
+    assert [r['symbol'] for r in rows] == ['FAST', 'SLOW', 'DOWN', 'FLAT']
     top = _longs(rows)
-    assert [r['symbol'] for r in top] == ['UP', 'UP2'] and [r['rank'] for r in top] == [1, 2]
-    assert 100.0 >= top[0]['score'] > top[1]['score'] > 0 and top[0]['return'] == pytest.approx(0.40)
-    assert all(r['rank'] is None and r['score'] == 0.0 and r['eligible'] is False for r in rows[2:])
-    assert set(rows[0]) == {'symbol', 'score', 'return', 'er', 'r_squared', 'slope', 'drawdown',
-                            'dollar_volume', 'udv', 'top100_days', 'in_u70', 'eligible', 'rank'}
-    assert all(r['top100_days'] == L and r['in_u70'] is True for r in rows)     # < 100 names: all in every top
+    assert [r['symbol'] for r in top] == ['FAST', 'SLOW'] and [r['rank'] for r in top] == [1, 2]
+    assert top[0]['score'] == pytest.approx(100.0) and top[1]['score'] == pytest.approx(50.0)
+    assert set(top[0]['m2']) == {'20', '25', '30'}
+    assert all(r['rank'] is None and r['score'] == 0.0 and r['eligible'] is False
+               and r['udv'] is None and r['m2'] is None for r in rows[2:])
+    assert set(rows[0]) == {'symbol', 'score', 'return', 'slope', 'drawdown', 'dollar_volume',
+                            'udv', 'm2', 'top100_days', 'in_u70', 'trend_ok', 'eligible', 'rank'}
+    assert all(r['top100_days'] == L and r['in_u70'] is True for r in rows)
 
 
-def test_percentiles_are_taken_inside_the_eligible_set_only():
-    base = {'UP': _path(100, 140), 'UP2': _path(100, 110)}
+def test_percentiles_are_taken_inside_e70_only_with_exact_integer_ties():
+    base = {'A': _exp_path(0.005), 'B': _exp_path(0.005), 'C': _exp_path(0.002)}
     alone = {r['symbol']: r['score'] for r in _score(base)}
     crowded = {r['symbol']: r['score'] for r in _score({**base, 'DOWN': _path(100, 30), 'DOWN2': _path(100, 95)})}
-    assert crowded['UP'] == alone['UP'] and crowded['UP2'] == alone['UP2']      # decliners are not inputs
+    assert crowded['A'] == alone['A'] == alone['B'] == 100.0        # exact integer-numerator tie
+    assert crowded['C'] == alone['C'] == pytest.approx(100.0 / 3.0)
     assert crowded['DOWN'] == crowded['DOWN2'] == 0.0
+    rows = _score(base)
+    assert [r['symbol'] for r in _longs(rows)] == ['A', 'B', 'C']   # alphabetical tie-break
 
 
-def test_drawdown_gate_and_tie_order():
-    peak = np.concatenate([_path(100, 300, 60), _path(290, 150, 11)])           # +50% but 50% off the high
-    rows = _score({'B': _path(100, 120), 'A': _path(100, 120), 'PEAK': peak})
-    assert [r['symbol'] for r in _longs(rows)] == ['A', 'B'] and rows[0]['score'] == rows[1]['score']
-    assert rows[2]['symbol'] == 'PEAK' and rows[2]['eligible'] is False and rows[2]['return'] > 0
-    assert rows[2]['drawdown'] > mb.LONG_DRAWDOWN_LIMIT
+def test_drawdown_gate_boundary_0_30_vs_0_3001():
+    assert mb._is_trend_ok(0.1, 0.001, 0.30) is True
+    assert mb._is_trend_ok(0.1, 0.001, 0.3001) is False
+    # Build two paths with ret70 > 0, slp70 > 0 and dd70 <= 0.30 vs 0.3001.
+    ok_c = np.linspace(100.0, 200.0, L + 1)
+    ok_c[-2] = 200.0
+    ok_c[-1] = math.nextafter(140.0, 200.0)                         # IEEE-754 largest float <= 0.30 drawdown
+    bad_c = np.linspace(100.0, 200.0, L + 1)
+    bad_c[-2] = 200.0
+    bad_c[-1] = 200.0 * (1.0 - 0.3001)                              # dd = 0.3001 > 0.30
+    rows = {r['symbol']: r for r in _score({'OK': ok_c, 'BAD': bad_c})}
+    assert rows['OK']['drawdown'] == pytest.approx(0.30, abs=1e-12)
+    assert rows['OK']['trend_ok'] is True and rows['OK']['eligible'] is True
+    assert rows['BAD']['drawdown'] == pytest.approx(0.3001, abs=1e-12)
+    assert rows['BAD']['return'] > 0 and rows['BAD']['slope'] > 0
+    assert rows['BAD']['trend_ok'] is False and rows['BAD']['eligible'] is False
 
 
-def test_udv_is_median_up_day_over_median_down_day_dollar_volume():
+def test_udv_values_and_none_on_missing_down_day():
     dvs = [6e8 if k % 2 == 0 else 2e8 for k in range(L)]
     dvs[0] = 1e12                                                   # median, not mean
-    dvs[L - 1] = 5e12                                               # the flat last step counts on neither side
+    dvs[L - 1] = 5e12                                               # flat last step ignored
     row = _score({'X': _zigzag()}, {'X': dvs})[0]
     assert row['udv'] == pytest.approx(3.0) and row['dollar_volume'] == pytest.approx(sum(dvs) / L)
     assert row['eligible'] and row['rank'] == 1
 
+    zero_down = [5e8 if k % 2 == 0 else 0.0 for k in range(L)]
+    low_udv = [99.0 if k % 2 == 0 else 100.0 for k in range(L)]
+    eq_udv = [100.0 if k % 2 == 0 else 100.0 for k in range(L)]
+    rows = {r['symbol']: r for r in _score({'P': _zigzag(), 'LO': _zigzag(), 'EQ': _zigzag()},
+                                           {'P': zero_down, 'LO': low_udv, 'EQ': eq_udv})}
+    assert rows['P']['udv'] is None
+    assert rows['LO']['udv'] == pytest.approx(0.99)
+    assert rows['EQ']['udv'] == pytest.approx(1.0)
+    assert rows['P']['score'] == rows['LO']['score'] == rows['EQ']['score'] == 100.0  # udv doesn't alter m2_ens
+    json.dumps(list(rows.values()), allow_nan=False)
 
-def test_udv_without_a_priced_down_day_is_none_and_tops_the_udv_percentile():
-    zero_down = [5e8 if k % 2 == 0 else 0.0 for k in range(L)]      # every down day traded zero dollars
-    finite = [1e12 if k % 2 == 0 else 1.0 for k in range(L)]
-    rows = {r['symbol']: r for r in _score({'P': _zigzag(), 'Q': _zigzag()}, {'P': zero_down, 'Q': finite})}
-    assert rows['P']['udv'] is None and rows['Q']['udv'] == pytest.approx(1e12)
-    # identical closes tie on the other four dimensions; None ranks above any finite UDV
-    assert rows['P']['score'] == 100.0 and rows['Q']['score'] == 100.0 - 25 * 0.5
-    mono = _score({'M': _path(100, 120)})[0]
-    assert mono['udv'] is None and mono['eligible'] is True        # no down day at all
-    json.dumps(list(rows.values()), allow_nan=False)                # never Infinity in the JSON
 
-
-def test_u70_needs_a_strict_majority_of_days_in_the_daily_top(monkeypatch):
+def test_u70_and_trend_ok_are_independent(monkeypatch):
     monkeypatch.setattr(mb, 'TOP_VOLUME_RANK', 1)
     closes = {'A': _path(100, 120), 'B': _path(100, 130)}
 
@@ -102,25 +173,28 @@ def test_u70_needs_a_strict_majority_of_days_in_the_daily_top(monkeypatch):
         return {r['symbol']: r for r in mb.score_window(closes, vols)}
     r36 = rows(36)
     assert [(r36[s]['top100_days'], r36[s]['in_u70']) for s in 'AB'] == [(36, True), (34, False)]
+    assert r36['B']['trend_ok'] is True                             # trend_ok independent of in_u70
     assert r36['B']['eligible'] is False and r36['B']['rank'] is None and r36['B']['score'] == 0.0
     assert r36['A']['rank'] == 1
-    r34 = rows(34)                                                  # 34 / 36: B now holds the majority
+    r34 = rows(34)
     assert (r34['A']['top100_days'], r34['A']['in_u70'], r34['B']['in_u70']) == (34, False, True)
-    tie = rows(0, a_low=1.0)                                        # equal dollar volume: the symbol breaks the tie
+    tie = rows(0, a_low=1.0)
     assert (tie['A']['top100_days'], tie['B']['top100_days']) == (L, 0)
 
 
 def test_the_daily_top_is_one_hundred_names():
     names = [f'S{i:03d}' for i in range(101)]
-    vols = {s: _flat(1e9 - i) for i, s in enumerate(names)}        # S100 trades least on every day
+    vols = {s: _flat(1e9 - i) for i, s in enumerate(names)}
     rows = {r['symbol']: r for r in mb.score_window({s: _path(100, 120) for s in names}, vols)}
     assert rows['S099']['top100_days'] == L and rows['S100']['top100_days'] == 0
-    assert rows['S100']['in_u70'] is False and sum(r['eligible'] for r in rows.values()) == 100
+    assert rows['S100']['in_u70'] is False and rows['S100']['trend_ok'] is True
+    assert sum(r['eligible'] for r in rows.values()) == 100
 
 
 def test_explicit_top100_days_override_the_local_count():
     row = mb.score_window({'A': _path(100, 120)}, {'A': _flat()}, top100_days={'A': 35})[0]
-    assert (row['top100_days'], row['in_u70'], row['eligible'], row['rank'], row['score']) == (35, False, False, None, 0.0)
+    assert (row['top100_days'], row['in_u70'], row['trend_ok'], row['eligible'], row['rank'], row['score']) == (
+        35, False, True, False, None, 0.0)
 
 
 @pytest.mark.parametrize('vols', [_flat(n=L - 1), [float('nan')] + _flat(n=L - 1), [-1.0] + _flat(n=L - 1)],
@@ -138,13 +212,116 @@ def _cut_board(u, e, unavailable_days=35):
 @pytest.mark.parametrize('u, e, cut', [(38, 36, 8), (40, 40, 8), (50, 5, 3), (10, 3, 2), (12, 11, 3),
                                        (1, 1, 1), (20, 0, 0), (0, 0, 0)])
 def test_board_top_cut_is_min_of_a_fifth_of_u_and_half_of_e(u, e, cut):
-    assert mb.board_top_cut(_cut_board(u, e)) == cut               # Z: 35 of 70 days, not in U70
+    assert mb.board_top_cut(_cut_board(u, e)) == cut
 
 
 def test_u70_counts_unavailable_members_from_their_days():
-    """Review P1: U70 is over the whole universe; an unscorable member on 36+ days counts (north star §4.4)."""
     assert mb.board_u70_count(_cut_board(10, 10)) == 10 and mb.board_top_cut(_cut_board(10, 10)) == 2
     assert mb.board_u70_count(_cut_board(10, 10, 36)) == 11 and mb.board_top_cut(_cut_board(10, 10, 36)) == 3
+
+
+# --- select_week state machine & validators --------------------------------------------------
+
+def _fake_board(rows, trend_ok=None, unavailable=None, u_days=None):
+    scored = []
+    for r in rows:
+        in_u70 = r.get('in_u70', True)
+        t_ok = r.get('trend_ok', True)
+        elig = in_u70 and t_ok
+        scored.append({
+            'symbol': r['symbol'],
+            'score': r.get('score', 0.0) if elig else 0.0,
+            'return': r.get('return', 0.15 if t_ok else -0.10),
+            'slope': r.get('slope', 0.002 if t_ok else -0.002),
+            'drawdown': r.get('drawdown', 0.05 if t_ok else 0.35),
+            'dollar_volume': 1e9,
+            'udv': r.get('udv', 1.2) if elig else None,
+            'm2': {'20': 1.0, '25': 1.0, '30': 1.0} if elig else None,
+            'top100_days': 70 if in_u70 else 10,
+            'in_u70': in_u70,
+            'trend_ok': t_ok,
+            'eligible': elig,
+            'rank': r.get('rank') if elig else None,
+        })
+    if trend_ok is None:
+        trend_ok = sorted(r['symbol'] for r in scored if r['trend_ok'])
+    return {
+        'days': L,
+        'window': ['2026-07-01', '2026-11-06'],
+        'scored': scored,
+        'unavailable': unavailable or {},
+        'unavailable_top100_days': u_days or {s: 0 for s in (unavailable or {})},
+        'trend_ok': sorted(trend_ok),
+        'adjustments': [],
+    }
+
+
+def test_select_week_all_transitions_and_priorities():
+    # 15 U70 + 15 E70 -> cut = min(ceil(15/5), ceil(15/2)) = min(3, 8) = 3.
+    rows = [
+        {'symbol': 'IGN1', 'score': 95.0, 'rank': 1, 'udv': 1.0},       # exact udv == 1.0 -> ignite
+        {'symbol': 'IGN2', 'score': 90.0, 'rank': 2, 'udv': None},      # udv is None -> ignite
+        {'symbol': 'LOWU', 'score': 85.0, 'rank': 3, 'udv': 0.99},      # udv < 1.0 -> NO ignite
+        {'symbol': 'OUTP', 'score': 80.0, 'rank': 4, 'udv': 2.0},       # rank > cut & not in pool
+        {'symbol': 'LK_E', 'score': 60.0, 'rank': 5, 'udv': 0.5},       # held, rank > cut, udv < 1 -> still LOCKED
+        {'symbol': 'BRK1', 'score': 0.0, 'trend_ok': False},            # held, in pool, trend broken -> trend_broken
+        {'symbol': 'DRP1', 'score': 0.0, 'trend_ok': False},            # held, NOT in pool AND trend broken -> dropped_from_pool
+        {'symbol': 'LK_U', 'score': 0.0, 'in_u70': False, 'trend_ok': True, 'return': 0.22},  # held, out of U70, trend ok -> LOCKED
+    ] + [{'symbol': f'F{i:02d}', 'score': 50.0 - i, 'rank': 6 + i, 'udv': 1.5} for i in range(10)]
+    board = _fake_board(
+        rows,
+        trend_ok=sorted([r['symbol'] for r in rows if r.get('trend_ok', True)] + ['VMIS']),
+        unavailable={'VMIS': 'volume_missing', 'PGAP': 'price_gap'},
+        u_days={'VMIS': 69, 'PGAP': 0},
+    )
+    assert mb.board_top_cut(board) == 4                             # 15 scored in U70 + VMIS(69>=36) = 16 -> ceil(16/5)=4
+    # Re-check: OUTP has rank 4 (in top_cut!) and udv=2.0, NOT in pool -> must NOT ignite.
+    pool = ['IGN1', 'IGN2', 'LOWU', 'LK_E', 'BRK1', 'LK_U', 'VMIS', 'PGAP']
+    held_prev = {'LK_E': 2, 'LK_U': 3, 'VMIS': 4, 'BRK1': 5, 'DRP1': 6, 'PGAP': 7}
+    sel = mb.select_week(board, pool, held_prev)
+    assert sel['cut'] == 4 and sel['max_holdings'] == 10
+    assert sel['new_picks'] == ['IGN1', 'IGN2']
+    assert sel['locked_picks'] == [
+        {'symbol': 'LK_E', 'streak_weeks': 3},
+        {'symbol': 'LK_U', 'streak_weeks': 4},
+        {'symbol': 'VMIS', 'streak_weeks': 5},
+    ]
+    assert sel['exited_picks'] == [
+        {'symbol': 'BRK1', 'reason': 'trend_broken', 'streak_weeks': 5},
+        {'symbol': 'DRP1', 'reason': 'dropped_from_pool', 'streak_weeks': 6},
+        {'symbol': 'PGAP', 'reason': 'trend_broken', 'streak_weeks': 7},
+    ]
+    # Selected order: E70 descending score (IGN1 95, IGN2 90, LK_E 60), then non-E70 alphabetical (LK_U, VMIS).
+    assert [p['symbol'] for p in sel['selected_picks']] == ['IGN1', 'IGN2', 'LK_E', 'LK_U', 'VMIS']
+    by_s = {p['symbol']: p for p in sel['selected_picks']}
+    assert by_s['LK_U']['in_e70'] is False and by_s['LK_U']['rank'] is None and by_s['LK_U']['return'] == pytest.approx(0.22)
+    assert by_s['VMIS']['in_e70'] is False and by_s['VMIS']['rank'] is None and by_s['VMIS']['return'] is None
+
+
+def test_select_week_cap_10_evicts_non_e70_first_and_lowest_m2_ens():
+    # 55 E70 stocks -> cut = 11. 2 new ignitions + 10 locked (8 E70 + 2 non-E70) = 12 -> cap to 10.
+    e70 = [{'symbol': f'E{i:02d}', 'score': 100.0 - i, 'rank': i + 1, 'udv': 1.5} for i in range(55)]
+    non_e70 = [
+        {'symbol': 'N01', 'in_u70': False, 'trend_ok': True},
+        {'symbol': 'N02', 'in_u70': False, 'trend_ok': True},
+    ]
+    board = _fake_board(e70 + non_e70)
+    assert mb.board_top_cut(board) == 11
+    # New ignitions: E00 (100), E01 (99), E10 (90). Held: E02..E07 (6) + E20 (80), E21 (79) + N01, N02 (2) = 10 held.
+    # Total merged = 13 -> top 10 by cap_key: E00, E01, E02..E07, E10, E20 (10 stocks).
+    # Evicted: E21 (held -> cap_evicted), N01 (held -> cap_evicted), N02 (held -> cap_evicted).
+    pool = ['E00', 'E01', 'E10', 'E02', 'E03', 'E04', 'E05', 'E06', 'E07', 'E20', 'E21', 'N01', 'N02']
+    held_prev = {s: 3 for s in ['E02', 'E03', 'E04', 'E05', 'E06', 'E07', 'E20', 'E21', 'N01', 'N02']}
+    sel = mb.select_week(board, pool, held_prev)
+    assert len(sel['selected_picks']) == 10
+    assert [p['symbol'] for p in sel['selected_picks']] == [
+        'E00', 'E01', 'E02', 'E03', 'E04', 'E05', 'E06', 'E07', 'E10', 'E20']
+    assert sel['new_picks'] == ['E00', 'E01', 'E10']
+    assert sel['exited_picks'] == [
+        {'symbol': 'E21', 'reason': 'cap_evicted', 'streak_weeks': 3},
+        {'symbol': 'N01', 'reason': 'cap_evicted', 'streak_weeks': 3},
+        {'symbol': 'N02', 'reason': 'cap_evicted', 'streak_weeks': 3},
+    ]
 
 
 # --- payload ---------------------------------------------------------------------------------
@@ -157,31 +334,33 @@ SYMS = [f'S{i:02d}' for i in range(1, 11)]
 
 
 def _risers():
-    return {s: [(d, 100.0 + k * (i + 1)) for i, d in enumerate(CAL)] for k, s in enumerate(SYMS, 1)}
+    return {s: [(d, 100.0 * math.exp(0.002 * k * i)) for i, d in enumerate(CAL)] for k, s in enumerate(SYMS, 1)}
 
 
 def _vols(symbols, value=1e9):
     return lambda days: {s: {d: value for d in days} for s in symbols}
 
 
-def test_build_payload_windows_and_unavailable():
+def test_build_payload_windows_trend_ok_and_unavailable():
     closes = _risers()
-    closes['SHORT'] = closes['S01'][-20:]                           # not enough history
+    closes['SHORT'] = closes['S01'][-20:]                           # not enough history -> price_gap
     symbols = [*SYMS, 'SHORT']
     out = mb.build_payload(book=PriceBook(closes=closes, splits={}, calendar=CAL), daily_volumes=_vols(symbols),
                            symbols=symbols, as_of='2026-11-07', generated_at='2026-11-07T09:00:00Z')
-    assert list(out['boards']) == ['14w'] and out['scoring'] == 'udv1' and out['weights'] == mb.UDV_WEIGHTS
+    assert list(out['boards']) == ['14w'] and out['scoring'] == 'mom2' and out['schema_version'] == 2
+    assert 'weights' not in out
     b14 = out['boards']['14w']
     assert out['price_date'] == CAL[-1] and out['universe'] == {'count': 11, 'symbols': sorted(symbols)}
     assert b14['days'] == 70 and b14['window'] == [CAL[-71], CAL[-1]]
     assert b14['unavailable'] == {'SHORT': 'price_gap'} and len(b14['scored']) == 10
-    assert b14['unavailable_top100_days'] == {'SHORT': 70}          # per member, same keys as unavailable
+    assert b14['unavailable_top100_days'] == {'SHORT': 70}
+    assert b14['trend_ok'] == sorted(SYMS)                          # SHORT excluded from trend_ok
     assert len(_longs(b14['scored'])) == 10 and b14['adjustments'] == []
-    assert all(r['top100_days'] == 70 and r['in_u70'] is True for r in b14['scored'])
-    assert sorted([r['symbol'] for r in b14['scored']] + list(b14['unavailable'])) == sorted(symbols)   # everyone, once
-    assert not ({'valid', 'long_eligible', 'longs', 'u_count', 'e_count', 'top_n', 'cut'} & set(b14))   # no self-reported counts
-    json.dumps(out, allow_nan=False)                                # plain JSON types only
-    assert mb.check_header(out) == sorted(symbols) and mb.check_board(out) is b14   # the readers' checks
+    assert all(r['top100_days'] == 70 and r['in_u70'] is True and r['trend_ok'] is True for r in b14['scored'])
+    assert sorted([r['symbol'] for r in b14['scored']] + list(b14['unavailable'])) == sorted(symbols)
+    assert not ({'valid', 'long_eligible', 'longs', 'u_count', 'e_count', 'top_n', 'cut'} & set(b14))
+    json.dumps(out, allow_nan=False)
+    assert mb.check_header(out) == sorted(symbols) and mb.check_board(out) is b14
 
 
 def test_build_payload_volume_window_is_the_signal_window():
@@ -189,23 +368,25 @@ def test_build_payload_volume_window_is_the_signal_window():
     mb.build_payload(book=PriceBook(closes=_risers(), splits={}, calendar=CAL),
                      daily_volumes=lambda days: seen.append(list(days)) or _vols(SYMS)(days),
                      symbols=SYMS, as_of='2026-11-07', generated_at='x')
-    assert seen == [CAL[-70:]]                                      # the L days after the base close
+    assert seen == [CAL[-70:]]
 
 
-def test_build_payload_needs_volume_on_every_day():
+def test_build_payload_keeps_volume_missing_in_trend_ok():
     def volumes(days):
         out = _vols(SYMS)(days)
-        del out['S01'][days[5]]                                     # one missing day
+        del out['S01'][days[5]]                                     # one missing volume day
         return out
     out = mb.build_payload(book=PriceBook(closes=_risers(), splits={}, calendar=CAL), daily_volumes=volumes,
                            symbols=SYMS, as_of='2026-11-07', generated_at='x')
-    assert out['boards']['14w']['unavailable'] == {'S01': 'volume_missing'}
-    assert out['boards']['14w']['unavailable_top100_days'] == {'S01': 69}  # 69 days with volume, all in the top
-    assert 'S01' not in {r['symbol'] for r in out['boards']['14w']['scored']}
+    b14 = out['boards']['14w']
+    assert b14['unavailable'] == {'S01': 'volume_missing'}
+    assert b14['unavailable_top100_days'] == {'S01': 69}
+    assert 'S01' not in {r['symbol'] for r in b14['scored']}
+    assert 'S01' in b14['trend_ok']                                 # valid 71-day closes keep trend_ok!
+    assert mb.check_board(out) is b14
 
 
 def test_unscorable_members_still_compete_for_the_daily_top(monkeypatch):
-    """A price_gap member with raw volume takes its place in each day's top, as in the backtest."""
     monkeypatch.setattr(mb, 'TOP_VOLUME_RANK', 2)
     closes = _risers()
     closes['SHORT'] = closes['S01'][-20:]
@@ -220,12 +401,13 @@ def test_unscorable_members_still_compete_for_the_daily_top(monkeypatch):
     assert out['boards']['14w']['unavailable'] == {'SHORT': 'price_gap'}
     assert out['boards']['14w']['unavailable_top100_days'] == {'SHORT': 70}
     assert (rows['S01']['top100_days'], rows['S02']['top100_days']) == (70, 0)
-    assert mb.board_u70_count(out['boards']['14w']) == 2                   # S01 and SHORT
+    assert mb.board_u70_count(out['boards']['14w']) == 2
     assert [r['symbol'] for r in _longs(rows.values())] == ['S01']
+    assert rows['S02']['trend_ok'] is True and 'S02' in out['boards']['14w']['trend_ok']
 
 
 def test_build_payload_reports_split_adjustments():
-    split = [(d, 200.0 if i < 60 else 100.0 + (i - 60)) for i, d in enumerate(CAL)]    # 2:1 on CAL[60]
+    split = [(d, 200.0 if i < 60 else 100.0 + (i - 60)) for i, d in enumerate(CAL)]
     book = PriceBook(closes={'S': split, 'T': [(d, 50.0 + i) for i, d in enumerate(CAL)]},
                      splits={'S': [(CAL[60], 2.0)]}, calendar=CAL)
     out = mb.build_payload(book=book, daily_volumes=_vols(['S', 'T']), symbols=['S', 'T'],
@@ -249,13 +431,86 @@ def test_build_payload_fails_closed():
         mb.build_payload(book=book, daily_volumes=lambda days: {}, symbols=[], as_of='2026-11-07', generated_at='x')
 
 
+def test_validators_reject_tampering():
+    base = mb.build_payload(book=PriceBook(closes=_risers(), splits={}, calendar=CAL),
+                            daily_volumes=_vols(SYMS), symbols=SYMS,
+                            as_of='2026-11-07', generated_at='2026-11-07T09:00:00Z')
+    good = _attach_meta(base, SYMS[5:])
+    assert good['selection']['new_picks'] == ['S09', 'S10']
+    assert mb.check_header(good) == sorted(SYMS)
+    assert mb.check_board(good) is good['boards']['14w']
+    assert mb.check_pool_binding(good, as_of='2026-11-07', pool_symbols=SYMS[5:],
+                                 code_version='test-v1') is good['pool_binding']
+    assert mb.check_selection(good) is good['selection']
+
+    # NaN in m2 / score
+    bad_nan = copy.deepcopy(good)
+    bad_nan['boards']['14w']['scored'][0]['m2']['20'] = float('nan')
+    with pytest.raises(ValueError):
+        mb.check_board(bad_nan)
+
+    # Tampered score vs m2
+    bad_score = copy.deepcopy(good)
+    bad_score['boards']['14w']['scored'][0]['score'] = 99.0
+    with pytest.raises(ValueError, match='m2'):
+        mb.check_board(bad_score)
+
+    # Tampered trend_ok
+    bad_trend = copy.deepcopy(good)
+    bad_trend['boards']['14w']['trend_ok'].pop()
+    with pytest.raises(ValueError, match='trend_ok'):
+        mb.check_board(bad_trend)
+
+    # Wrong pool_binding (pool_symbols / code_version / scheme_id)
+    with pytest.raises(ValueError, match='pool_binding'):
+        mb.check_pool_binding(good, as_of='2026-11-07', pool_symbols=SYMS[6:], code_version='test-v1')
+    with pytest.raises(ValueError, match='pool_binding'):
+        mb.check_pool_binding(good, as_of='2026-11-07', pool_symbols=SYMS[5:], code_version='other-v')
+    bad_scheme = copy.deepcopy(good)
+    bad_scheme['pool_binding']['scheme_id'] = 'F1'
+    with pytest.raises(ValueError, match='pool_binding'):
+        mb.check_pool_binding(bad_scheme, as_of='2026-11-07', pool_symbols=SYMS[5:])
+
+    # Unauthorized new pick (rank > cut)
+    bad_new = _attach_meta(base, SYMS)
+    low_row = next(r for r in bad_new['boards']['14w']['scored'] if r['rank'] > bad_new['selection']['cut'])
+    bad_new['selection']['selected_picks'].append({
+        'symbol': low_row['symbol'], 'status': 'new', 'streak_weeks': 1, 'in_e70': True,
+        'rank': low_row['rank'], 'm2_ens': low_row['score'], 'return': low_row['return'], 'udv': low_row['udv'],
+    })
+    bad_new['selection']['new_picks'] = sorted([*bad_new['selection']['new_picks'], low_row['symbol']])
+    with pytest.raises(ValueError):
+        mb.check_selection(bad_new)
+
+    # More than 10 picks
+    bad_cap = copy.deepcopy(good)
+    bad_cap['selection']['selected_picks'] = bad_cap['selection']['selected_picks'] * 6
+    with pytest.raises(ValueError, match='max_holdings'):
+        mb.check_selection(bad_cap)
+
+    # Locked pick on cold-start week 1
+    bad_cold = _attach_meta(base, SYMS, held_prev={'S01': 1}, weeks=1, first_as_of='2026-11-07')
+    with pytest.raises(ValueError):
+        mb.check_selection(bad_cold)
+
+    # Same locked pick is valid when weeks == 2 and first_as_of == 7 days earlier
+    ok_w2 = _attach_meta(base, SYMS, held_prev={'S01': 1}, weeks=2, first_as_of='2026-10-31')
+    assert mb.check_selection(ok_w2) is ok_w2['selection']
+
+    # cap_evicted when len(selected_picks) < 10
+    bad_evict = copy.deepcopy(ok_w2)
+    bad_evict['selection']['exited_picks'] = [{'symbol': 'S02', 'reason': 'cap_evicted', 'streak_weeks': 1}]
+    with pytest.raises(ValueError):
+        mb.check_selection(bad_evict)
+
+
 def test_load_daily_dollar_volumes_reads_close_times_volume_per_day(tmp_path):
     from src.data.market_store import MarketStore
     days = CAL[-3:]
     path = seed_prices(seed_db(tmp_path / 'market.db'), {
         'A': [(days[0], 10.0, 100), (days[1], 11.0, 0), (days[2], 12.0, 50)],
-        'B': [(days[0], 5.0, 10), (days[2], 6.0, 10)],              # a missing day stays missing
-        'C': [(CAL[0], 1.0, 1)],                                    # outside the days
+        'B': [(days[0], 5.0, 10), (days[2], 6.0, 10)],
+        'C': [(CAL[0], 1.0, 1)],
     })
     market = MarketStore(db_path=path, read_only=True)
     try:
