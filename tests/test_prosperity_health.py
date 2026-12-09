@@ -744,3 +744,44 @@ def test_load_pool_liquidity_once_per_board_date_and_none_on_failure(tmp_path, m
     out = health.load_pool_liquidity(object(), views)
     assert out == {'d1': {'A': 31, 'B': 32, 'X': 33}, 'bad': None}
     assert calls == [(('A', 'B', 'X'), 'd1'), (('A', 'B', 'X'), 'bad')]
+
+
+def test_price_book_load_as_of_truncates_prices_splits_and_calendar(tmp_path):
+    """PIT as_of hides future prices, calendar days and later-dated split records (APH 2026-08-29 case)."""
+    from backtest.research.prosperity_health import PriceBook
+    from src.data.market_store import MarketStore
+    from tests.prosperity_fixtures import seed_prices
+
+    as_of = CAL[251]
+    future_split_day = CAL[254]   # 3 trading days (~5 calendar days) after as_of, within SPLIT_SEARCH_DAYS of CAL[250]
+    path = seed_prices(tmp_path / 'market.db', {
+        'SPY': [(d, 400.0, 10**6) for d in CAL],
+        'APH': [(d, 100.0 if k < 250 else 50.0, 1000) for k, d in enumerate(CAL)],
+    })
+    w = MarketStore(db_path=path)
+    conn = w._get_conn()
+    conn.execute(
+        "INSERT INTO fmp_stock_splits (symbol, date, numerator, denominator, split_type, source, fetched_at) "
+        "VALUES ('APH', ?, 2, 1, 'split', 'test', 't')",
+        (future_split_day,),
+    )
+    conn.commit()
+    w.close()
+
+    market = MarketStore(db_path=path, read_only=True)
+    try:
+        pit = PriceBook.load(market, ['APH'], as_of=as_of)
+        full = PriceBook.load(market, ['APH'])
+        with pytest.raises(ValueError, match='invalid date'):
+            PriceBook.load(market, ['APH'], as_of='20260829')
+    finally:
+        market.close()
+
+    assert pit.calendar[-1] == as_of
+    assert pit.last_date('APH') == as_of
+    assert pit.adjustments == ()
+    assert pit.window_closes('APH', 240, 251) == (None, 'split_suspect')
+
+    assert full.calendar[-1] == CAL[-1]
+    assert full.adjustments == (('APH', CAL[250], 2.0),)
+    assert full.window_closes('APH', 240, 251)[1] == 'ok'

@@ -122,17 +122,22 @@ class ProsperityStore:
         with self._transaction():
             return self._read(key)
 
-    def list_boards(self, *, scheme_hash, code_version, board_type, through=None):
+    def list_boards(self, *, scheme_hash, code_version, board_type, through=None, mode=None):
         require(bool(scheme_hash) and bool(code_version), 'empty_version')
         require(board_type in ('weekly', 'quarter_final'), 'invalid_board_type')
         if through is not None:
             day(through)
+        if mode is not None:
+            require(mode in ('live', 'replay'), 'invalid_mode')
         with self._transaction():
             query = 'SELECT as_of FROM board WHERE scheme_hash=? AND code_version=? AND board_type=?'
             args = [scheme_hash, code_version, board_type]
             if through is not None:
                 query += ' AND as_of<=?'
                 args.append(through)
+            if mode is not None:
+                query += ' AND mode=?'
+                args.append(mode)
             return tuple(BoardKey(board_type, r[0], scheme_hash, code_version)
                          for r in self._conn.execute(query + ' ORDER BY as_of', args))
 

@@ -18,8 +18,8 @@ from scipy.stats import spearmanr
 from scipy.stats import t as t_dist
 
 from backtest.pipeline.primitives.evaluation import newey_west_tstat
-from src.data.prosperity_pool import (CALENDAR_SYMBOL, LIQUIDITY_MIN_TOP_DAYS, liquidity_top_days,
-                                      load_calendar, tier_cut)
+from src.data.prosperity_pool import (CALENDAR_SYMBOL, LIQUIDITY_MIN_TOP_DAYS, _day,
+                                      liquidity_top_days, load_calendar, tier_cut)
 from terminal.financial_history import detect_split_like_jumps
 
 TOP_N = 40
@@ -155,22 +155,33 @@ class PriceBook:
         self.split_events = tuple(sorted(events))
 
     @classmethod
-    def load(cls, market, symbols: Iterable[str]) -> 'PriceBook':
+    def load(cls, market, symbols: Iterable[str], as_of: Optional[str] = None) -> 'PriceBook':
+        if as_of is not None:
+            _day(as_of)
         names = sorted(set(symbols))
         conn = market._get_conn()
         calendar = load_calendar(market)
+        if as_of is not None:
+            calendar = [d for d in calendar if d <= as_of]
         closes: Dict[str, List[Tuple[str, float]]] = {}
         splits: Dict[str, List[Tuple[str, float]]] = {}
         for i in range(0, len(names), _QUERY_BATCH):
             batch = names[i:i + _QUERY_BATCH]
             marks = ','.join('?' for _ in batch)
-            for s, d, c in conn.execute(
-                    f'SELECT symbol, date, close FROM daily_price WHERE symbol IN ({marks}) AND close > 0',
-                    batch):
+            if as_of is None:
+                price_sql = f'SELECT symbol, date, close FROM daily_price WHERE symbol IN ({marks}) AND close > 0'
+                split_sql = (f'SELECT symbol, date, numerator, denominator FROM fmp_stock_splits '
+                             f'WHERE symbol IN ({marks})')
+                params = batch
+            else:
+                price_sql = (f'SELECT symbol, date, close FROM daily_price '
+                             f'WHERE symbol IN ({marks}) AND close > 0 AND date <= ?')
+                split_sql = (f'SELECT symbol, date, numerator, denominator FROM fmp_stock_splits '
+                             f'WHERE symbol IN ({marks}) AND date <= ?')
+                params = batch + [as_of]
+            for s, d, c in conn.execute(price_sql, params):
                 closes.setdefault(s, []).append((d, c))
-            for s, d, num, den in conn.execute(
-                    f'SELECT symbol, date, numerator, denominator FROM fmp_stock_splits '
-                    f'WHERE symbol IN ({marks})', batch):
+            for s, d, num, den in conn.execute(split_sql, params):
                 splits.setdefault(s, []).append((d, num / den))
 
         def _mcap(sym: str, day: str) -> Optional[float]:

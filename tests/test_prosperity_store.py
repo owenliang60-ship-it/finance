@@ -577,3 +577,21 @@ def test_corrupt_freeze_time_is_an_error_not_a_cold_start(tmp_path, frozen_at):
         with pytest.raises(ValueError):
             store.get_frozen_params(scheme_hash=key.scheme_hash, code_version=key.code_version,
                                     as_of='2026-09-26', effective_at='2026-09-26T08:35:00Z')
+
+
+def test_list_boards_filters_by_mode_and_rejects_invalid_mode(tmp_path):
+    live1 = storage_batch(as_of='2026-09-26')[0]
+    replay_base = storage_batch(as_of='2026-10-03')[0]
+    replay = replace(replay_base, meta=replace(replay_base.meta, mode='replay'))
+    live2 = storage_batch(as_of='2026-10-10')[0]
+    with ProsperityStore(tmp_path / 'mode.db', read_only=False) as store:
+        k_live1 = store.save_batch([live1])[0]
+        k_replay = store.save_batch([replay])[0]
+        k_live2 = store.save_batch([live2])[0]
+        kwargs = dict(scheme_hash=k_live1.scheme_hash, code_version=k_live1.code_version, board_type='weekly')
+        assert store.list_boards(**kwargs) == (k_live1, k_replay, k_live2)
+        assert store.list_boards(**kwargs, mode='live') == (k_live1, k_live2)
+        assert store.list_boards(**kwargs, mode='replay') == (k_replay,)
+        assert store.list_boards(**kwargs, through='2026-10-03', mode='live') == (k_live1,)
+        with pytest.raises(ValueError, match='invalid_mode'):
+            store.list_boards(**kwargs, mode='backfill')
