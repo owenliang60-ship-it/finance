@@ -539,7 +539,7 @@ def dbs(tmp_path):
         batch = storage_batch(as_of=WEEK, count=20)
         store.save_batch(batch)
     members = sorted(batch[0].meta.members)
-    return db, seed_market(tmp_path / 'market.db', members, '2026-10-02'), members
+    return db, seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120), members
 
 
 def _cli(db, market, out, as_of=WEEK):
@@ -556,11 +556,123 @@ def test_cli_writes_the_payload_for_the_board_members(dbs, tmp_path):
     payload = json.loads(out.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
     assert payload['as_of'] == WEEK and payload['price_date'] == '2026-10-02'
     assert mb.check_header(payload) == members and mb.check_board(payload) is payload['boards']['14w']
+    assert mb.check_selection(payload) is payload['selection']
     assert payload['universe']['symbols'] == members
+    assert payload['chain'] == {'weeks': 1, 'first_as_of': WEEK}
+    assert payload['pool_binding']['scheme_id'] == POOL_SCHEME_ID
+    assert payload['pool_binding']['code_version'] == 'test-v1'
     assert len(payload['boards']['14w']['scored']) == len(members) and not payload['boards']['14w']['unavailable']
-    assert payload['scoring'] == 'udv1' and all(r['in_u70'] and r['top100_days'] == 70 and r['eligible']
-                                                for r in payload['boards']['14w']['scored'])
+    assert payload['scoring'] == 'mom2' and payload['schema_version'] == 2
+    assert all(r['in_u70'] and r['top100_days'] == 70 and r['eligible'] for r in payload['boards']['14w']['scored'])
+    assert payload['selection']['locked_picks'] == [] and payload['selection']['exited_picks'] == []
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.momentum')] == []     # no temp left
+
+
+def test_cli_ignores_replay_boards_and_rejects_chain_gap(tmp_path):
+    from dataclasses import replace as dc_replace
+    db = tmp_path / 'prosperity.db'
+    b1 = storage_batch(as_of='2026-09-26', count=20)
+    b2 = storage_batch(as_of='2026-10-03', count=20)
+    replay_old = tuple(dc_replace(b, meta=dc_replace(b.meta, mode='replay'))
+                       for b in storage_batch(as_of='2026-09-12', count=20))
+    with ProsperityStore(db, read_only=False) as store:
+        store.save_batch(replay_old)
+        store.save_batch(b1)
+        store.save_batch(b2)
+    members = sorted(b2[0].meta.members)
+    market = seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120)
+    out = tmp_path / 'momentum.json'
+    done = _cli(db, market, out, as_of='2026-10-03')
+    assert done.returncode == 0, done.stderr
+    payload = json.loads(out.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
+    assert payload['chain'] == {'weeks': 2, 'first_as_of': '2026-09-26'}
+
+    # Now create a DB with a 14-day gap between live weekly boards -> must fail closed with rc=6.
+    gap_db = tmp_path / 'gap.db'
+    with ProsperityStore(gap_db, read_only=False) as store:
+        store.save_batch(storage_batch(as_of='2026-09-19', count=20))
+        store.save_batch(b2)
+    gap_out = tmp_path / 'gap.json'
+    bad = _cli(gap_db, market, gap_out, as_of='2026-10-03')
+    assert bad.returncode == 6 and 'momentum_chain_gap' in bad.stderr and not gap_out.exists()
+
+
+def test_cli_fails_closed_on_unreplayable_historical_pool(tmp_path):
+    db = tmp_path / 'prosperity.db'
+    bad_w1 = storage_batch(as_of='2026-09-26', count=12)           # 10/12 ranked = 0.833 < 0.90 coverage floor
+    ok_w2 = storage_batch(as_of='2026-10-03', count=20)
+    with ProsperityStore(db, read_only=False) as store:
+        store.save_batch(bad_w1)
+        store.save_batch(ok_w2)
+    members = sorted(ok_w2[0].meta.members)
+    market = seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120)
+    out = tmp_path / 'momentum.json'
+    done = _cli(db, market, out, as_of='2026-10-03')
+    assert done.returncode == 6 and 'momentum_pool_unreplayable' in done.stderr and not out.exists()
+
+
+def test_cli_three_week_chain_folds_streaks_and_exits(tmp_path):
+    w1, w2, w3 = '2026-09-19', '2026-09-26', '2026-10-03'
+    b1 = storage_batch(as_of=w1, count=20)
+    b2 = storage_batch(as_of=w2, count=20)
+    b3 = storage_batch(as_of=w3, count=20)
+    db = tmp_path / 'prosperity.db'
+    with ProsperityStore(db, read_only=False) as store:
+        store.save_batch(b1)
+        store.save_batch(b2)
+        store.save_batch(b3)
+    f2_b1 = next(b for b in b1 if b.board.scheme_id == POOL_SCHEME_ID)
+    members = sorted(f2_b1.meta.members)
+    ranked_f2 = sorted((r for r in f2_b1.board.rows if r.status == 'ranked' and r.grade in ('STRICT', 'FULL')),
+                       key=lambda r: r.rank)
+    pool_top = [r.symbol for r in ranked_f2[:2]]                    # top 2 F2 pool members
+    assert len(pool_top) == 2
+    keep_sym, crash_sym = pool_top[0], pool_top[1]
+
+    cal = weekdays('2026-10-02', 120)
+    # Give pool_top the fastest smooth exponential rise through W2; crash `crash_sym` by 45% in W3.
+    rows = {'SPY': [(d, 400.0 + k * 0.1, 10**7) for k, d in enumerate(cal)]}
+    for idx, sym in enumerate(members):
+        if sym == keep_sym:
+            rate = 0.009
+        elif sym == crash_sym:
+            rate = 0.0085
+        else:
+            rate = 0.001 + 0.0001 * idx
+        pts = []
+        for k, d in enumerate(cal):
+            px = 100.0 * math.exp(rate * k)
+            if sym == crash_sym and d > '2026-09-26':
+                px = 100.0 * math.exp(rate * (k - 5)) * 0.55        # > 30% drawdown in W3 -> trend_broken
+            pts.append((d, px, 10**7))
+        rows[sym] = pts
+    market = seed_prices(seed_db(tmp_path / 'market.db'), rows)
+
+    out1, out2, out3 = tmp_path / 'm1.json', tmp_path / 'm2.json', tmp_path / 'm3.json'
+    for w, out in ((w1, out1), (w2, out2), (w3, out3)):
+        done = _cli(db, market, out, as_of=w)
+        assert done.returncode == 0, done.stderr
+
+    p1 = json.loads(out1.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
+    p2 = json.loads(out2.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
+    p3 = json.loads(out3.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
+    for p in (p1, p2, p3):
+        mb.check_header(p)
+        mb.check_board(p)
+        mb.check_selection(p)
+
+    assert p1['chain'] == {'weeks': 1, 'first_as_of': w1}
+    assert set(pool_top) <= set(p1['selection']['new_picks'])
+    assert p1['selection']['locked_picks'] == [] and p1['selection']['exited_picks'] == []
+
+    assert p2['chain'] == {'weeks': 2, 'first_as_of': w1}
+    locked2 = {x['symbol']: x['streak_weeks'] for x in p2['selection']['locked_picks']}
+    assert locked2[keep_sym] == 2 and locked2[crash_sym] == 2
+
+    assert p3['chain'] == {'weeks': 3, 'first_as_of': w1}
+    locked3 = {x['symbol']: x['streak_weeks'] for x in p3['selection']['locked_picks']}
+    assert locked3[keep_sym] == 3 and crash_sym not in locked3
+    assert {'symbol': crash_sym, 'reason': 'trend_broken', 'streak_weeks': 2} in p3['selection']['exited_picks']
 
 
 def test_cli_fails_closed(dbs, tmp_path):
