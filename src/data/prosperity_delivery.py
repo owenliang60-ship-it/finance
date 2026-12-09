@@ -350,7 +350,7 @@ def snapshot(src: Path, dst: Path) -> Path:
 
 
 def _load_board(snap: Path, as_of: str, code_version: str):
-    """This week's F1 live board and the latest F1 quarter-final as_of."""
+    """This week's primary-scheme (F2) live board and the latest quarter-final as_of."""
     h = scheme_hash(SCHEMES[POOL_SCHEME_ID])
     with ProsperityStore(snap, read_only=True) as store:
         stored = store.get_board(BoardKey('weekly', as_of, h, code_version))
@@ -430,7 +430,7 @@ def _claim(delivery_dir: Path) -> None:
 def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, pool_path: Path,
                  delivery_dir: Path, now: Callable[[], datetime],
                  send_document=None, send_message=None, run=subprocess.run) -> DeliveryOutcome:
-    """Send this week's web page, pool changes, (when a newer freeze exists) the F1 health report,
+    """Send this week's web page, pool changes, (when a newer freeze exists) the F2 health report,
     the M16 momentum board and the prosperity-momentum picks.
 
     The items are independent: each failure is collected and the others still run

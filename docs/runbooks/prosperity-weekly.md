@@ -322,7 +322,7 @@ CLI 退出码：0 已写出；4 `--out` 无效（是目录、父目录不存在�
 | 与原榜不符 | `prosperity_pool_board_mismatch` | 晨报 JSON `market_signals.prosperity_compass` 里的 `binding_note` |
 | 景气库不可读 | `prosperity_db_unavailable` | 库文件与 `-wal`/`-shm` 权限；`error` 字段 |
 | 动量榜尚未生成 | `prosperity_momentum_missing` | 本周 `out/<周六>/` 下没有动量 JSON：查周六投递 `delivery.error` 是否以 `momentum:` 开头（上节排查表），或 `out/` 已被清理 |
-| 动量榜数据异常 | `prosperity_momentum_invalid` | JSON 损坏、`scoring != 'udv1'`（如过渡期旧 `v4` 文件）或结构不符（窗口、交易日数、价格日期、资格推导、名次、覆盖率等）；晨报 JSON `prosperity_compass.momentum.error` |
+| 动量榜数据异常 | `prosperity_momentum_invalid` | JSON 损坏、`scoring != 'mom2'`（如过渡期旧 `udv1` 文件）或结构不符（窗口、交易日数、价格日期、资格推导、名次、覆盖率、`selection` 自洽等）；晨报 JSON `prosperity_compass.momentum.error` |
 | 动量榜与景气池不符 | `prosperity_momentum_pool_mismatch` | JSON 的 `as_of` 或主池与池文件不同：多为池文件与动量榜不是同一次周更写出的 |
 | EMA30 价格覆盖不足 / 当前市值数据不足 | 同名 | P2-16 起 0d 不再触发这两个门（只对入选行计算、按行显示）；仍出现说明晨报跑的是旧代码或读了旧 JSON，先查部署版本 |
 | 计算异常 / 显示异常 | `prosperity_compass_error` / 显示层 | 晨报日志 `prosperity compass unavailable` / `display failed` |
@@ -338,4 +338,4 @@ python scripts/momentum_board.py --db data/prosperity.db --market-db data/market
 
 只写 JSON，不补发私聊；私聊要补发时按上节重跑投递。
 
-精选池 0 只（池合格为零，或池内没有一只进当周切点 `board_top_cut`）照常显示空表，不算不可用。本地没有池文件，本地跑晨报会显示"景气池尚未生成"。
+精选池 0 只（池合格为零，或当周 `selection.selected_picks` 无新进点火且无锁仓续持）照常显示空表，不算不可用。本地没有池文件，本地跑晨报会显示"景气池尚未生成"。
