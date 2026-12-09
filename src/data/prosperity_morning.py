@@ -1,10 +1,9 @@
-"""Morning section 0d: the prosperity pool bound to its source board, and its weekly momentum picks.
+"""Morning section 0d: the prosperity pool bound to its source board, and its weekly mom2 picks.
 
-Plans: docs/plans/2026-11-03-prosperity-m14-morning.md (pool binding) and
-docs/plans/2026-11-19-morning-0d-prosperity-momentum.md (景气动量精选池 = pool ∩ the M16 14-week
-momentum top board_top_cut, Boss 2026-11-26; read from the Saturday delivery output). Read-only on prosperity.db and on the
-delivery files. Not part of the engine code_version. The caller (scripts/morning_report.py) wraps
-every use in try/except, so a failure here only marks the 0d section unavailable.
+Plans: docs/plans/2026-11-03-prosperity-m14-morning.md (pool binding),
+docs/plans/2026-12-08-prosperity-m16-momentum-no2-frozen-spec.md and
+docs/plans/2026-12-09-prosperity-m16-momentum-no2-impl.md (authoritative mom2 selection).
+Read-only on prosperity.db and on the delivery files. Not part of the engine code_version.
 """
 from __future__ import annotations
 
@@ -13,9 +12,10 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Optional
+from typing import Optional, Tuple
 
-from backtest.research.momentum_board import check_board, check_header, reject_non_finite
+from backtest.research.momentum_board import (check_board, check_header, check_pool_binding,
+                                              check_selection, reject_non_finite)
 from config.settings import DATA_DIR
 from src.data.prosperity_pool import POOL_PATH, POOL_SCHEME_ID, _day, _universe, load_prosperity_pool
 from src.data.prosperity_storage import BoardKey
@@ -60,14 +60,14 @@ def load_bound_prosperity_pool(pool_path=POOL_PATH, db_path=PROSPERITY_DB_PATH, 
     return pool
 
 
-# --- weekly M16 momentum picks (景气精选池 ∩ 14周动量榜前 board_top_cut) ---------------------------
+# --- weekly M16 mom2 authoritative selection picks -------------------------------------------
 
 class _MomentumPoolMismatch(ValueError):
-    """A well-formed momentum board for another week or another universe than the bound pool."""
+    """A well-formed momentum board for another week, universe or pool binding than the bound pool."""
 
 
 def _momentum_unavailable(reason: str, **extra) -> dict:
-    return {'available': False, 'reason': reason, 'picks': [], 'unscored': [], **extra}
+    return {'available': False, 'reason': reason, 'picks': [], 'exited': [], 'unscored': [], **extra}
 
 
 def momentum_board_path(as_of: str, delivery_dir=PROSPERITY_DELIVERY_DIR) -> Path:
@@ -83,23 +83,24 @@ def _symbol_list(values) -> list:
     return values
 
 
-def _pool_symbols(pool: dict) -> Optional[set]:
-    """Member symbols of a bound pool, or None when it lacks what the momentum binding needs."""
-    universe, members = pool.get('universe'), pool.get('members')
+def _pool_binding_inputs(pool: dict) -> Optional[Tuple[set, str]]:
+    """(member symbols, code_version) of a bound pool, or None when required binding fields are missing."""
+    universe, members, source = pool.get('universe'), pool.get('members'), pool.get('source')
     try:
         _day(pool.get('as_of'))
         if not isinstance(universe, dict) or 'count' not in universe or 'symbols_sha256' not in universe:
             return None
+        if not isinstance(source, dict) or not isinstance(source.get('code_version'), str) or not source['code_version']:
+            return None
         if not isinstance(members, list) or not all(isinstance(m, dict) for m in members):
             return None
-        return set(_symbol_list([m.get('symbol') for m in members]))
+        return set(_symbol_list([m.get('symbol') for m in members])), source['code_version']
     except ValueError:
         return None
 
 
-def _check_board(payload, as_of: str, pool_universe: dict, members: set) -> dict:
-    """The 14-week board of a payload bound to this pool, or ValueError / _MomentumPoolMismatch.
-    Board and row checks are the sender's own (momentum_board.check_board, review P2)."""
+def _check_board(payload, as_of: str, pool_universe: dict, members: set, code_version: str) -> Tuple[dict, dict]:
+    """Validate header, pool binding, 14w board and authoritative selection; raise _MomentumPoolMismatch or ValueError."""
     symbols = check_header(payload)
     if payload['as_of'] != as_of:
         raise _MomentumPoolMismatch('momentum board is for another week')
@@ -107,39 +108,58 @@ def _check_board(payload, as_of: str, pool_universe: dict, members: set) -> dict
     if (expected['count'] != pool_universe['count'] or expected['symbols_sha256'] != pool_universe['symbols_sha256']
             or not members <= set(symbols)):
         raise _MomentumPoolMismatch('momentum universe differs from the pool')
-    return check_board(payload)
+    if not isinstance(payload.get('pool_binding'), dict):
+        raise ValueError('momentum pool_binding missing')
+    try:
+        check_pool_binding(payload, as_of=as_of, pool_symbols=sorted(members), code_version=code_version)
+    except ValueError as exc:
+        raise _MomentumPoolMismatch(str(exc)) from exc
+    board = check_board(payload)
+    selection = check_selection(payload)
+    return board, selection
 
 
 def load_prosperity_momentum_picks(pool: dict, delivery_dir=PROSPERITY_DELIVERY_DIR) -> dict:
-    """This week's 景气动量精选池: bound-pool members in the M16 14-week momentum top board_top_cut, by rank.
+    """This week's authoritative mom2 selection (new + locked + exited) bound to the F2 pool.
 
-    Reads the JSON the Saturday delivery already wrote for the pool's own as_of (never an older
-    week). Fail-closed: anything that does not prove the board belongs to this pool and is
-    complete makes the picks unavailable. Zero picks is a valid result. Read-only.
+    Reads the JSON the Saturday delivery wrote for the pool's own as_of (never an older week).
+    Fail-closed on missing file, mismatch or tampering. Zero picks is a valid result. Read-only.
     """
-    from src.data.prosperity_delivery import MOMENTUM_WINDOW, _top_rows, board_top_cut
+    from src.data.prosperity_delivery import MOMENTUM_WINDOW
 
     if not isinstance(pool, dict) or not pool.get('available'):
         return _momentum_unavailable((pool.get('reason') if isinstance(pool, dict) else None)
                                      or 'prosperity_pool_invalid')
-    members = _pool_symbols(pool)
-    if members is None:
+    inputs = _pool_binding_inputs(pool)
+    if inputs is None:
         return _momentum_unavailable('prosperity_pool_invalid')
+    members, code_version = inputs
     as_of = pool['as_of']
     path = momentum_board_path(as_of, delivery_dir)
     if not path.is_file():
         return _momentum_unavailable('prosperity_momentum_missing')
     try:
         payload = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_non_finite)
-        board = _check_board(payload, as_of, pool['universe'], members)
+        board, selection = _check_board(payload, as_of, pool['universe'], members, code_version)
     except _MomentumPoolMismatch:
         return _momentum_unavailable('prosperity_momentum_pool_mismatch')
     except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, RecursionError,
             json.JSONDecodeError) as exc:
         return _momentum_unavailable('prosperity_momentum_invalid', error=type(exc).__name__)
-    picks = [{'symbol': r['symbol'], 'momentum_rank': r['rank'], 'momentum_score': r['score'],
-              'momentum_return': r['return']} for r in _top_rows(board) if r['symbol'] in members]
+    picks = [{
+        'symbol': p['symbol'],
+        'status': p['status'],
+        'streak_weeks': p['streak_weeks'],
+        'in_e70': p['in_e70'],
+        'momentum_rank': p['rank'],
+        'momentum_score': p['m2_ens'],
+        'momentum_return': p['return'],
+        'udv': p['udv'],
+    } for p in selection['selected_picks']]
+    exited = [{'symbol': e['symbol'], 'reason': e['reason'], 'streak_weeks': e['streak_weeks']}
+              for e in selection['exited_picks']]
     unscored = [{'symbol': s, 'reason': board['unavailable'][s]} for s in sorted(board['unavailable']) if s in members]
     return {'available': True, 'reason': None, 'as_of': as_of, 'price_date': payload['price_date'],
-            'window': MOMENTUM_WINDOW, 'days': MOMENTUM_WINDOW_DAYS, 'top_n': board_top_cut(board),
-            'picks': picks, 'unscored': unscored}
+            'window': MOMENTUM_WINDOW, 'days': MOMENTUM_WINDOW_DAYS, 'top_n': selection['cut'],
+            'chain_weeks': payload['chain']['weeks'],
+            'picks': picks, 'exited': exited, 'unscored': unscored}
