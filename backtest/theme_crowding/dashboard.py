@@ -585,6 +585,7 @@ let cmpMode = "raw_ref";
 let selectedSubKey = null;
 
 function scoreColor(val, stCode) {
+  if (stCode === "UNKNOWN" || !isFiniteNum(val)) return "#6B7280";
   if (stCode) {
     if (stCode === "CROWDED") return "#C81E1E";
     if (stCode === "WARM") return "#B45309";
@@ -792,11 +793,14 @@ function renderActionBanner() {
 
 function initStatic() {
   document.getElementById("hdrAsOf").textContent = DATA.as_of;
-  const b0 = DATA.baskets["SOX"];
-  document.getElementById("hdrSpan").textContent = `${b0.valid_start} ~ ${b0.valid_end} (${b0.n_valid_days}日)`;
+  const b0 = Object.values(DATA.baskets).find(b => b && b.valid_start && b.valid_end);
+  const spanStart = b0 ? b0.valid_start : DATA.calendar_start;
+  const spanEnd = b0 ? b0.valid_end : DATA.as_of;
+  const spanDays = b0 && isFiniteNum(b0.n_valid_days) ? ` (${b0.n_valid_days}日)` : "";
+  document.getElementById("hdrSpan").textContent = `${spanStart} ~ ${spanEnd}${spanDays}`;
   const ytdYear = DATA.as_of.slice(0, 4);
   document.getElementById("btnRangeYtd").textContent = `${ytdYear}年以来`;
-  document.getElementById("btnRangeFull").textContent = `全区间 (${b0.valid_start.slice(0, 7)}–${b0.valid_end.slice(0, 7)})`;
+  document.getElementById("btnRangeFull").textContent = `全区间 (${spanStart.slice(0, 7)}–${spanEnd.slice(0, 7)})`;
 
   const sumMap = {};
   DATA.equal_basket_regime_summary.forEach(r => { sumMap[r.code] = r; });
@@ -1175,7 +1179,7 @@ function renderTerminalTable() {
     </tr>
     <tr class="${selCls('s_val')}" data-sub="s_val">
       <td><strong>估值 (1/3)</strong></td>
-      <td>市销率倒数 TTM SP <span style="color:#15803D;font-weight:500;">${main ? "(500–1000 日窗)" : `(有界 ${L.val_window_days}日窗)`}</span></td>
+      <td>市销率倒数 TTM SP <span style="color:#15803D;font-weight:500;">${main ? "(500–1000 日窗)" : `(有界 ${fmtNum(L.val_window_days, 0)}日窗)`}</span></td>
       <td class="num mono">SP ${fmtNum(L.sp_pct, 2, "%")}${main ? "" : ` <span style="color:#8C939E;">(即 P/S ${fmtNum(L.ps_multiple, 2, "x")})</span>`}</td>
       <td class="num mono">${isFiniteNum(L.p_sp_crowd) ? "昂贵分位 " + fmtNum(L.p_sp_crowd, 1, "%") : "—"}</td>
       <td class="num mono ${scoreClass(L.s_val)}">${fmtNum(L.s_val, 2)} ${main ? "" : `<span style="color:#8C939E;">(${fmtNum(L.s_val_raw, 1)})</span>`}</td>
@@ -1203,9 +1207,11 @@ function renderBasketDetails() {
   const b = DATA.baskets[curBasket];
 
   const topList = b.constituents_top || [];
+  const bucketStats = b.bucket_stats || [];
+  const episodes = b.episodes_ge8 || [];
   if (DATA.partitions) {
     const main = b.kind === "main20";
-    document.getElementById("bucketCard").hidden = !b.bucket_stats;
+    document.getElementById("bucketCard").hidden = !bucketStats.length;
     document.getElementById("episodeCard").hidden = !b.episodes_ge8;
     document.getElementById("constDesc").hidden = main;
     document.getElementById("constWeightHead").textContent = main ? "最近调仓权重" : "市值权重";
@@ -1222,11 +1228,21 @@ function renderBasketDetails() {
       return;
     }
   }
-  document.getElementById("constTitle").textContent = `${b.name} — 成分股成交额与权重明细`;
-  document.getElementById("constCountBadge").textContent =
-    b.constituents_total_count > topList.length ? `前 ${topList.length} / 共 ${b.constituents_total_count} 只` : `共 ${b.constituents_total_count} 只`;
+  const hasValidEnd = Boolean(b.valid_end);
+  const isLagging = hasValidEnd && b.valid_end < DATA.as_of;
+  document.getElementById("constTitle").textContent = isLagging
+    ? `${b.name} — 成分股成交额与权重明细（截至 ${b.valid_end}）`
+    : `${b.name} — 成分股成交额与权重明细`;
+  const countText = b.constituents_total_count > topList.length
+    ? `前 ${topList.length} / 共 ${b.constituents_total_count} 只`
+    : `共 ${b.constituents_total_count || 0} 只`;
+  document.getElementById("constCountBadge").textContent = !hasValidEnd
+    ? "无有效数据"
+    : (isLagging ? `截至 ${b.valid_end} · ${countText}` : countText);
 
-  document.getElementById("constBody").innerHTML = topList.map(c => `
+  document.getElementById("constBody").innerHTML = (!hasValidEnd || !topList.length)
+    ? `<tr><td colspan="5" style="color:#8C939E;text-align:center;">无有效数据</td></tr>`
+    : topList.map(c => `
     <tr>
       <td class="mono"><strong>${escapeHtml(c.symbol)}</strong></td>
       <td style="color:var(--muted);">${escapeHtml(c.name)}</td>
@@ -1237,7 +1253,9 @@ function renderBasketDetails() {
   `).join("");
 
   document.getElementById("bucketCardTitle").textContent = `${b.name} — 分档后 60 日表现 (EMA3 序列)`;
-  document.getElementById("basketBucketBody").innerHTML = b.bucket_stats.map(st => {
+  document.getElementById("basketBucketBody").innerHTML = !bucketStats.length
+    ? `<tr><td colspan="6" style="color:#8C939E;text-align:center;">无有效数据</td></tr>`
+    : bucketStats.map(st => {
     if (!st.n_days) {
       return `<tr><td style="color:#8C939E;">${st.bucket}</td><td class="num mono" style="color:#8C939E;">0</td><td colspan="4" class="num" style="color:#8C939E;">未触发</td></tr>`;
     }
@@ -1254,12 +1272,12 @@ function renderBasketDetails() {
     </tr>`;
   }).join("");
 
-  document.getElementById("episodeCardTitle").textContent = `${b.name} — 迟滞偏热灯亮起事件 (${b.episodes_ge8.length} 轮)`;
+  document.getElementById("episodeCardTitle").textContent = `${b.name} — 迟滞偏热灯亮起事件 (${episodes.length} 轮)`;
   const eBody = document.getElementById("episodeBody");
-  if (!b.episodes_ge8.length) {
+  if (!episodes.length) {
     eBody.innerHTML = `<tr><td colspan="5" style="color:#8C939E;text-align:center;">样本期内未亮起偏热灯</td></tr>`;
   } else {
-    eBody.innerHTML = b.episodes_ge8.slice().reverse().map(ep => `<tr>
+    eBody.innerHTML = episodes.slice().reverse().map(ep => `<tr>
       <td class="mono">${ep.date}</td>
       <td class="num mono warn">${fmtNum(ep.score, 2)} <span style="color:#8C939E;">(${fmtNum(ep.raw_score, 1)})</span></td>
       <td class="num mono ${ep.fwd20_ret !== null ? (ep.fwd20_ret >= 0 ? 'pos' : 'neg') : ''}">${ep.fwd20_ret !== null ? fmtSigned(ep.fwd20_ret) : '未满20日'}</td>

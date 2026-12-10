@@ -263,7 +263,7 @@ def _display_main20(calendar, basket) -> dict:
 
 
 def build_weekly_payload(db_path: Path, prev_summary_loader=None) -> Tuple[dict, dict]:
-    payload, full = engine.compute_crowding_full(db_path, strict_pit_disclosures=False)
+    payload, full = engine.compute_crowding_full(db_path, strict_pit_disclosures=False, require_full=False)
     calendar = full["calendar"]
     as_of = calendar[-1]
     last_day = date.fromisoformat(as_of)

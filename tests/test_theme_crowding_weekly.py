@@ -397,3 +397,231 @@ assert.equal(elements.actionBanner.innerHTML, banner);
         ["node", str(harness), str(script), demo, single, empty], capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_benchmark_lagging_and_empty_baskets_degrade_to_unknown(monkeypatch, tmp_path):
+    import sqlite3
+
+    from tests.test_theme_crowding_full import _build_synthetic_market_db
+
+    db_path = tmp_path / "syn_market.db"
+    meta = _build_synthetic_market_db(db_path, n_days=740)
+    dates = meta["dates"]
+    as_of = dates[-1]
+    prev_day = dates[-2]
+
+    # Make XLF lag by 1 day (WBD is XLF's sole member; detach WBD from QQQ so only XLF lags)
+    # and SOX have zero valid days.
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM fmp_etf_holdings_snapshot WHERE basket = 'QQQ' AND symbol = 'WBD'")
+    conn.execute("DELETE FROM fmp_fund_disclosure_holdings WHERE basket_symbol = 'QQQ' AND symbol = 'WBD'")
+    conn.execute("DELETE FROM daily_price WHERE symbol = 'WBD' AND date = ?", (as_of,))
+    conn.execute("DELETE FROM historical_market_cap WHERE symbol = 'WBD' AND date = ?", (as_of,))
+    conn.execute("DELETE FROM fmp_etf_holdings_snapshot WHERE basket = 'SOX'")
+    conn.execute("DELETE FROM fmp_fund_disclosure_holdings WHERE basket_symbol = 'SOXX'")
+    conn.execute(
+        "INSERT INTO fmp_etf_holdings_snapshot VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("SOX", "2026-07-13", 0, "NO_DATA", "NO_DATA", "No Data", 100.0, 0.0, "2026-07-13", 1, "ok", None),
+    )
+    conn.commit()
+    conn.close()
+
+    # Default require_full=True must still fail loudly.
+    with pytest.raises(ValueError):
+        engine.compute_crowding_full(db_path, strict_pit_disclosures=False)
+
+    payload, full = engine.compute_crowding_full(
+        db_path, strict_pit_disclosures=False, require_full=False,
+    )
+    json.dumps(payload, allow_nan=False)
+
+    # SOX: zero valid days -> empty shell with UNKNOWN latest
+    sox = payload["baskets"]["SOX"]
+    assert sox["valid_start"] is None and sox["valid_end"] is None and sox["n_valid_days"] == 0
+    assert sox["bucket_stats"] == [] and sox["episodes_ge8"] == [] and sox["series"] == []
+    assert sox["constituents_top"] == [] and sox["constituents_total_count"] == 0
+    assert sox["latest"]["date"] == as_of
+    assert sox["latest"]["state_code"] == "UNKNOWN" and sox["latest"]["state_label"] == "UNKNOWN"
+    assert sox["latest"]["dual_action_is_alert"] is False and sox["latest"]["dual_action_is_new"] is False
+    for key in (
+        "crowding", "crowding_raw", "d_ret", "d_vol", "d_val",
+        "s_mom", "s_exvol", "s_dvshare", "s_turn", "s_val",
+        "dd_gate", "dd60_pct", "sp_pct", "s_como", "como20_corr",
+        "crowd_4d_hi", "val_window_days", "como_is_high",
+        "dual_action_code", "dual_action_label", "dual_action_tier", "dual_action_hint",
+    ):
+        assert sox["latest"][key] is None, f"SOX latest[{key}] should be None"
+    assert not full["baskets"]["SOX"]["valid"].any()
+    assert len(full["baskets"]["SOX"]["states"]) == len(dates)
+    assert full["baskets"]["SOX"]["states"][-1] == "UNKNOWN"
+
+    # XLF: valid up to prev_day, lagging on as_of -> historical retained, latest strictly UNKNOWN
+    xlf = payload["baskets"]["XLF"]
+    assert xlf["valid_end"] == prev_day and xlf["n_valid_days"] > 0 and len(xlf["series"]) > 0
+    assert xlf["latest"]["date"] == as_of
+    assert xlf["latest"]["state_code"] == "UNKNOWN" and xlf["latest"]["state_label"] == "UNKNOWN"
+    assert xlf["latest"]["dual_action_is_alert"] is False and xlf["latest"]["dual_action_is_new"] is False
+    for key in (
+        "crowding", "crowding_raw", "d_ret", "d_vol", "d_val",
+        "s_mom", "s_exvol", "s_dvshare", "s_turn", "s_val",
+        "dd_gate", "dd60_pct", "sp_pct", "s_como", "como20_corr",
+        "crowd_4d_hi", "val_window_days", "como_is_high",
+        "dual_action_code", "dual_action_label", "dual_action_tier", "dual_action_hint",
+    ):
+        assert xlf["latest"][key] is None, f"XLF latest[{key}] should be None"
+    assert full["baskets"]["XLF"]["valid"][-2] and not full["baskets"]["XLF"]["valid"][-1]
+
+    # equal_basket_regime_summary skips empty-bucket_stats SOX and remains valid JSON
+    summary_codes = {row["code"] for row in payload["equal_basket_regime_summary"]}
+    assert "SOX" not in summary_codes and "XLF" in summary_codes
+
+    # Verify build_weekly_payload degrades smoothly, counts unknown_asof=2, and keeps earlier week hit on XLF
+    real_full = engine.compute_crowding_full
+
+    def fake_compute_full(*args, **kwargs):
+        p, f = real_full(*args, **kwargs)
+        # Inject an earlier valid hit on prev_day (same week) for lagging XLF
+        f["baskets"]["XLF"]["states"][-2] = "CROWDED"
+        f["baskets"]["XLF"]["s_como"][-2] = 7.5
+        return p, f
+
+    monkeypatch.setattr(engine, "compute_crowding_full", fake_compute_full)
+    monkeypatch.setattr(weekly, "build_main20_weekly", lambda _: {
+        "calendar": list(dates), "baskets": {}, "admission": {},
+    })
+    w_payload, w_summary = weekly.build_weekly_payload(db_path)
+    json.dumps(w_payload, allow_nan=False)
+    json.dumps(w_summary, allow_nan=False)
+    assert w_summary["counts"]["unknown_asof"] == 2
+    assert w_summary["signals"]["SOX"]["cls"] is None
+    assert w_summary["signals"]["SOX"]["asof_valid"] is False
+    assert w_summary["signals"]["XLF"]["asof_valid"] is False
+    # If prev_day is in the same ISO week as as_of, the earlier hit is preserved
+    from datetime import date as _date
+    if _date.fromisoformat(prev_day).isocalendar()[:2] == _date.fromisoformat(as_of).isocalendar()[:2]:
+        assert w_summary["signals"]["XLF"]["cls"] == "HOT"
+        assert w_summary["signals"]["XLF"]["last_hit_day"] == prev_day
+        assert w_summary["signals"]["XLF"]["active_at_as_of"] is None
+
+
+def test_weekly_dashboard_handles_empty_sox_and_lagging_benchmark(tmp_path):
+    import shutil
+    import subprocess
+
+    from backtest.theme_crowding.dashboard import render_dashboard_html
+    from tests.test_theme_crowding import _make_sample_dashboard_payload
+
+    if shutil.which("node") is None:
+        pytest.skip("Node is required for the dashboard DOM test")
+
+    payload = _make_sample_dashboard_payload(include_como=True)
+    benchmark_codes = list(payload["baskets"])
+    as_of = payload["as_of"]
+
+    # Empty shell SOX (zero valid days)
+    sox_unknown = engine._unknown_latest(as_of)
+    payload["baskets"]["SOX"].update(
+        valid_start=None, valid_end=None, n_valid_days=0, n_members=0,
+        latest=sox_unknown, bucket_stats=[], episodes_ge8=[],
+        constituents_top=[], constituents_total_count=0, series=[],
+    )
+    payload["equal_basket_regime_summary"] = [
+        r for r in payload["equal_basket_regime_summary"] if r["code"] != "SOX"
+    ]
+
+    # Lagging XLF (has history up to earlier valid_end, latest UNKNOWN)
+    payload["baskets"]["XLF"]["valid_end"] = "2026-11-24"
+    payload["baskets"]["XLF"]["latest"] = engine._unknown_latest(as_of)
+
+    admit = dict.fromkeys(benchmark_codes, {"status": "NA"})
+    for code in weekly.MAIN_20_IDS:
+        payload["baskets"][code] = {
+            "name": code, "kind": "main20", "series": [],
+            "latest": {
+                "state_code": "UNKNOWN", "state_label": "UNKNOWN", "crowding": None,
+                "s_como": None, "n_active": 0, "rebalance_date": None,
+            },
+            "constituents_top": [],
+        }
+        admit[code] = {"status": "UNKNOWN", "quarter": "2026Q4", "n_elig": 0, "vol_252": None, "vol_threshold": None}
+
+    payload.update(
+        partitions=[
+            {"id": "MAIN_20", "label": "核心 20 桶", "codes": list(weekly.MAIN_20_IDS)},
+            {"id": "BENCHMARK_7", "label": "原 7 基准", "codes": benchmark_codes},
+        ],
+        admission=admit,
+        weekly={
+            "signals": {c: {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": None} for c in (*benchmark_codes, *weekly.MAIN_20_IDS)},
+            "counts": {"unknown_asof": 22, "unadmitted_triggered": 0},
+            "members": {c: {"n": 0} for c in weekly.MAIN_20_IDS},
+        },
+    )
+    html = render_dashboard_html(payload)
+    script = tmp_path / "weekly_unknown.js"
+    script.write_text(html.split("<script>", 1)[1].split("</script>", 1)[0], encoding="utf-8")
+    subprocess.run(["node", "--check", str(script)], check=True, capture_output=True)
+
+    harness = tmp_path / "clicks_unknown.js"
+    harness.write_text(r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const elements = {};
+const point = (...args) => assert(args.every(Number.isFinite), args);
+function getElementById(id) {
+  if (!elements[id]) {
+    elements[id] = {
+      innerHTML: '', textContent: '', style: {}, listeners: {}, offsetWidth: 100,
+      addEventListener(name, fn) { this.listeners[name] = fn; },
+      querySelectorAll(selector) {
+        if (selector !== '.strip-item') return [];
+        return Array.from(this.innerHTML.matchAll(/data-code="([^"]+)"/g), ([_, code]) => ({
+          getAttribute() { return code; },
+          addEventListener(name, fn) { elements['click:' + code] = fn; },
+        }));
+      },
+      getBoundingClientRect() { return { left: 0, width: 800, height: 340 }; },
+      getContext() {
+        const context = {
+          moveTo: point, lineTo: point, fillRect: point, arc: point,
+          fillText(label, ...coords) { point(...coords); assert.doesNotMatch(String(label), /NaN|Infinity/); },
+        };
+        return new Proxy(context, { get: (obj, key) => obj[key] || (() => {}) });
+      },
+    };
+  }
+  return elements[id];
+}
+const window = { scrollTo() {}, addEventListener() {} };
+const document = { getElementById, querySelectorAll() { return []; } };
+const ctx = vm.createContext({ document, window });
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
+
+// scoreColor must return neutral gray #6B7280 for UNKNOWN or non-finite val, never #15803D
+assert.equal(vm.runInContext("scoreColor(null, 'UNKNOWN')", ctx), '#6B7280');
+assert.equal(vm.runInContext("scoreColor(5.5, 'UNKNOWN')", ctx), '#6B7280');
+assert.equal(vm.runInContext("scoreColor(null, 'NEUTRAL')", ctx), '#6B7280');
+
+// Header span must not crash or contain 'null' when SOX has null valid_start/valid_end
+assert.doesNotMatch(elements.hdrSpan.textContent, /null|undefined/);
+assert.doesNotMatch(elements.btnRangeFull.textContent, /null|undefined/);
+
+// Click through all 27 baskets without any JS error
+const allCodes = Object.keys(elements).filter(k => k.startsWith('click:')).map(k => k.slice(6));
+assert.equal(allCodes.length, 27);
+for (const code of allCodes) {
+  elements['click:' + code]();
+}
+
+// Empty SOX constituent table shows 无有效数据, no 'null' in val_window_days
+elements['click:SOX']();
+assert.match(elements.constCountBadge.textContent + elements.constBody.innerHTML, /无有效数据/);
+assert.doesNotMatch(elements.termTableBody.innerHTML, /null日窗/);
+
+// Lagging XLF constituent table shows 截至 2026-11-24
+elements['click:XLF']();
+assert.match(elements.constTitle.textContent + elements.constCountBadge.textContent, /截至 2026-11-24/);
+""", encoding="utf-8")
+    result = subprocess.run(["node", str(harness), str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

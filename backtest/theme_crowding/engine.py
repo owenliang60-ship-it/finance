@@ -1295,6 +1295,138 @@ def snapshot_members_by_day(
     return mem_by_day, dvx_by_day
 
 
+def _unknown_latest(as_of: str) -> dict:
+    """Build a fail-closed UNKNOWN latest dict when as_of has no valid crowding observation."""
+    return {
+        "date": as_of,
+        "crowding": None,
+        "crowding_raw": None,
+        "crowd_v1": None,
+        "state_code": "UNKNOWN",
+        "state_label": "UNKNOWN",
+        "d_ret": None,
+        "d_vol": None,
+        "d_val": None,
+        "bias200_pct": None,
+        "p_bias200": None,
+        "s_mom_raw": None,
+        "s_mom": None,
+        "exvol20_pct": None,
+        "p_exvol_raw": None,
+        "dd60_pct": None,
+        "dd_gate": None,
+        "s_exvol_raw": None,
+        "s_exvol": None,
+        "dv5_usd_bn": None,
+        "dv5_share_pct": None,
+        "p_dvshare": None,
+        "s_dvshare_raw": None,
+        "s_dvshare": None,
+        "turn5_pct": None,
+        "p_turn": None,
+        "s_turn_raw": None,
+        "s_turn": None,
+        "sp_pct": None,
+        "ps_multiple": None,
+        "val_window_days": None,
+        "p_sp_raw_pctile": None,
+        "p_sp_crowd": None,
+        "s_val_raw": None,
+        "s_val": None,
+        "max_crowding_hist": None,
+        "max_crowding_date": None,
+        "como20_corr": None,
+        "como20_n_valid": None,
+        "como20_valid_days": None,
+        "p_como_raw": None,
+        "s_como_raw": None,
+        "s_como": None,
+        "como_is_high": None,
+        "s_como_gated_raw": None,
+        "s_como_gated": None,
+        "crowd_4d_hi": None,
+        "dual_action_code": None,
+        "dual_action_label": None,
+        "dual_action_tier": None,
+        "dual_action_is_alert": False,
+        "dual_action_is_new": False,
+        "dual_action_hint": None,
+    }
+
+
+def _empty_basket_shell(code: str, b: dict, calendar: Sequence[str]) -> Tuple[dict, dict]:
+    """Build empty-shell payload and full arrays when a basket has zero valid crowding days."""
+    n_days = len(calendar)
+    first_disclosure_date = b["snapshots"][0][0] if b.get("snapshots") else None
+    payload_b = {
+        "id": code,
+        "name": b["name"],
+        "kind": b["kind"],
+        "has_pre2026_pit_holdings": b["has_pre2026_pit_holdings"],
+        "weekly_pit_start": b["weekly_pit_start"],
+        "source_note": b["source_note"],
+        "n_members": 0,
+        "valid_start": None,
+        "valid_end": None,
+        "n_valid_days": 0,
+        "latest": _unknown_latest(calendar[-1]),
+        "bucket_stats": [],
+        "episodes_ge8": [],
+        "constituents_top": [],
+        "constituents_total_count": 0,
+        "series": [],
+    }
+    full_b = {
+        "id": code,
+        "name": b["name"],
+        "kind": b["kind"],
+        "has_pre2026_pit_holdings": b["has_pre2026_pit_holdings"],
+        "weekly_pit_start": b["weekly_pit_start"],
+        "first_disclosure_date": first_disclosure_date,
+        "first_i": None,
+        "last_i": None,
+        "valid": np.zeros(n_days, dtype=bool),
+        "b_ret": np.full(n_days, np.nan, dtype=float),
+        "b_on": np.full(n_days, np.nan, dtype=float),
+        "b_nav": np.full(n_days, np.nan, dtype=float),
+        "crowd": np.full(n_days, np.nan, dtype=float),
+        "crowd_raw": np.full(n_days, np.nan, dtype=float),
+        "crowd_v1": np.full(n_days, np.nan, dtype=float),
+        "d_ret": np.full(n_days, np.nan, dtype=float),
+        "d_vol": np.full(n_days, np.nan, dtype=float),
+        "d_val": np.full(n_days, np.nan, dtype=float),
+        "dd60": np.full(n_days, np.nan, dtype=float),
+        "dd_gate": np.full(n_days, np.nan, dtype=float),
+        "states": ["UNKNOWN"] * n_days,
+        "state_labels": ["UNKNOWN"] * n_days,
+        "hyst_entries": [],
+        "sub_raw": {
+            "mom": np.full(n_days, np.nan, dtype=float),
+            "exvol": np.full(n_days, np.nan, dtype=float),
+            "exvol_ug": np.full(n_days, np.nan, dtype=float),
+            "dvshare": np.full(n_days, np.nan, dtype=float),
+            "turn": np.full(n_days, np.nan, dtype=float),
+            "val": np.full(n_days, np.nan, dtype=float),
+            "val500": np.full(n_days, np.nan, dtype=float),
+        },
+        "sub_ema": {
+            "mom": np.full(n_days, np.nan, dtype=float),
+            "exvol": np.full(n_days, np.nan, dtype=float),
+            "dvshare": np.full(n_days, np.nan, dtype=float),
+            "turn": np.full(n_days, np.nan, dtype=float),
+            "val": np.full(n_days, np.nan, dtype=float),
+        },
+        "como20_corr": np.full(n_days, np.nan, dtype=float),
+        "como20_n_valid": np.zeros(n_days, dtype=int),
+        "s_como_raw": np.full(n_days, np.nan, dtype=float),
+        "s_como": np.full(n_days, np.nan, dtype=float),
+        "s_como_gated_raw": np.full(n_days, np.nan, dtype=float),
+        "s_como_gated": np.full(n_days, np.nan, dtype=float),
+        "crowd_4d_hi": np.full(n_days, np.nan, dtype=float),
+    }
+    return payload_b, full_b
+
+
 def compute_basket_series(
     shared: dict,
     code: str,
@@ -1750,61 +1882,64 @@ def compute_basket_series(
             }
         )
 
-    latest = {
-        "date": calendar[last_i],
-        "crowding": _safe_round(crowd[last_i], 2),
-        "crowding_raw": _safe_round(crowd_raw[last_i], 2),
-        "crowd_v1": None if np.isnan(crowd_v1[last_i]) else _safe_round(crowd_v1[last_i], 2),
-        "state_code": state_codes[last_i],
-        "state_label": state_labels[last_i],
-        "d_ret": _safe_round(d_ret[last_i], 2),
-        "d_vol": _safe_round(d_vol[last_i], 2),
-        "d_val": _safe_round(d_val[last_i], 2),
-        "bias200_pct": _safe_round(bias200[last_i] * 100, 2),
-        "p_bias200": _safe_round(p_bias200[last_i], 1),
-        "s_mom_raw": _safe_round(s_mom_raw[last_i], 2),
-        "s_mom": _safe_round(s_mom[last_i], 2),
-        "exvol20_pct": _safe_round(exvol20[last_i] * 100, 2),
-        "p_exvol_raw": _safe_round(p_exvol_raw[last_i], 1),
-        "dd60_pct": _safe_round(dd60[last_i] * 100, 1),
-        "dd_gate": _safe_round(dd_gate[last_i], 2),
-        "s_exvol_raw": _safe_round(s_exvol_raw[last_i], 2),
-        "s_exvol": _safe_round(s_exvol[last_i], 2),
-        "dv5_usd_bn": _safe_round(b_dv_5d[last_i] / 1e9, 2),
-        "dv5_share_pct": _safe_round(dv_share_5d[last_i] * 100, 2),
-        "p_dvshare": _safe_round(p_dvshare5[last_i], 1),
-        "s_dvshare_raw": _safe_round(s_dvshare_raw[last_i], 2),
-        "s_dvshare": _safe_round(s_dvshare[last_i], 2),
-        "turn5_pct": _safe_round(turnover_5d[last_i] * 100, 3),
-        "p_turn": _safe_round(p_turn5[last_i], 1),
-        "s_turn_raw": _safe_round(s_turn_raw[last_i], 2),
-        "s_turn": _safe_round(s_turn[last_i], 2),
-        "sp_pct": _safe_round(sp_series[last_i] * 100, 2),
-        "ps_multiple": _safe_round(1.0 / sp_series[last_i], 2) if sp_series[last_i] > 0 else None,
-        "val_window_days": int(val_win_used[last_i]),
-        "p_sp_raw_pctile": _safe_round(p_sp_raw[last_i], 1),
-        "p_sp_crowd": _safe_round(p_sp_crowd[last_i], 1),
-        "s_val_raw": _safe_round(s_val_raw[last_i], 2),
-        "s_val": _safe_round(s_val[last_i], 2),
-        "max_crowding_hist": _safe_round(float(np.nanmax(crowd)), 2),
-        "max_crowding_date": calendar[int(np.nanargmax(crowd))],
-        "como20_corr": _safe_round(como20_corr[last_i], 3),
-        "como20_n_valid": int(como20_n_valid[last_i]),
-        "como20_valid_days": como20_valid_corr_days,
-        "p_como_raw": _safe_round(p_como_raw[last_i], 1),
-        "s_como_raw": _safe_round(s_como_raw[last_i], 2),
-        "s_como": _safe_round(s_como[last_i], 2),
-        "como_is_high": None if np.isnan(s_como[last_i]) else bool(float(s_como[last_i]) >= COMO_HIGH_THRESH),
-        "s_como_gated_raw": _safe_round(s_como_gated_raw[last_i], 2),
-        "s_como_gated": _safe_round(s_como_gated[last_i], 2),
-        "crowd_4d_hi": _safe_round(crowd_4d_hi[last_i], 2),
-        "dual_action_code": dual_action["code"],
-        "dual_action_label": dual_action["label"],
-        "dual_action_tier": dual_action["tier"],
-        "dual_action_is_alert": bool(dual_action["is_alert"]),
-        "dual_action_is_new": bool(dual_action["is_new_trigger"]),
-        "dual_action_hint": dual_action["hint"],
-    }
+    if last_i != n_days - 1:
+        latest = _unknown_latest(calendar[-1])
+    else:
+        latest = {
+            "date": calendar[last_i],
+            "crowding": _safe_round(crowd[last_i], 2),
+            "crowding_raw": _safe_round(crowd_raw[last_i], 2),
+            "crowd_v1": None if np.isnan(crowd_v1[last_i]) else _safe_round(crowd_v1[last_i], 2),
+            "state_code": state_codes[last_i],
+            "state_label": state_labels[last_i],
+            "d_ret": _safe_round(d_ret[last_i], 2),
+            "d_vol": _safe_round(d_vol[last_i], 2),
+            "d_val": _safe_round(d_val[last_i], 2),
+            "bias200_pct": _safe_round(bias200[last_i] * 100, 2),
+            "p_bias200": _safe_round(p_bias200[last_i], 1),
+            "s_mom_raw": _safe_round(s_mom_raw[last_i], 2),
+            "s_mom": _safe_round(s_mom[last_i], 2),
+            "exvol20_pct": _safe_round(exvol20[last_i] * 100, 2),
+            "p_exvol_raw": _safe_round(p_exvol_raw[last_i], 1),
+            "dd60_pct": _safe_round(dd60[last_i] * 100, 1),
+            "dd_gate": _safe_round(dd_gate[last_i], 2),
+            "s_exvol_raw": _safe_round(s_exvol_raw[last_i], 2),
+            "s_exvol": _safe_round(s_exvol[last_i], 2),
+            "dv5_usd_bn": _safe_round(b_dv_5d[last_i] / 1e9, 2),
+            "dv5_share_pct": _safe_round(dv_share_5d[last_i] * 100, 2),
+            "p_dvshare": _safe_round(p_dvshare5[last_i], 1),
+            "s_dvshare_raw": _safe_round(s_dvshare_raw[last_i], 2),
+            "s_dvshare": _safe_round(s_dvshare[last_i], 2),
+            "turn5_pct": _safe_round(turnover_5d[last_i] * 100, 3),
+            "p_turn": _safe_round(p_turn5[last_i], 1),
+            "s_turn_raw": _safe_round(s_turn_raw[last_i], 2),
+            "s_turn": _safe_round(s_turn[last_i], 2),
+            "sp_pct": _safe_round(sp_series[last_i] * 100, 2),
+            "ps_multiple": _safe_round(1.0 / sp_series[last_i], 2) if sp_series[last_i] > 0 else None,
+            "val_window_days": int(val_win_used[last_i]),
+            "p_sp_raw_pctile": _safe_round(p_sp_raw[last_i], 1),
+            "p_sp_crowd": _safe_round(p_sp_crowd[last_i], 1),
+            "s_val_raw": _safe_round(s_val_raw[last_i], 2),
+            "s_val": _safe_round(s_val[last_i], 2),
+            "max_crowding_hist": _safe_round(float(np.nanmax(crowd)), 2),
+            "max_crowding_date": calendar[int(np.nanargmax(crowd))],
+            "como20_corr": _safe_round(como20_corr[last_i], 3),
+            "como20_n_valid": int(como20_n_valid[last_i]),
+            "como20_valid_days": como20_valid_corr_days,
+            "p_como_raw": _safe_round(p_como_raw[last_i], 1),
+            "s_como_raw": _safe_round(s_como_raw[last_i], 2),
+            "s_como": _safe_round(s_como[last_i], 2),
+            "como_is_high": None if np.isnan(s_como[last_i]) else bool(float(s_como[last_i]) >= COMO_HIGH_THRESH),
+            "s_como_gated_raw": _safe_round(s_como_gated_raw[last_i], 2),
+            "s_como_gated": _safe_round(s_como_gated[last_i], 2),
+            "crowd_4d_hi": _safe_round(crowd_4d_hi[last_i], 2),
+            "dual_action_code": dual_action["code"],
+            "dual_action_label": dual_action["label"],
+            "dual_action_tier": dual_action["tier"],
+            "dual_action_is_alert": bool(dual_action["is_alert"]),
+            "dual_action_is_new": bool(dual_action["is_new_trigger"]),
+            "dual_action_hint": dual_action["hint"],
+        }
 
     payload_b = {
         "id": code,
@@ -1881,6 +2016,7 @@ def compute_crowding_full(
     db_path: Path,
     *,
     strict_pit_disclosures: bool = False,
+    require_full: bool = True,
 ) -> Tuple[dict, dict]:
     """Compute V2.2 crowding payload and full-precision float64 arrays for backtesting (strictly read-only)."""
     if not db_path.is_file():
@@ -1920,10 +2056,15 @@ def compute_crowding_full(
             raise ValueError(f"Missing constituent snapshots for required basket: {code}")
         mem_by_day, dvx_by_day = snapshot_members_by_day(shared, b, strict_pit_disclosures=strict_pit_disclosures)
         out = compute_basket_series(
-            shared, code, b, mem_by_day, dvx_by_day, strict_pit_disclosures=strict_pit_disclosures,
+            shared, code, b, mem_by_day, dvx_by_day,
+            strict_pit_disclosures=strict_pit_disclosures,
+            require_full=require_full,
         )
-        assert out is not None
-        payload_b, full_b, (n_od, n_cc) = out
+        if out is None:
+            payload_b, full_b = _empty_basket_shell(code, b, calendar)
+            n_od, n_cc = 0, 0
+        else:
+            payload_b, full_b, (n_od, n_cc) = out
         n_partial_open_deferred_days += n_od
         n_partial_close_carry_days += n_cc
         results["baskets"][code] = payload_b
@@ -1931,6 +2072,8 @@ def compute_crowding_full(
 
     summary_table = []
     for code, b in results["baskets"].items():
+        if not b.get("bucket_stats"):
+            continue
         base = b["bucket_stats"][0]
         s_map = {st["bucket"]: st for st in b["bucket_stats"]}
         low_st = s_map["< 5.0 (低分区)"]
