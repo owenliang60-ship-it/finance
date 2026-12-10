@@ -1212,7 +1212,7 @@ function renderBasketDetails() {
   if (DATA.partitions) {
     const main = b.kind === "main20";
     document.getElementById("bucketCard").hidden = !bucketStats.length;
-    document.getElementById("episodeCard").hidden = !b.episodes_ge8;
+    document.getElementById("episodeCard").hidden = !b.episodes_ge8 || !b.valid_end;
     document.getElementById("constDesc").hidden = main;
     document.getElementById("constWeightHead").textContent = main ? "最近调仓权重" : "市值权重";
     document.querySelectorAll(".benchmark-const-col").forEach(th => { th.hidden = main; });

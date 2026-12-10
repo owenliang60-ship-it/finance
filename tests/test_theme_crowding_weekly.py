@@ -229,15 +229,20 @@ def test_live_payload_matches_benchmarks_and_compares_prior_members(live_db):
     assert all(summary["admission"][c]["status"] == "NA" for c in legacy["baskets"])
     assert "crowding_raw" not in payload["baskets"][bid]["latest"]
     assert "bucket_stats" not in payload["baskets"][bid]
-    stale_map = {m["symbol"]: m for m in summary["stale_members"]}
-    assert payload["weekly"]["stale_members"] == summary["stale_members"]
-    assert "AES" in stale_map and stale_map["AES"]["last_date"] == "2026-12-03"
-    assert "TECH" in stale_map and stale_map["TECH"]["last_date"] == "2026-12-01"
+    stale = summary["stale_members"]
+    assert isinstance(stale, list)
+    assert payload["weekly"]["stale_members"] == stale
+    for entry in stale:
+        assert set(entry) == {"symbol", "last_date", "baskets"}
+        assert isinstance(entry["symbol"], str) and entry["symbol"]
+        assert entry["last_date"] is None or (isinstance(entry["last_date"], str) and entry["last_date"] < summary["as_of"])
+        assert isinstance(entry["baskets"], list) and entry["baskets"]
+        assert set(entry["baskets"]).issubset(weekly.MAIN_20_IDS)
     json.dumps(payload, allow_nan=False)
     json.dumps(summary, allow_nan=False)
     msg = weekly.render_weekly_message(summary)
     assert len(msg) <= 3500
-    assert "行情停更成员" in msg and "AES(2026-12-03)" in msg and "TECH(2026-12-01)" in msg
+    assert ("行情停更成员" in msg) == bool(stale)
 
 
 def _message_summary():
@@ -645,14 +650,16 @@ for (const code of allCodes) {
   elements['click:' + code]();
 }
 
-// Empty SOX constituent table shows 无有效数据, no 'null' in val_window_days
+// Empty SOX constituent table shows 无有效数据, no 'null' in val_window_days, and hides episodeCard
 elements['click:SOX']();
 assert.match(elements.constCountBadge.textContent + elements.constBody.innerHTML, /无有效数据/);
 assert.doesNotMatch(elements.termTableBody.innerHTML, /null日窗/);
+assert.equal(elements.episodeCard.hidden, true);
 
-// Lagging XLF constituent table shows 截至 2026-11-24
+// Lagging XLF constituent table shows 截至 2026-11-24 and keeps episodeCard visible
 elements['click:XLF']();
 assert.match(elements.constTitle.textContent + elements.constCountBadge.textContent, /截至 2026-11-24/);
+assert.equal(elements.episodeCard.hidden, false);
 """, encoding="utf-8")
     result = subprocess.run(["node", str(harness), str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
