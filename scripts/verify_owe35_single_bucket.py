@@ -1431,8 +1431,10 @@ def indep_reconstruct_all_from_db(
                 continue
             wb = b_ret[tq - 252 : tq]
             wq = qqq_ret[tq - 252 : tq]
-            n_fb = int(np.sum(np.isfinite(wb)))
-            qqq_ok = len(wq) == 252 and bool(np.all(np.isfinite(wq)))
+            fin_b = np.isfinite(wb)
+            n_fb = int(np.sum(fin_b))
+            fin_q = np.isfinite(wq)
+            qqq_ok = len(wq) == 252 and int(np.sum(fin_q)) >= 240
             if not qqq_ok or n_fb < 240:
                 adm[ql] = {
                     "quarter": ql, "start_date": d_st, "start_idx": int(tq), "n_elig": ne, "n_finite_bars": n_fb,
@@ -1441,8 +1443,8 @@ def indep_reconstruct_all_from_db(
                     "reason": "qqq_missing" if not qqq_ok else "basket_finite_bars_lt_240",
                 }
             else:
-                vb = float(np.std(wb[np.isfinite(wb)], ddof=1) * math.sqrt(252.0))
-                vq = float(np.std(wq, ddof=1) * math.sqrt(252.0))
+                vb = float(np.std(wb[fin_b], ddof=1) * math.sqrt(252.0))
+                vq = float(np.std(wq[fin_q], ddof=1) * math.sqrt(252.0))
                 vthr = max(vq, 0.20)
                 vp = vb >= vthr
                 ad = (ne >= 8) and vp

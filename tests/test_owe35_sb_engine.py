@@ -382,11 +382,23 @@ def test_quarterly_admission_ex_ante_unknown_and_vol_floor() -> None:
     adm_hi_mut = compute_quarterly_admission(cal, b_hi_mut, qqq_ret, rebal_n_10, quarters=("2024Q1",))
     assert adm_hi_mut["2024Q1"] == adm_hi["2024Q1"]
 
-    # Missing QQQ return in [t_q-252:t_q] -> UNKNOWN & fail-closed
+    # Up to 12 NaNs in QQQ return window (240/252 finite) -> still ADMITTED using the 240 finite bars
+    t_q1 = q_starts["2024Q1"]
+    qqq_240 = qqq_ret.copy()
+    qqq_240[t_q1 - 12 : t_q1] = np.nan
+    adm_240 = compute_quarterly_admission(cal, b_hi_vol, qqq_240, rebal_n_10, quarters=("2024Q1",))
+    expected_q240 = float(np.std(qqq_ret[t_q1 - 252 : t_q1 - 12], ddof=1) * math.sqrt(252.0))
+    assert adm_240["2024Q1"]["status"] == "ADMITTED"
+    assert adm_240["2024Q1"]["admitted"] is True
+    assert adm_240["2024Q1"]["qqq_vol_252"] == pytest.approx(expected_q240, abs=1e-12)
+    assert adm_240["2024Q1"]["vol_threshold"] == pytest.approx(max(expected_q240, 0.20), abs=1e-12)
+
+    # 13 NaNs in QQQ return window (239/252 finite < 240) -> UNKNOWN & fail-closed
     qqq_bad = qqq_ret.copy()
-    qqq_bad[q_starts["2024Q1"] - 10] = np.nan
+    qqq_bad[t_q1 - 13 : t_q1] = np.nan
     adm_unk = compute_quarterly_admission(cal, b_hi_vol, qqq_bad, rebal_n_10, quarters=("2024Q1",))
     assert adm_unk["2024Q1"]["status"] == "UNKNOWN"
+    assert adm_unk["2024Q1"]["reason"] == "qqq_missing"
     assert adm_unk["2024Q1"]["admitted"] is False
     assert adm_unk["2024Q1"]["vol_only_ref"] is False
 

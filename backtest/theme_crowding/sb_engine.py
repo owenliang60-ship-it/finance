@@ -1163,7 +1163,8 @@ def compute_quarterly_admission(
         w_q = np.asarray(qqq_ret[t_q - ADMISSION_VOL_WINDOW : t_q], dtype=float)
         fin_b = np.isfinite(w_b)
         n_fin_b = int(np.sum(fin_b))
-        qqq_ok = len(w_q) == ADMISSION_VOL_WINDOW and bool(np.all(np.isfinite(w_q)))
+        fin_q = np.isfinite(w_q)
+        qqq_ok = len(w_q) == ADMISSION_VOL_WINDOW and int(np.sum(fin_q)) >= ADMISSION_MIN_FINITE_BARS
 
         if not qqq_ok or n_fin_b < ADMISSION_MIN_FINITE_BARS:
             out[ql] = {
@@ -1183,7 +1184,7 @@ def compute_quarterly_admission(
             continue
 
         vol_b = float(np.std(w_b[fin_b], ddof=1) * math.sqrt(252.0))
-        vol_q = float(np.std(w_q, ddof=1) * math.sqrt(252.0))
+        vol_q = float(np.std(w_q[fin_q], ddof=1) * math.sqrt(252.0))
         vol_thr = max(vol_q, float(abs_vol_floor))
         vol_pass = bool(vol_b >= vol_thr)
         admitted = bool((n_elig >= int(min_elig)) and vol_pass)
