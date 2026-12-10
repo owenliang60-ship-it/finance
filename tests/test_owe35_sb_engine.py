@@ -499,3 +499,164 @@ def test_unit_break_repair_and_corrupt_vintage_fail_closed() -> None:
     with pytest.raises(ValueError, match="Corrupt fundamental_vintage"):
         _collect_ttm_audit_counts(conn, ["AAPL"], "2026-11-27")
     conn.close()
+
+
+def test_dedup_ohlcv_after_filters_duplicate_rows_across_gaps_and_tracks_last_price_date(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import sqlite3
+    from backtest.theme_crowding import sb_engine
+
+    dates = _make_weekdays(date(2026, 11, 23), 10)
+    cutoff = dates[4]
+    db_path = tmp_path / "dedup_market.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE daily_price (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, open REAL, high REAL, low REAL,
+            close REAL, volume REAL, change REAL, change_pct REAL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE income_quarterly (
+            date TEXT NOT NULL, symbol TEXT NOT NULL, reported_currency TEXT, cik TEXT,
+            filing_date TEXT, accepted_date TEXT, fiscal_year TEXT, period TEXT,
+            revenue REAL, net_income REAL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE historical_market_cap (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, market_cap REAL NOT NULL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE fmp_earnings (
+            symbol TEXT NOT NULL, announce_date TEXT NOT NULL, fiscal_date TEXT,
+            PRIMARY KEY (symbol, announce_date)
+        );
+        CREATE TABLE security_master (
+            symbol TEXT PRIMARY KEY, cik TEXT, company_name TEXT, exchange TEXT,
+            is_etf INTEGER NOT NULL DEFAULT 0, is_fund INTEGER NOT NULL DEFAULT 0,
+            is_adr INTEGER NOT NULL DEFAULT 0, share_class_of TEXT,
+            eligible INTEGER NOT NULL, reason TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE fundamental_vintage (
+            symbol TEXT NOT NULL, statement TEXT NOT NULL, fiscal_date TEXT NOT NULL,
+            observed_at TEXT NOT NULL, filing_date TEXT, accepted_date TEXT,
+            content_hash TEXT NOT NULL, vintage_quality TEXT NOT NULL, payload TEXT NOT NULL,
+            PRIMARY KEY (symbol, statement, fiscal_date, observed_at)
+        );
+        CREATE TABLE fundamental_current_archive (
+            archive_id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, archived_at TEXT NOT NULL,
+            source_table TEXT NOT NULL, symbol TEXT NOT NULL, original_date TEXT NOT NULL,
+            reason TEXT NOT NULL, context TEXT NOT NULL, payload TEXT NOT NULL
+        );
+        CREATE TABLE fx_daily (
+            currency TEXT NOT NULL, date TEXT NOT NULL, usd_per_unit REAL NOT NULL,
+            source_symbol TEXT NOT NULL, source TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (currency, date)
+        );
+        CREATE TABLE fmp_stock_splits (
+            symbol TEXT NOT NULL, date TEXT NOT NULL, numerator REAL NOT NULL,
+            denominator REAL NOT NULL, split_type TEXT NOT NULL, source TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            PRIMARY KEY (symbol, date)
+        );
+        """
+    )
+
+    syms = ["SPY", "QQQ", "DUP", "DIFF", "ZERO"]
+    for s in syms:
+        is_etf = 1 if s in {"SPY", "QQQ"} else 0
+        conn.execute(
+            "INSERT INTO security_master(symbol, company_name, exchange, is_etf, is_fund, is_adr, share_class_of, eligible, reason, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (s, s, "NASDAQ", is_etf, 0, 0, None, 1, "ok", "2026-01-01"),
+        )
+
+    dp_rows = []
+    close_by_sym: dict[str, np.ndarray] = {s: np.full(len(dates), np.nan) for s in syms}
+    for idx, d in enumerate(dates):
+        p = 100.0 + idx
+        dp_rows.append(("SPY", d, p, p + 1, p - 1, p, 1e6, 0.0, 0.0))
+        dp_rows.append(("QQQ", d, p, p + 1, p - 1, p, 1e6, 0.0, 0.0))
+        close_by_sym["SPY"][idx] = p
+        close_by_sym["QQQ"][idx] = p
+        # Pre-cutoff identical OHLCV on dates[2] and dates[3] (must NOT be filtered)
+        if idx in (0, 1):
+            dp_rows.append(("DUP", d, 10.0 + idx, 11.0, 9.0, 10.0 + idx, 1000.0, 0.0, 0.0))
+            close_by_sym["DUP"][idx] = 10.0 + idx
+        elif idx in (2, 3):
+            dp_rows.append(("DUP", d, 12.0, 13.0, 11.0, 12.5, 1500.0, 0.0, 0.0))
+            close_by_sym["DUP"][idx] = 12.5
+        elif idx == 4:
+            dp_rows.append(("DUP", d, 14.0, 15.0, 13.0, 14.5, 1600.0, 0.0, 0.0))
+            close_by_sym["DUP"][idx] = 14.5
+        elif idx == 5:
+            dp_rows.append(("DUP", d, 20.0, 21.0, 19.0, 20.5, 2000.0, 0.0, 0.0))
+            close_by_sym["DUP"][idx] = 20.5
+        elif idx == 6:
+            pass  # gap day (missing row)
+        elif idx == 7:
+            # Across-gap exact duplicate of dates[5] after cutoff
+            dp_rows.append(("DUP", d, 20.0, 21.0, 19.0, 20.5, 2000.0, 0.0, 0.0))
+            close_by_sym["DUP"][idx] = 20.5
+
+        # DIFF: identical close & vol on dates[6], but high differs -> must NOT be filtered
+        if idx <= 5:
+            dp_rows.append(("DIFF", d, 20.0 + 0.1 * idx, 21.0, 19.0, 20.5, 2000.0, 0.0, 0.0))
+            close_by_sym["DIFF"][idx] = 20.5
+        elif idx == 6:
+            dp_rows.append(("DIFF", d, 20.5, 22.0, 19.0, 20.5, 2000.0, 0.0, 0.0))
+            close_by_sym["DIFF"][idx] = 20.5
+
+        # ZERO: positive volume through dates[5], zero volume on dates[6]
+        if idx <= 5:
+            dp_rows.append(("ZERO", d, 30.0 + 0.1 * idx, 31.0, 29.0, 30.5, 5000.0, 0.0, 0.0))
+            close_by_sym["ZERO"][idx] = 30.5
+        elif idx == 6:
+            dp_rows.append(("ZERO", d, 30.5, 30.5, 30.5, 30.5, 0.0, 0.0, 0.0))
+            close_by_sym["ZERO"][idx] = 30.5
+
+    conn.executemany("INSERT INTO daily_price VALUES (?,?,?,?,?,?,?,?,?)", dp_rows)
+    conn.commit()
+    conn.close()
+
+    def _fake_load_shared(*_args, **_kwargs):
+        return {
+            "all_syms": set(syms),
+            "calendar": list(dates),
+            "n_days": len(dates),
+            "cal_idx": {d: i for i, d in enumerate(dates)},
+            "causal_prev_close_ok": {s: np.isfinite(close_by_sym[s]) for s in syms},
+            "causal_adj_close_matrix": {s: close_by_sym[s].copy() for s in syms},
+            "on_ret_matrix": {s: np.full(len(dates), 0.002, dtype=float) for s in syms},
+        }
+
+    monkeypatch.setattr(sb_engine, "load_shared_market", _fake_load_shared)
+
+    pool = {"dual_map": {}, "wanted_syms": set(syms)}
+    shared_off = sb_engine.load_sb_shared_market(db_path, pool)
+    shared_on = sb_engine.load_sb_shared_market(db_path, pool, dedup_ohlcv_after=cutoff)
+
+    # Default (dedup_ohlcv_after=None): DUP dates[7] is NOT filtered
+    assert math.isfinite(float(shared_off["dv_matrix"]["DUP"][7]))
+    assert math.isfinite(float(shared_off["causal_adj_close_matrix"]["DUP"][7]))
+    assert shared_off["last_price_date"]["DUP"] == dates[7]
+
+    # Enabled (dedup_ohlcv_after=cutoff):
+    # 1. Pre-cutoff identical row dates[3] is NOT filtered
+    assert math.isfinite(float(shared_on["dv_matrix"]["DUP"][3]))
+    # 2. Across-gap post-cutoff duplicate dates[7] IS filtered completely
+    assert np.isnan(shared_on["dv_matrix"]["DUP"][7])
+    assert np.isnan(shared_on["causal_adj_close_matrix"]["DUP"][7])
+    assert np.isnan(shared_on["on_ret_matrix"]["DUP"][7])
+    assert dates[7] in shared_on["causal_suspect_dates"].get("DUP", set())
+    assert shared_off["mkt_tot_dv"][7] - shared_on["mkt_tot_dv"][7] == pytest.approx(20.5 * 2000.0, abs=1e-6)
+    assert shared_on["last_price_date"]["DUP"] == dates[5]
+
+    # 3. DIFF (O/H/L differs) is NOT filtered
+    assert math.isfinite(float(shared_on["dv_matrix"]["DIFF"][6]))
+    assert dates[6] not in shared_on["causal_suspect_dates"].get("DIFF", set())
+    assert shared_on["last_price_date"]["DIFF"] == dates[6]
+
+    # 4. ZERO (volume=0 on dates[6]) does NOT advance last_price_date past dates[5]
+    assert shared_on["last_price_date"]["ZERO"] == dates[5]

@@ -93,8 +93,9 @@ def compute_como_scores(como20_corr, dd_gate, crowd) -> Tuple[np.ndarray, np.nda
 
 def build_main20_weekly(db_path: Path) -> dict:
     pool = build_live_main20_pool(db_path)
-    shared = sb_engine.load_sb_shared_market(db_path, pool)
+    shared = sb_engine.load_sb_shared_market(db_path, pool, dedup_ohlcv_after="2026-11-27")
     calendar = shared["calendar"]
+    as_of = calendar[-1]
     quarters = admission_quarters(calendar)
     closes = shared["causal_adj_close_matrix"]
     returns = {
@@ -125,7 +126,22 @@ def build_main20_weekly(db_path: Path) -> dict:
         admission[bid] = sb_engine.compute_quarterly_admission(
             calendar, series["b_ret"], shared["qqq_ret"], series["rebal_n_elig"], quarters=quarters,
         )
-    return {"calendar": calendar, "baskets": baskets, "admission": admission}
+
+    last_price_date = shared.get("last_price_date") or {}
+    stale_by_sym: dict[str, list[str]] = {}
+    for bid, meta in pool["baskets"].items():
+        for sym in meta["members"]:
+            last_d = last_price_date.get(sym)
+            if last_d is None or last_d < as_of:
+                stale_by_sym.setdefault(sym, []).append(bid)
+    stale_members = [
+        {"symbol": sym, "last_date": last_price_date.get(sym), "baskets": stale_by_sym[sym]}
+        for sym in sorted(stale_by_sym)
+    ]
+    return {
+        "calendar": calendar, "baskets": baskets, "admission": admission,
+        "stale_members": stale_members,
+    }
 
 
 _SIGNAL_LABELS = {"HOT": "真过热", "E7_S": "S 级错杀", "EDGE": "擦边放量"}
@@ -306,6 +322,7 @@ def build_weekly_payload(db_path: Path, prev_summary_loader=None) -> Tuple[dict,
     weekly = {
         "week_days": [calendar[i] for i in indices], "signals": signals, "counts": counts,
         "members": members, "member_changes": changes,
+        "stale_members": list(main.get("stale_members") or []),
     }
     payload.update(
         version="weekly_v1",
@@ -335,6 +352,14 @@ def render_weekly_message(summary: dict, max_len: int = 3500) -> str:
         lines.append(f'末日读数 UNKNOWN {counts["unknown_asof"]} 组')
     if counts["unadmitted_triggered"]:
         lines.append(f'未准入且曾触发 {counts["unadmitted_triggered"]} 组')
+    stale_members = summary.get("stale_members") or []
+    if stale_members:
+        shown_stale = [
+            f'{md_escape(m["symbol"])}({md_escape(m.get("last_date") or "无行情")})'
+            for m in stale_members[:5]
+        ]
+        suffix = f" 等 {len(stale_members)} 只" if len(stale_members) > 5 else ""
+        lines.append(f'行情停更成员 {len(stale_members)} 只：{"、".join(shown_stale)}{suffix}')
     groups: dict[str, list[str]] = {cls: [] for cls in _SIGNAL_LABELS}
     for code, hit in summary["signals"].items():
         if hit["cls"] is None:
@@ -363,7 +388,7 @@ def render_weekly_message(summary: dict, max_len: int = 3500) -> str:
             lines.extend(heading + [row])
             heading = []
             shown += 1
-    return "\n".join(lines)
+    return _fit_lines(lines, max_len)
 
 
 def _fit_lines(lines: list[str], max_len: int) -> str:

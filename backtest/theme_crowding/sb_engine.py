@@ -451,7 +451,12 @@ def repair_unit_breaks_causal(
     return cac_star, breaks, true_moves
 
 
-def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
+def load_sb_shared_market(
+    db_path: Path,
+    pool: dict,
+    *,
+    dedup_ohlcv_after: Optional[str] = None,
+) -> dict:
     """Load strictly causal shared matrices for all 36+2 buckets (read-only).
 
     Uses `engine.load_shared_market(..., strict_pit_disclosures=True)` and replaces `dv_matrix`,
@@ -497,18 +502,48 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
         raw_open_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         raw_vol_mat: Dict[str, np.ndarray] = {s: np.full(n_days, np.nan) for s in all_syms}
         causal_suspect_dates: Dict[str, Set[str]] = defaultdict(set)
-        for sym, d, o, c, v in conn.execute(
-            f"SELECT symbol, date, open, close, volume FROM daily_price WHERE symbol IN ({sym_marks})",
+        on_ret_map: Dict[str, np.ndarray] = shared["on_ret_matrix"]
+        prev_ohlcv: Dict[str, Optional[Tuple[float, float, float, float, float]]] = {}
+        last_price_date: Dict[str, str] = {}
+        for sym, d, o, h, l, c, v in conn.execute(
+            f"SELECT symbol, date, open, high, low, close, volume FROM daily_price "
+            f"WHERE symbol IN ({sym_marks}) ORDER BY symbol, date",
             tuple(all_syms),
         ).fetchall():
             idx = cal_idx.get(d)
             if idx is None or c is None or not math.isfinite(float(c)) or float(c) <= 0:
                 continue
-            raw_close_mat[sym][idx] = float(c)
-            if o is not None and math.isfinite(float(o)) and float(o) > 0:
-                raw_open_mat[sym][idx] = float(o)
-            if v is not None and math.isfinite(float(v)) and float(v) >= 0:
-                raw_vol_mat[sym][idx] = float(v)
+            fc = float(c)
+            fo = float(o) if (o is not None and math.isfinite(float(o))) else math.nan
+            fh = float(h) if (h is not None and math.isfinite(float(h))) else math.nan
+            fl = float(l) if (l is not None and math.isfinite(float(l))) else math.nan
+            fv = float(v) if (v is not None and math.isfinite(float(v))) else math.nan
+            ohlcv_pos = (
+                math.isfinite(fo) and fo > 0.0
+                and math.isfinite(fh) and fh > 0.0
+                and math.isfinite(fl) and fl > 0.0
+                and fc > 0.0
+                and math.isfinite(fv) and fv > 0.0
+            )
+            cur_ohlcv = (fo, fh, fl, fc, fv) if ohlcv_pos else None
+            if (
+                dedup_ohlcv_after is not None
+                and d > dedup_ohlcv_after
+                and cur_ohlcv is not None
+                and prev_ohlcv.get(sym) == cur_ohlcv
+            ):
+                causal_suspect_dates[sym].add(d)
+                if sym in on_ret_map:
+                    on_ret_map[sym][idx] = np.nan
+                continue
+            prev_ohlcv[sym] = cur_ohlcv
+            raw_close_mat[sym][idx] = fc
+            if math.isfinite(fo) and fo > 0.0:
+                raw_open_mat[sym][idx] = fo
+            if math.isfinite(fv) and fv >= 0.0:
+                raw_vol_mat[sym][idx] = fv
+            if fc > 0.0 and math.isfinite(fv) and fv > 0.0:
+                last_price_date[sym] = d
 
         # 2. Repair unit breaks & fill verified true big moves into continuous `cac_star`
         mcap_raw: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
@@ -613,6 +648,8 @@ def load_sb_shared_market(db_path: Path, pool: dict) -> dict:
     shared["qqq_ret"] = qqq_ret
     shared["ttm_audit"] = ttm_audit
     shared["mcap_fill_map"] = fill_map_dict
+    shared["causal_suspect_dates"] = {s: set(ds) for s, ds in causal_suspect_dates.items() if ds}
+    shared["last_price_date"] = last_price_date
     return shared
 
 

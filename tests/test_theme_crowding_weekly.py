@@ -78,7 +78,7 @@ def test_como_uses_rebalance_members_and_clears_empty_rebalance(monkeypatch, tmp
     }
     pool = {"baskets": {"demo": {"label_zh": "示例", "members": list("ABCDE")}}, "dual_map": {}}
     monkeypatch.setattr(weekly, "build_live_main20_pool", lambda _: pool)
-    monkeypatch.setattr(sb_engine, "load_sb_shared_market", lambda *_: {
+    monkeypatch.setattr(sb_engine, "load_sb_shared_market", lambda *_, **__: {
         "calendar": calendar, "causal_adj_close_matrix": closes, "spy_ret": spy, "qqq_ret": spy,
     })
 
@@ -229,9 +229,15 @@ def test_live_payload_matches_benchmarks_and_compares_prior_members(live_db):
     assert all(summary["admission"][c]["status"] == "NA" for c in legacy["baskets"])
     assert "crowding_raw" not in payload["baskets"][bid]["latest"]
     assert "bucket_stats" not in payload["baskets"][bid]
+    stale_map = {m["symbol"]: m for m in summary["stale_members"]}
+    assert payload["weekly"]["stale_members"] == summary["stale_members"]
+    assert "AES" in stale_map and stale_map["AES"]["last_date"] == "2026-12-03"
+    assert "TECH" in stale_map and stale_map["TECH"]["last_date"] == "2026-12-01"
     json.dumps(payload, allow_nan=False)
     json.dumps(summary, allow_nan=False)
-    assert len(weekly.render_weekly_message(summary)) <= 3500
+    msg = weekly.render_weekly_message(summary)
+    assert len(msg) <= 3500
+    assert "行情停更成员" in msg and "AES(2026-12-03)" in msg and "TECH(2026-12-01)" in msg
 
 
 def _message_summary():
@@ -247,6 +253,31 @@ def test_message_quiet_and_unknown_count():
     assert "本周无重点信号" in quiet and "UNKNOWN 0 组" in quiet
     summary["counts"]["unknown_asof"] = 2
     assert "UNKNOWN 2 组" in weekly.render_weekly_message(summary)
+
+
+def test_message_renders_stale_members_in_quiet_and_active_modes_and_truncates_over_five():
+    summary = _message_summary()
+    # Missing stale_members key (legacy archive) renders cleanly without stale line
+    assert "行情停更成员" not in weekly.render_weekly_message(summary)
+
+    # Quiet mode with >5 stale members shows first 5 + 等 N 只
+    summary["stale_members"] = [
+        {"symbol": f"SYM_{i}", "last_date": f"2026-12-0{i}" if i < 6 else None, "baskets": ["b1"]}
+        for i in range(1, 8)
+    ]
+    quiet = weekly.render_weekly_message(summary)
+    assert "行情停更成员 7 只：SYM\\_1(2026-12-01)、SYM\\_2(2026-12-02)、SYM\\_3(2026-12-03)、SYM\\_4(2026-12-04)、SYM\\_5(2026-12-05) 等 7 只" in quiet
+    assert "本周无重点信号" in quiet
+
+    # Active-signal mode also renders stale_members line and respects max_len
+    summary["baskets"]["T01"] = {"name": "电力"}
+    summary["signals"]["T01"] = {
+        "cls": "HOT", "last_hit_day": "2026-12-11", "active_at_as_of": True,
+        "n_hit_days": 1, "tags": [], "eligible_at_as_of": True,
+    }
+    active = weekly.render_weekly_message(summary)
+    assert "行情停更成员 7 只：" in active and "真过热" in active
+    assert len(weekly.render_weekly_message(summary, max_len=120)) <= 120
 
 
 def test_message_uses_only_eligible_week_hits_and_full_escaped_lines():
