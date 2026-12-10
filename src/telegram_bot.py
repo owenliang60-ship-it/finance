@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
+from typing import Optional
 
 import requests
 
@@ -71,6 +72,7 @@ def send_message(
     text: str,
     channel: str = "private",
     max_retries: int = 3,
+    parse_mode: Optional[str] = "Markdown",
 ) -> bool:
     """Send a text message to the selected Telegram channel."""
     token = TELEGRAM_BOT_TOKEN
@@ -84,8 +86,9 @@ def send_message(
     payload = {
         "chat_id": chat_id,
         "text": text,
-        "parse_mode": "Markdown",
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
 
     for attempt in range(1, max_retries + 1):
         try:

@@ -95,15 +95,19 @@ def test_explicit_partial_week_override(weekly_run):
     run, _, senders, get_day, delivery, _ = weekly_run
     get_day.return_value = "2026-12-07"
     assert run("--allow-partial-week", now=WEDNESDAY) == 0
-    assert set(read_ledger(delivery, get_day.return_value)["items"]) == {"document", "message"}
+    partial_root = delivery / "partial"
+    assert (partial_root / "2026-12-07" / "theme_crowding_weekly_2026-12-07.html").is_file()
+    assert set(read_ledger(partial_root, get_day.return_value)["items"]) == {"document", "message"}
+    assert not (delivery / "out").exists()
+    assert not (delivery / "ledger").exists()
     assert len(senders.mock_calls) == 2
 
 
 def test_first_publish_archives_before_sending_and_writes_each_ledger_item(weekly_run):
     run, compute, senders, _, delivery, html = weekly_run
 
-    def send_document(path, *, caption, channel):
-        assert path == str(html) and channel == "group"
+    def send_document(path, *, caption, channel, timeout):
+        assert path == str(html) and channel == "group" and timeout == 300
         assert caption == f"主题拥挤度周报 {AS_OF}（27 组）"
         assert html.read_text() == "<html>weekly report</html>"
         assert json.loads(html.with_name("summary.json").read_text()) == _summary(AS_OF)
@@ -246,3 +250,64 @@ def test_dry_run_recomputes_when_preview_exists(weekly_run):
     assert run("--dry-run") == 0
     assert compute.call_count == 2
     assert senders.mock_calls == []
+
+
+def test_message_markdown_failure_falls_back_to_plaintext_and_preserves_document_ledger(weekly_run):
+    run, _, senders, _, delivery, _ = weekly_run
+    calls = []
+
+    def send_msg(text, **kwargs):
+        calls.append(kwargs)
+        return kwargs.get("parse_mode", "Markdown") is None
+
+    senders.message.side_effect = send_msg
+    assert run() == 0
+    assert calls == [
+        {"channel": "group"},
+        {"channel": "group", "parse_mode": None, "max_retries": 1},
+    ]
+    assert set(read_ledger(delivery, AS_OF)["items"]) == {"document", "message"}
+    assert senders.document.call_count == 1
+
+    # When both Markdown and plaintext fail -> exit 7 and keep document ledger without resending document on retry
+    senders.reset_mock()
+    calls.clear()
+    senders.message.side_effect = lambda _t, **kw: (calls.append(kw), False)[1]
+    assert run("--force") == 7
+    assert calls == [
+        {"channel": "group"},
+        {"channel": "group", "parse_mode": None, "max_retries": 1},
+    ]
+    assert set(read_ledger(delivery, AS_OF)["items"]) == {"document"}
+    assert senders.document.call_count == 1
+
+    senders.reset_mock()
+    senders.message.side_effect = None
+    senders.message.return_value = True
+    assert run() == 0
+    assert senders.document.call_count == 0
+    assert senders.message.call_count == 1
+
+
+def test_partial_week_and_official_week_same_as_of_are_fully_isolated(weekly_run):
+    run, compute, senders, get_day, delivery, _ = weekly_run
+    # 1. Friday 2026-12-25 (NYSE closed): expected=2026-12-18, as_of=2026-12-24 -> partial run
+    get_day.return_value = "2026-12-24"
+    assert run("--allow-partial-week", now=datetime(2026, 12, 25, 21)) == 0
+    partial_root = delivery / "partial"
+    assert (partial_root / "2026-12-24" / "theme_crowding_weekly_2026-12-24.html").is_file()
+    assert set(read_ledger(partial_root, "2026-12-24")["items"]) == {"document", "message"}
+    assert not (delivery / "out" / "2026-12-24").exists()
+    assert not (delivery / "ledger" / "2026-12-24.json").exists()
+
+    # _previous_summary ignores partial/ when out/ has no prior complete archive
+    assert cli._previous_summary(delivery / "out", "2026-12-31") is None
+
+    # 2. Saturday 2026-12-26: expected=2026-12-24, as_of=2026-12-24 -> official run MUST NOT skip
+    senders.reset_mock()
+    assert run(now=datetime(2026, 12, 26, 21)) == 0
+    assert (delivery / "out" / "2026-12-24" / "theme_crowding_weekly_2026-12-24.html").is_file()
+    assert set(read_ledger(delivery, "2026-12-24")["items"]) == {"document", "message"}
+    assert [call[0] for call in senders.mock_calls] == ["document", "message"]
+    assert compute.call_count == 2
+    assert cli._previous_summary(delivery / "out", "2026-12-31")["as_of"] == "2026-12-24"

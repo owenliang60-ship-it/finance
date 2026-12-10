@@ -81,6 +81,18 @@ class TestSendMessage:
         assert send_message("hello", max_retries=2) is False
         assert mock_post.call_count == 2
 
+    @patch("src.telegram_bot.TELEGRAM_BOT_TOKEN", "tok")
+    @patch("src.telegram_bot.TELEGRAM_CHAT_ID", "111")
+    @patch("src.telegram_bot.requests.post")
+    def test_parse_mode_default_and_plaintext_none(self, mock_post):
+        mock_post.return_value = MagicMock(ok=True)
+
+        assert send_message("hi") is True
+        assert mock_post.call_args.kwargs["json"]["parse_mode"] == "Markdown"
+
+        assert send_message("hi", parse_mode=None) is True
+        assert "parse_mode" not in mock_post.call_args.kwargs["json"]
+
 
 class TestSendDocument:
     @patch("src.telegram_bot.TELEGRAM_BOT_TOKEN", "tok")

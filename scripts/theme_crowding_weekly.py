@@ -21,7 +21,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from backtest.theme_crowding.dashboard import render_dashboard_html  # noqa: E402
 from backtest.theme_crowding.engine import _connect_readonly_sqlite  # noqa: E402
 from backtest.theme_crowding.weekly import WeeklyGateError, build_weekly_payload, render_weekly_message  # noqa: E402
-from src.data.prosperity_delivery import WEB_SEND_LIMIT_BYTES, read_ledger, write_ledger  # noqa: E402
+from src.data.prosperity_delivery import (  # noqa: E402
+    UPLOAD_TIMEOUT_SECONDS,
+    WEB_SEND_LIMIT_BYTES,
+    read_ledger,
+    write_ledger,
+)
 
 
 HTML_LIMIT_BYTES = WEB_SEND_LIMIT_BYTES
@@ -119,13 +124,15 @@ def _deliver(delivery_dir, ledger, html, summary, *, send_document, send_message
         write_ledger(delivery_dir, ledger)
     caption = f'主题拥挤度周报 {summary["as_of"]}（27 组）'
     for key, sender, args, keywords in (
-        ("document", send_document, (str(html),), {"caption": caption}),
+        ("document", send_document, (str(html),), {"caption": caption, "timeout": UPLOAD_TIMEOUT_SECONDS}),
         ("message", send_message, (text,), {}),
     ):
         if key in items:
             continue
         try:
             sent = sender(*args, channel="group", **keywords)
+            if not sent and key == "message":
+                sent = sender(*args, channel="group", parse_mode=None, max_retries=1)
         except Exception as exc:
             print(f"Telegram {key} failed: {type(exc).__name__}", file=sys.stderr)
             return 7
@@ -171,14 +178,21 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
         if not allowed:
             return 3
 
+        is_partial = (not match) and (not args.dry_run)
+        ledger_root = (delivery / "partial") if is_partial else delivery
         if not args.dry_run:
-            ledger = read_ledger(delivery, as_of)
+            ledger = read_ledger(ledger_root, as_of)
             if not args.force and {"document", "message"} <= ledger["items"].keys():
                 print(f"Weekly report already delivered: {as_of}")
                 return 0
 
         out_dir = delivery / "out"
-        archive = (delivery / "dry-run" if args.dry_run else out_dir) / as_of
+        archive_root = (
+            delivery / "dry-run"
+            if args.dry_run
+            else (delivery / "partial" if is_partial else out_dir)
+        )
+        archive = archive_root / as_of
         html = _html_path(archive)
         if not args.dry_run and _complete_archive(archive):
             summary = _load_summary(archive)
@@ -200,7 +214,7 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
         if args.dry_run:
             return 0
         return _deliver(
-            delivery, ledger, html, summary, send_document=send_document, send_message=send_message, force=args.force,
+            ledger_root, ledger, html, summary, send_document=send_document, send_message=send_message, force=args.force,
         )
     except WeeklyGateError as exc:
         print(f"Week gate BLOCKED: {exc}", file=sys.stderr)
