@@ -241,7 +241,9 @@ replay 模式（`--as-of`、`--rebuild-chain`）也接受这个参数，但不�
 5. 景气动量精选文本（M16）：直读 `momentum-<YYYYMMDD>.json` 的权威 `selection` 段（新进点火 / 锁仓续持 / 本周退出，最多 10 只；首周冷启动明示提示），强校验 `pool_binding` 绑定本周 F2 精选池与 `code_version`。池文件缺失或过期时发降级提示，记录 `combo_degraded` 并返回 rc 7。错池或 `pool_binding` 不符时拒发。两种情况都不登记正式 `combo_text` 回执，池恢复后复用冻结文件补发。
    精选池成员无法评分时，单列 `未评分（n）: 代码（中文原因）`，不代表没涨。
 
-台账每一项记 `code_version`（两条动量文本另记 `scoring: 'mom2'`）。同一周升级引擎或升级动量打分口径后，对应项按新版本成对重发一次。
+台账每一项记 `code_version`（两条动量文本另记 `scoring: 'mom2'`）。
+本周已有任一正式 M16 回执时，保留原版动量文件，用原版补发，下周再切新版。
+本周尚无正式 M16 回执时，新版可以接手重算。
 `--db`、`--market-db`、`--pool-path` 不能放在投递目录里（结束时会删 `tmp/` 和旧的 `out/`），否则 rc 4。
 
 投递用 `prosperity.db` 的 `.backup` 快照生成报告。体检报告另拍 `market.db` 快照。
@@ -285,6 +287,7 @@ data/prosperity-delivery/
 | `momentum_chain_scheme_changed` | 上周的方案或打分指纹与本周不同 | 核对是否拿错文件。方案确实变更时，经 Boss 确认后显式冷启动 |
 | `momentum_pool_unreplayable: <as_of>` / `momentum_chain_week_failed: <as_of>` | 指定周的 F2 池或动量无法计算 | 读后续错误详情。修复指定周所需的行情后重试 |
 | `momentum_frozen_file_missing` | 已有本周正式回执，但当前文件缺失、校验失败或版本不符 | 从备份恢复与该回执对应的原件。台账无法重建持仓 |
+| `momentum_frozen_version_conflict: <旧版> != <新版>` | 本周正式回执属于另一个版本 | 用回执对应的版本补发，下周再切新版 |
 | `momentum_payload_invalid` | 动量 CLI 输出的日期、版本或内容未通过校验 | 保留文件排查。若已发正式回执，恢复原件。仍无正式回执时由投递入口按上周状态生成 |
 | `chain_start_rejected` | 本周已有有效冻结文件或正式回执 | 去掉 `--chain-start` 重试。文件丢失时先恢复原件 |
 | `pool_unavailable` | 池缺失或过期，已发降级消息 | 恢复正确池后补发正式 `combo_text` |

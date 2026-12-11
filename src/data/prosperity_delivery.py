@@ -289,8 +289,7 @@ class DeliveryOutcome:
 
 
 def _sent(items: dict, key: str, code_version: str) -> bool:
-    """An item counts only for the board version it was sent for (second review P2): a same-week
-    engine upgrade publishes a new board, so every item is due again under the new code_version.
+    """An item counts only for the board version it was sent for.
     The M16 texts also need this momentum scoring: a scoring upgrade keeps code_version, and a V4
     board text must never pair with a udv1 combo text."""
     item = items.get(key)
@@ -467,13 +466,16 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
         fail('setup', exc)
         return DeliveryOutcome('failed', (), '; '.join(errors))
     items = ledger['items']
-    has_receipt = any(isinstance(items.get(key), dict) and items[key].get('code_version') == code_version
-                      for key in MOMENTUM_ITEMS)
+    receipt_versions = [item['code_version'] for key in MOMENTUM_ITEMS
+                        if isinstance(item := items.get(key), dict) and 'code_version' in item]
     board_file = _momentum_file(delivery_dir, as_of)
     payload = None
     try:
-        if chain_start is not None and has_receipt:
+        if chain_start is not None and receipt_versions:
             raise ValueError('chain_start_rejected')
+        for receipt_version in receipt_versions:
+            if receipt_version != code_version:
+                raise ValueError(f'momentum_frozen_version_conflict: {receipt_version} != {code_version}')
         if board_file.is_file():
             stored, _ = _load_board(db, as_of, code_version)
             try:
@@ -482,7 +484,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 pass
         if payload is not None and chain_start is not None:
             raise ValueError('chain_start_rejected')
-        if payload is None and has_receipt:
+        if payload is None and receipt_versions:
             raise ValueError('momentum_frozen_file_missing')
     except Exception as exc:
         fail('momentum', exc)

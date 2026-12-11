@@ -555,6 +555,24 @@ def test_chain_successor_rejects_invalid_payload(old_first_week, field, value, r
         mb.chain_successor(old_first_week, as_of='2026-10-10')
 
 
+@pytest.mark.parametrize('status,streak', [('locked', 99), ('exited', 99), ('exited', 2)])
+def test_selection_rejects_streak_beyond_chain(old_first_week, status, streak):
+    payload = _attach_meta(old_first_week, old_first_week['pool_binding']['pool_symbols'],
+                           held_prev={'S0019': 1, 'GONE': 1}, weeks=2, first_as_of='2026-09-26')
+    assert mb.chain_successor(payload, as_of='2026-10-10')[0]['S0019'] == 2
+
+    selection = payload['selection']
+    selection[f'{status}_picks'][0]['streak_weeks'] = streak
+    if status == 'locked':
+        pick = next(p for p in selection['selected_picks'] if p['symbol'] == 'S0019')
+        pick['streak_weeks'] = streak
+
+    with pytest.raises(ValueError, match='locked pick|exited_pick'):
+        mb.check_selection(payload)
+    with pytest.raises(ValueError, match='^momentum_chain_prev_invalid$'):
+        mb.chain_successor(payload, as_of='2026-10-10')
+
+
 def test_chain_successor_checks_structure_before_scheme_and_requires_consecutive_week(old_first_week):
     with pytest.raises(ValueError, match='^momentum_chain_prev_invalid$'):
         mb.chain_successor([], as_of='2026-10-10')

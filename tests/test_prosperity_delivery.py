@@ -493,15 +493,43 @@ def test_inputs_inside_delivery_dir_are_refused_untouched(env, which, where):
     assert target.is_file() and not run.calls and not send.docs and not send.msgs
 
 
-def test_same_week_engine_upgrade_delivers_the_new_board(env):
-    """review P2: a week delivered under one code_version is not 'already delivered' for another."""
-    seed_previous(env)
-    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+def _save_upgraded_week(env):
     with ProsperityStore(env['db'], read_only=False) as s:
         s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
                                    code_version='test-v2'))
-        stored = s.get_board(next(k for k in s.list_boards(scheme_hash=F1, code_version='test-v2',
-                                                            board_type='weekly') if k.as_of == WEEK))
+        return s.get_board(next(k for k in s.list_boards(scheme_hash=F1, code_version='test-v2',
+                                                        board_type='weekly') if k.as_of == WEEK))
+
+
+@pytest.mark.parametrize('failed_send,receipt', [(4, 'combo_text'), (5, 'momentum_text')])
+@pytest.mark.parametrize('chain_start', [None, WEEK])
+def test_same_week_engine_upgrade_preserves_formally_sent_momentum(env, failed_send, receipt, chain_start):
+    seed_previous(env)
+    first = deliver(env, FakeRun(), FakeSend(fail_on={failed_send}))
+    assert first.status == 'failed' and set(first.sent) & set(M16) == {receipt}
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    before = path.read_bytes()
+    ledger = d.read_ledger(env['dir'], WEEK)
+    stored = _save_upgraded_week(env)
+    publish_prosperity_pool(build_pool(stored, _liquidity(stored), generated_at=WEEK + 'T09:20:00Z'),
+                            env['pool'], now=NOW)
+
+    run, send = FakeRun(), FakeSend()
+    outcome = deliver(env, run, send, version='test-v2', chain_start=chain_start, refresh_splits=True)
+    error = ('chain_start_rejected' if chain_start is not None
+             else 'momentum_frozen_version_conflict: test-v1 != test-v2')
+    assert outcome.status == 'failed' and error in outcome.error
+    assert not run.calls and not send.msgs and not send.docs and not outcome.sent
+    assert path.read_bytes() == before and d.read_ledger(env['dir'], WEEK) == ledger
+
+
+def test_same_week_engine_upgrade_can_replace_unsent_momentum(env):
+    seed_previous(env)
+    first = deliver(env, FakeRun(), FakeSend(fail_on={4, 5}))
+    assert first.status == 'failed' and not (set(first.sent) & set(M16))
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    assert json.loads(path.read_text())['pool_binding']['code_version'] == VERSION
+    stored = _save_upgraded_week(env)
     publish_prosperity_pool(build_pool(stored, _liquidity(stored), generated_at=WEEK + 'T09:20:00Z'),
                             env['pool'], now=NOW)
     run, send = FakeRun(), FakeSend()
@@ -511,17 +539,17 @@ def test_same_week_engine_upgrade_delivers_the_new_board(env):
     assert send.docs[0][1].endswith(f'入池 {len(env["members"])}')
     items = d.read_ledger(env['dir'], WEEK)['items']
     assert {items[k]['code_version'] for k in ('web', 'pool_text', 'health', *M16)} == {'test-v2'}
+    assert json.loads(path.read_text())['pool_binding']['code_version'] == 'test-v2'
     assert deliver(env, FakeRun(), FakeSend(), version='test-v2').status == 'already_delivered'
 
 
 def test_same_week_engine_upgrade_with_invalid_pool_clears_stale_pool_members(env):
     """Codex P2: same-week upgrade with an unbound pool must clear old version's ledger pool_members."""
     seed_previous(env, members=['OLD'])
-    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+    first = deliver(env, FakeRun(), FakeSend(fail_on={4, 5}))
+    assert first.status == 'failed' and not (set(first.sent) & set(M16))
     assert d.read_ledger(env['dir'], WEEK)['pool_members'] == env['members']
-    with ProsperityStore(env['db'], read_only=False) as s:
-        s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
-                                   code_version='test-v2'))
+    _save_upgraded_week(env)
     # env['pool'] still belongs to test-v1, so under test-v2 binding fails (members is None)
     send = FakeSend()
     out = deliver(env, FakeRun(), send, version='test-v2')
@@ -1065,21 +1093,27 @@ def test_split_refresh_runs_only_for_valid_previous_state_before_momentum(env, c
                 return subprocess.CompletedProcess(cmd, 1, '', 'split stderr')
             return done
 
-    run = SplitRun()
-    outcome = deliver(env, run, FakeSend(), refresh_splits=True)
+    broken_chain = case in {'invalid_prev', 'missing_prev'}
+    run, send = SplitRun(momentum_rc=6 if broken_chain else 0), FakeSend()
+    outcome = deliver(env, run, send, refresh_splits=True)
+    if broken_chain:
+        assert outcome.status == 'failed' and 'momentum_board.py rc=6' in outcome.error
+        assert not set(M16) & (set(outcome.sent) | d.read_ledger(env['dir'], WEEK)['items'].keys())
+        assert not any(msg.startswith(('*动量2号榜单', '*景气动量精选')) for msg in send.msgs)
+        assert run.scripts()[-1] == 'momentum_board.py' and 'refresh_stock_splits.py' not in run.scripts()
+        assert not (env['dir'] / 'out' / WEEK / 'momentum-20261003.json').exists()
+        return
+
     assert outcome.sent[-2:] == M16
     if case == 'failed':
         assert outcome.status == 'failed' and 'split_refresh' in outcome.error
     else:
         assert outcome.status == 'delivered'
-    if case in {'valid', 'failed'}:
-        assert run.scripts()[-2:] == ['refresh_stock_splits.py', 'momentum_board.py']
-        cmd, kw = run.calls[-2]
-        assert cmd[cmd.index('--symbols') + 1] == 'S01,S02,S03,X,Y'
-        assert cmd[cmd.index('--market-db') + 1] == str(env['market'])
-        assert kw['timeout'] == 300
-    else:
-        assert 'refresh_stock_splits.py' not in run.scripts()
+    assert run.scripts()[-2:] == ['refresh_stock_splits.py', 'momentum_board.py']
+    cmd, kw = run.calls[-2]
+    assert cmd[cmd.index('--symbols') + 1] == 'S01,S02,S03,X,Y'
+    assert cmd[cmd.index('--market-db') + 1] == str(env['market'])
+    assert kw['timeout'] == 300
 
 
 def test_split_targets_are_deduped_and_capped_with_held_first(capsys):

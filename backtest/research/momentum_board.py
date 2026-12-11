@@ -475,7 +475,7 @@ def check_selection(payload) -> dict:
                     or not (p['udv'] is None or p['udv'] >= 1.0)):
                 raise ValueError('momentum new pick violates ignition rule')
         else:
-            if streak < 2 or s not in trend_ok_set:
+            if not 2 <= streak <= chain['weeks'] or s not in trend_ok_set:
                 raise ValueError('momentum locked pick violates dual-lock rule')
         sel_syms.append(s)
         sel_cap_keys.append(_cap_key(s, e70_by_sym))
@@ -510,7 +510,7 @@ def check_selection(payload) -> dict:
         if (not isinstance(e, dict) or set(e) != {'symbol', 'reason', 'streak_weeks'}
                 or not isinstance(e['symbol'], str) or not _SYMBOL.fullmatch(e['symbol'])
                 or e['reason'] not in EXIT_REASONS
-                or not _is_int(e['streak_weeks']) or e['streak_weeks'] < 1):
+                or not _is_int(e['streak_weeks']) or not 1 <= e['streak_weeks'] < chain['weeks']):
             raise ValueError('momentum exited_pick invalid')
         s, reason = e['symbol'], e['reason']
         data_unavailable = s in unavailable and unavailable[s] != 'volume_missing'
