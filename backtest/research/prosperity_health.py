@@ -111,7 +111,8 @@ class PriceBook:
         adjustments, events = [], []
         n = len(self.calendar)
         for symbol in sorted(closes):
-            points = sorted((d, float(c)) for d, c in closes[symbol] if c is not None and c > 0)
+            points = sorted((d, float(c)) for d, c in closes[symbol]
+                            if c is not None and math.isfinite(c) and c > 0)
             if not points:
                 continue
             dates = [d for d, _ in points]
@@ -122,12 +123,16 @@ class PriceBook:
                 f = float(f)
                 if f == 1 or not n or fmp_date < self.calendar[0] or fmp_date > self.calendar[-1]:
                     continue
-                if max(f, 1.0 / f) < SPLIT_IGNORE_MAX:
-                    events.append((symbol, fmp_date, f, 'ignored'))
-                    continue
                 k = bisect.bisect_left(self.calendar, fmp_date)
                 lo = self.calendar[max(0, k - SPLIT_SEARCH_DAYS)]
                 hi = self.calendar[min(n - 1, k + SPLIT_SEARCH_DAYS)]
+                if not math.isfinite(f) or f <= 0:
+                    events.append((symbol, fmp_date, 0.0, 'invalid'))
+                    self._unresolved.setdefault(symbol, []).append((lo, hi))
+                    continue
+                if max(f, 1.0 / f) < SPLIT_IGNORE_MAX:
+                    events.append((symbol, fmp_date, f, 'ignored'))
+                    continue
                 state, jump = _classify_split(dates, raw, lo, hi, f)
                 if state == 'adjusted' and jump in {j for j, _ in matched}:
                     state = 'already_adjusted'           # a second record for the same jump (review #2)
@@ -182,7 +187,9 @@ class PriceBook:
             for s, d, c in conn.execute(price_sql, params):
                 closes.setdefault(s, []).append((d, c))
             for s, d, num, den in conn.execute(split_sql, params):
-                splits.setdefault(s, []).append((d, num / den))
+                factor = (num / den if math.isfinite(num) and num > 0
+                          and math.isfinite(den) and den > 0 else float('nan'))
+                splits.setdefault(s, []).append((d, factor))
 
         def _mcap(sym: str, day: str) -> Optional[float]:
             """Primary-key read; called only while cls(...) runs, never kept past this method."""
