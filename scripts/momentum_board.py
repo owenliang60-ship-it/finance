@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""M16 momentum board (mom2): stream live F2 weekly chain -> authoritative selection JSON.
+"""M16 momentum board (mom2): continue the previous selection for one live F2 week.
 
 Read-only on both databases; writes only --out (atomically).
 Frozen spec: docs/plans/2026-12-08-prosperity-m16-momentum-no2-frozen-spec.md.
 Impl plan: docs/plans/2026-12-09-prosperity-m16-momentum-no2-impl.md.
-Exit codes: 0 written; 4 invalid --out; 6 anything else (nothing written; last stderr line names reason).
+Exit codes: 0 written; 4 invalid --out or --chain-start; 6 anything else (nothing written; last stderr line names reason).
 """
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backtest.research.momentum_board import (build_payload, check_board, check_header,  # noqa: E402
+from backtest.research.momentum_board import (build_payload, chain_successor, check_board, check_header,  # noqa: E402
                                               check_pool_binding, check_selection,
-                                              load_daily_dollar_volumes, select_week)
+                                              load_daily_dollar_volumes, reject_non_finite, select_week)
 from backtest.research.prosperity_health import PriceBook  # noqa: E402
 from scripts.prosperity_web import _overwrites_input  # noqa: E402  (identity-based, APFS-safe)
 from src.data.market_store import MarketStore  # noqa: E402
@@ -34,22 +34,14 @@ from src.data.prosperity_store import ProsperityStore  # noqa: E402
 from terminal.prosperity.schemes import SCHEMES, scheme_hash  # noqa: E402
 
 
-def load_live_keys(store: ProsperityStore, as_of: str, code_version: str) -> Tuple[BoardKey, ...]:
-    """Return contiguous 7-day live weekly F2 BoardKeys up through as_of, or fail closed."""
-    _day(as_of)
-    keys = store.list_boards(
-        scheme_hash=scheme_hash(SCHEMES[POOL_SCHEME_ID]),
-        code_version=code_version,
-        board_type='weekly',
-        through=as_of,
-        mode='live',
-    )
-    if not keys or keys[-1].as_of != as_of:
-        raise ValueError('weekly_board_missing')
-    for prev_k, curr_k in zip(keys, keys[1:]):
-        if (_day(curr_k.as_of) - _day(prev_k.as_of)).days != 7:
-            raise ValueError(f'momentum_chain_gap: {prev_k.as_of} -> {curr_k.as_of}')
-    return keys
+def load_prev(path: Path, as_of: str) -> Tuple[Dict[str, int], dict]:
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'), parse_constant=reject_non_finite)
+    except FileNotFoundError as exc:
+        raise ValueError('momentum_chain_prev_missing') from exc
+    except ValueError as exc:
+        raise ValueError('momentum_chain_prev_invalid') from exc
+    return chain_successor(payload, as_of=as_of)
 
 
 def _assert_cross_week_conservation(held_prev: Dict[str, int], selection: dict, week_as_of: str) -> None:
@@ -62,65 +54,41 @@ def _assert_cross_week_conservation(held_prev: Dict[str, int], selection: dict, 
         raise ValueError(f'momentum_chain_conservation_failed: {week_as_of}')
 
 
-def replay_chain(
-    keys: Sequence[BoardKey],
+def build_week(
+    stored,
     *,
-    board_for: Callable[[BoardKey], object],
+    held_prev: Dict[str, int],
+    chain: dict,
     payload_for: Callable[[object], dict],
     pool_for: Callable[[object], Sequence[str]],
     code_version: str,
 ) -> dict:
-    """Stream-fold live weekly F2 boards one key at a time into final week's mom2 payload."""
-    if not keys:
-        raise ValueError('weekly_board_missing')
-    for prev_k, curr_k in zip(keys, keys[1:]):
-        if (_day(curr_k.as_of) - _day(prev_k.as_of)).days != 7:
-            raise ValueError(f'momentum_chain_gap: {prev_k.as_of} -> {curr_k.as_of}')
+    week_as_of = stored.board.as_of
+    try:
+        pool_symbols = sorted(set(pool_for(stored)))
+    except Exception as exc:
+        raise ValueError(f'momentum_pool_unreplayable: {week_as_of}: {exc}') from exc
+    try:
+        payload = payload_for(stored)
+    except Exception as exc:
+        raise ValueError(f'momentum_chain_week_failed: {week_as_of}: {exc}') from exc
 
-    held_prev: Dict[str, int] = {}
-    final_payload: Optional[dict] = None
-    final_pool_symbols: Optional[List[str]] = None
-    final_selection: Optional[dict] = None
-
-    for key in keys:
-        stored = board_for(key)
-        if stored is None or stored.meta.mode != 'live':
-            raise ValueError('weekly_board_missing')
-        week_as_of = stored.board.as_of
-        if week_as_of != key.as_of:
-            raise ValueError(f'momentum_chain_week_failed: {key.as_of}')
-        try:
-            pool_symbols = sorted(set(pool_for(stored)))
-        except Exception as exc:
-            raise ValueError(f'momentum_pool_unreplayable: {week_as_of}: {exc}') from exc
-        try:
-            payload = payload_for(stored)
-        except Exception as exc:
-            raise ValueError(f'momentum_chain_week_failed: {week_as_of}: {exc}') from exc
-        selection = select_week(payload['boards']['14w'], pool_symbols, held_prev)
-        _assert_cross_week_conservation(held_prev, selection, week_as_of)
-        held_prev = {p['symbol']: p['streak_weeks'] for p in selection['selected_picks']}
-        final_payload = payload
-        final_pool_symbols = pool_symbols
-        final_selection = selection
-
-    assert final_payload is not None and final_pool_symbols is not None and final_selection is not None
-    final_payload['pool_binding'] = {
-        'as_of': final_payload['as_of'],
+    selection = select_week(payload['boards']['14w'], pool_symbols, held_prev)
+    _assert_cross_week_conservation(held_prev, selection, week_as_of)
+    payload['pool_binding'] = {
+        'as_of': week_as_of,
         'scheme_id': POOL_SCHEME_ID,
         'scheme_hash': scheme_hash(SCHEMES[POOL_SCHEME_ID]),
         'code_version': code_version,
-        'pool_symbols': final_pool_symbols,
+        'pool_symbols': pool_symbols,
     }
-    final_payload['chain'] = {'weeks': len(keys), 'first_as_of': keys[0].as_of}
-    final_payload['selection'] = final_selection
-
-    check_header(final_payload)
-    check_board(final_payload)
-    check_pool_binding(final_payload, as_of=final_payload['as_of'],
-                       pool_symbols=final_pool_symbols, code_version=code_version)
-    check_selection(final_payload)
-    return final_payload
+    payload['chain'] = chain
+    payload['selection'] = selection
+    check_header(payload)
+    check_board(payload)
+    check_pool_binding(payload, as_of=week_as_of, pool_symbols=pool_symbols, code_version=code_version)
+    check_selection(payload)
+    return payload
 
 
 def write_json(payload: dict, out: Path) -> None:
@@ -144,21 +112,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument('--code-version', required=True)
     parser.add_argument('--as-of', required=True, help='board Saturday, YYYY-MM-DD')
     parser.add_argument('--out', type=Path, required=True)
+    chain_args = parser.add_mutually_exclusive_group(required=True)
+    chain_args.add_argument('--prev', type=Path, help="previous week's frozen momentum JSON")
+    chain_args.add_argument('--chain-start', help='explicit cold start on this board Saturday')
     args = parser.parse_args(argv)
+    if args.chain_start is not None and args.chain_start != args.as_of:
+        print('chain_start_must_equal_as_of', file=sys.stderr)
+        return 4
     if args.out.is_dir() or not args.out.parent.is_dir():
         print(f'--out must be a file in an existing directory: {args.out}', file=sys.stderr)
         return 4
     out = args.out.parent.resolve() / args.out.name
-    if any(_overwrites_input(out, path.resolve(), None) for path in (args.db, args.market_db)):
+    if any(_overwrites_input(out, path.resolve(), None) for path in (args.db, args.market_db, args.prev) if path is not None):
         print(f'--out would overwrite an input: {args.out}', file=sys.stderr)
         return 4
     try:
+        _day(args.as_of)
+        if args.prev is None:
+            held_prev, chain = {}, {'weeks': 1, 'first_as_of': args.as_of}
+        else:
+            held_prev, chain = load_prev(args.prev, args.as_of)
         for path in (args.db, args.market_db):
             if not path.is_file():
                 raise FileNotFoundError(f'database not found: {path.name}')
         generated_at = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
         with ProsperityStore(args.db, read_only=True) as store:
-            keys = load_live_keys(store, args.as_of, args.code_version)
+            stored = store.get_board(BoardKey(
+                'weekly', args.as_of, scheme_hash(SCHEMES[POOL_SCHEME_ID]), args.code_version,
+            ))
+            if stored is None or stored.meta.mode != 'live':
+                raise ValueError('weekly_board_missing')
             market = MarketStore(db_path=args.market_db, read_only=True)
             try:
                 def _pool_for(stored) -> List[str]:
@@ -179,9 +162,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         generated_at=generated_at,
                     )
 
-                payload = replay_chain(
-                    keys,
-                    board_for=store.get_board,
+                payload = build_week(
+                    stored,
+                    held_prev=held_prev,
+                    chain=chain,
                     payload_for=_payload_for,
                     pool_for=_pool_for,
                     code_version=args.code_version,
