@@ -1737,11 +1737,6 @@ PROSPERITY_UNSCORED_BLOCK_TITLE = "未评分标的（不代表没涨）"        
 PROSPERITY_UNSCORED_COLUMNS = ["标的", "原因"]
 PROSPERITY_UNSCORED_WIDTHS = [300, 1948]
 _PROSPERITY_POSITION = {True: "上方", False: "下方"}
-MOMENTUM_EXIT_REASON_LABELS = {
-    "dropped_from_pool": "掉出景气池",
-    "trend_broken": "跌破14周趋势",
-    "cap_evicted": "满10只优胜劣汰",
-}
 PROSPERITY_COMPASS_REASON_LABELS = {
     "prosperity_pool_missing": "景气池尚未生成",
     "prosperity_pool_stale": "景气池已过期",
@@ -1758,14 +1753,6 @@ PROSPERITY_COMPASS_REASON_LABELS = {
     "market_cap_unavailable": "当前市值数据不足",
     "prosperity_compass_error": "计算异常",
     "display_error": "显示异常",
-}
-# The momentum board's `unavailable` codes (backtest/research/momentum_board.py); never shown raw: no "_".
-MOMENTUM_UNSCORED_REASON_LABELS = {
-    "no_price": "缺价",
-    "price_gap": "价格缺口",
-    "split_unresolved": "拆股未决",
-    "split_suspect": "疑似拆股",
-    "volume_missing": "缺成交额",
 }
 
 
@@ -1792,6 +1779,7 @@ def _prosperity_compass_display(payload: dict | None) -> dict:
     momentum = payload.get("momentum") or {}
     if not momentum.get("available"):          # e.g. a payload saved before 2026-11-19: never show the whole pool
         return _prosperity_warning(momentum.get("reason") or "prosperity_momentum_invalid")
+    from backtest.research.momentum_board import UNAVAILABLE_REASON_LABELS, exit_label
     from src.data.prosperity_pool import _finite, _is_int
     from src.data.prosperity_web import _score
 
@@ -1826,20 +1814,20 @@ def _prosperity_compass_display(payload: dict | None) -> dict:
     for item in momentum.get("exited") or []:
         if not isinstance(item, dict) or not item.get("symbol") or not _is_int(item.get("streak_weeks")) or item["streak_weeks"] < 1:
             raise ValueError("prosperity exited row invalid")
-        why_label = MOMENTUM_EXIT_REASON_LABELS.get(item.get("reason"), "原因未知")
+        why_label = exit_label(item.get("reason"), item.get("unavailable_reason"))
         exited_rows.append([str(item["symbol"]), "{}（原连{}周）".format(why_label, item["streak_weeks"])])
 
     pool = payload.get("pool") or {}
     pool_count, as_of, price_date = pool.get("member_count", 0), pool.get("as_of"), momentum.get("price_date")
     new_count = sum(1 for m in picked if m["status"] == "new")
     locked_count = sum(1 for m in picked if m["status"] == "locked")
-    chain_weeks = momentum.get("chain_weeks")
     if pool_count == 0:
         head = "景气动量精选池 0 只（景气池合格为零，截至 {}，动量价至 {}）".format(as_of, price_date)
     else:
-        cold = " · 首周冷启动" if chain_weeks == 1 else ""
-        head = "动量2号精选 {} 只（新{} 锁{} 退{}，截至 {}，池 {} 只 · 前 {} 点火，价至 {}{}）".format(
-            len(picked), new_count, locked_count, len(exited_rows), as_of, pool_count, top_n, price_date, cold)
+        head = "动量2号精选 {} 只（新{} 锁{} 退{}，截至 {}，池 {} 只 · 前 {} 点火，价至 {}）".format(
+            len(picked), new_count, locked_count, len(exited_rows), as_of, pool_count, top_n, price_date)
+    if momentum.get("chain_weeks") == 1:
+        head = "⚠️ 首周冷启动 · " + head
     # Counts come from the shown rows (plan P1-1), never from the whole-pool coverage.
     subtitle = "{} | EMA30 {}/{} | 站上EMA30 {} 只".format(
         head, sum(m.get("above") is not None for m in picked), len(picked),
@@ -1865,7 +1853,7 @@ def _prosperity_compass_display(payload: dict | None) -> dict:
         m["grade"], _score(m.get("score")), price(m, "close"), price(m, "ema30"),
         _PROSPERITY_POSITION.get(m.get("above"), "—"), _format_market_cap(m.get("marketCap")),
     ] for m in picked]
-    unscored = [[str(item["symbol"]), MOMENTUM_UNSCORED_REASON_LABELS.get(item.get("reason"), "原因未知")]
+    unscored = [[str(item["symbol"]), UNAVAILABLE_REASON_LABELS.get(item.get("reason"), "原因未知")]
                 for item in momentum.get("unscored") or []]
     return {"state": "table", "subtitle": subtitle, "columns": PROSPERITY_COMPASS_COLUMNS, "rows": rows,
             "exited_rows": exited_rows, "unscored_rows": unscored}
