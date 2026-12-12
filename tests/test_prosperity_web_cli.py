@@ -36,6 +36,7 @@ def test_writes_one_page_and_leaves_db_unchanged(db, tmp_path):
     assert sha(db) == before
     html = (tmp_path / 'web.html').read_text(encoding='utf-8')
     assert html.count('<section id=') == 12
+    assert 'id="F2-w-2026-10-03"' in html and 'F0-' not in html
     assert before[:16] in html and '未标入池：未提供池文件' in html
     assert not list(tmp_path.glob('*.tmp*')) and not list(tmp_path.glob('.prosperity-web.*'))
 

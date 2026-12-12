@@ -16,7 +16,7 @@ from src.data.prosperity_pool import (LIQUIDITY_DAYS, LIQUIDITY_MIN_TOP_DAYS, LI
 from src.data.prosperity_storage import BoardKey, content_hash
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
-WEB_SCHEMES = ('F1', 'F1-rank', 'F1-exfin', 'F0')   # table-of-contents column order, same as M12 DEFAULT_SCHEMES
+WEB_SCHEMES = ('F2', 'F1', 'F1-rank', 'F1-exfin')   # table-of-contents column order (F0 omitted to stay under 12 MB)
 FAMILIES = (('growth', '成长'), ('accel', '加速'), ('quality', '质量'), ('expectation', '预期'))
 SHOWN_LABELS = ('eps_turnaround', 'eps_ttm_turnaround', 'semiannual_period')
 BOARD_BADGES = ('params_bootstrap',)                # the same on every row: shown once in the board header
@@ -296,7 +296,7 @@ def _pool_list(page: Optional[BoardPage]) -> str:
     out = ['<aside id="pool">', f'<h2>精选池 · {page.as_of}</h2>',
            f'<p class="note">{escape(page.pool_note or "")}</p>']
     if members:
-        out.append(f'<p class="m">按景气排名 · 完整周榜见 <a href="#{section_id(page)}">F1 最新周榜</a></p>')
+        out.append(f'<p class="m">按景气排名 · 完整周榜见 <a href="#{section_id(page)}">{escape(page.scheme_id)} 最新周榜</a></p>')
         head = ''.join(f'<th>{h}</th>' for h in ('排名', '代码', '名称', '行业', '评级', '分数', '前100天数'))
         body = '\n'.join(f'<tr><td>{r.rank}<td>{escape(r.symbol)}{_name_cell(r)}<td>{escape(r.sector or "—")}'
                          f'<td>{escape(r.grade or "—")}<td>{_score(r.score)}<td>{r.pool_days}/{LIQUIDITY_DAYS}'
@@ -330,7 +330,8 @@ def render_page(pages: Sequence[BoardPage], *, generated_at: str, source: Mappin
     scheme_line = ' · '.join(f'{escape(s)} {escape(hashes.get(s, "无榜"))}' for s in WEB_SCHEMES)
     pool_board = next((p for p in pages if p.scheme_id == POOL_SCHEME_ID and p.board_type == 'weekly'), None)
     no_pool_board = '' if pool_board else (
-        '<p class="note">未标入池：库中无 F1 live 周榜' + (f'（池文件：{escape(pool_error)}）' if pool_error else '')
+        f'<p class="note">未标入池：库中无 {escape(POOL_SCHEME_ID)} live 周榜'
+        + (f'（池文件：{escape(pool_error)}）' if pool_error else '')
         + '</p>\n')
     sections = '\n'.join(_section(p, [by_cell[(_row_label(p), s)] for s in WEB_SCHEMES
                                       if s != p.scheme_id and (_row_label(p), s) in by_cell]) for p in pages)

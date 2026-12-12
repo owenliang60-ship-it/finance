@@ -5,16 +5,23 @@ from pathlib import Path
 import pytest
 
 from terminal.prosperity.schemes import (
-    EXEMPT_INDUSTRIES, EXFIN_EXCLUDED_INDUSTRIES, FACTOR_SPECS, SCHEMES, SCORING_FACTORS,
+    EXEMPT_INDUSTRIES, EXFIN_EXCLUDED_INDUSTRIES, EXPECTATION_CAP, FACTOR_SPECS, GATES, SCHEMES, SCORING_FACTORS,
     check_scheme_hash, get_scheme, industry_matches, scheme_hash, validate_scheme)
 from terminal.prosperity.version import CODE_VERSION_EXCLUDED, CODE_VERSION_SOURCES, REPO_ROOT, code_version
 
 F1_WEIGHTS = {"revenue_accel": .22, "eps_accel": .13, "revenue_yoy": .10, "eps_sue": .15, "growth_4q": .05,
               "gm_yoy": .12, "gm_level": .03, "fcf_margin_yoy": .10, "surprise": .05, "revision": .05}
+EXISTING_SCHEME_HASHES = {
+    "F1": "3f268258d997bbdc",
+    "F1-rank": "0c2c2949bf3574c2",
+    "F1-exfin": "ae1a0f9df6555408",
+    "F0": "8a5f1685b88139f8",
+}
 
 
 def test_first_batch_is_the_four_north_star_schemes():
-    assert sorted(SCHEMES) == ["F0", "F1", "F1-exfin", "F1-rank"]
+    assert tuple(SCHEMES) == ("F1", "F1-rank", "F1-exfin", "F0", "F2")
+    assert EXPECTATION_CAP == pytest.approx(0.20)
     for s in SCHEMES.values():
         validate_scheme(s)
         assert abs(sum(w for _, w in s.weights) - 1.0) < 1e-9
@@ -42,6 +49,28 @@ def test_variants_differ_only_where_the_north_star_says():
     assert get_scheme("F0").gates == ("net_margin_down", "new_listing")          # D-4 已确认
 
 
+def test_f2_weights_transform_gates_and_hashes_match_plan():
+    f2 = get_scheme("F2")
+    assert f2.transform == "rank_z"
+    assert f2.gates == GATES
+    weights = dict(f2.weights)
+    assert set(weights) == set(SCORING_FACTORS)
+    assert weights["revision"] == pytest.approx(0.15)
+    assert weights["surprise"] == pytest.approx(0.05)
+    for f, w in F1_WEIGHTS.items():
+        if f not in ("surprise", "revision"):
+            assert weights[f] == pytest.approx(w * 8 / 9, abs=1e-12)
+    assert abs(sum(w for _, w in f2.weights) - 1.0) < 1e-12
+    fam = {}
+    for f, w in f2.weights:
+        fam[FACTOR_SPECS[f].family] = fam.get(FACTOR_SPECS[f].family, 0.0) + w
+    assert fam == pytest.approx({"accel": .35 * 8 / 9, "growth": .30 * 8 / 9,
+                                 "quality": .25 * 8 / 9, "expectation": .20})
+    for sid, expected_hash in EXISTING_SCHEME_HASHES.items():
+        assert scheme_hash(get_scheme(sid)) == expected_hash
+    assert scheme_hash(f2) == "ee5218c8b979a1ec"
+
+
 def test_hash_tracks_config_not_changelog_or_description():
     s = get_scheme("F1")
     h = scheme_hash(s)
@@ -53,8 +82,9 @@ def test_hash_tracks_config_not_changelog_or_description():
 
 
 def test_hashes_are_distinct_and_readers_fail_closed():
-    assert len({scheme_hash(s) for s in SCHEMES.values()}) == 4
+    assert len({scheme_hash(s) for s in SCHEMES.values()}) == 5
     assert check_scheme_hash("F1", scheme_hash(get_scheme("F1"))) is get_scheme("F1")
+    assert check_scheme_hash("F2", scheme_hash(get_scheme("F2"))) is get_scheme("F2")
     with pytest.raises(ValueError):
         check_scheme_hash("F1", "0" * 16)
     with pytest.raises(KeyError):
@@ -63,10 +93,11 @@ def test_hashes_are_distinct_and_readers_fail_closed():
 
 def test_validate_rejects_bad_configs():
     s = get_scheme("F1")
+    validate_scheme(replace(s, weights=(("revenue_accel", .80), ("surprise", .20))))
     for bad in (replace(s, weights=s.weights + (("inventory_days", .01),)),
                 replace(s, weights=(("revenue_accel", .5), ("revenue_yoy", .4))),
                 replace(s, transform="minmax"),
-                replace(s, weights=(("revenue_accel", .80), ("surprise", .20)))):   # expectation family > .10
+                replace(s, weights=(("revenue_accel", .79), ("surprise", .21)))):   # expectation family > .20
         with pytest.raises(ValueError):
             validate_scheme(bad)
 

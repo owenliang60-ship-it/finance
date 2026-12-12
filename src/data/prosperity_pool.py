@@ -1,4 +1,4 @@
-"""M10 景气精选池: F1 live weekly board, first tier (rank ≤ ceil(n/5)) ∩ STRICT/FULL ∩
+"""M10 景气精选池: F2 live weekly board, first tier (rank ≤ ceil(n/5)) ∩ STRICT/FULL ∩
 at least 31 of the last 90 trading days in the daily dollar-volume top 100 → prosperity_pool.json.
 
 Reads prosperity.db (one board) and market.db (daily_price) read-only. Not in code_version:
@@ -27,7 +27,7 @@ POOL_NAME = '景气精选池'
 POOL_SCHEMA_VERSION = 1
 POOL_MAX_AGE_DAYS = 8
 POOL_PATH = Path(os.environ.get('FINANCE_PROSPERITY_POOL_PATH', str(DATA_DIR / 'pool' / 'prosperity_pool.json')))
-POOL_SCHEME_ID = 'F1'
+POOL_SCHEME_ID = 'F2'
 POOL_GRADES = ('STRICT', 'FULL')
 LIQUIDITY_TOP = 100
 POOL_TIERS = 5                           # first tier = top 1/5 of ranked rows, same as M12 assign_tiers
@@ -395,7 +395,7 @@ def publish_prosperity_pool(payload: dict, path=POOL_PATH, *, now: Optional[date
 
 
 def pool_publisher(*, store, market, path=POOL_PATH, now=None):
-    """M9 publish hook: build this week's pool from the stored F1 live board and publish it.
+    """M9 publish hook: build this week's pool from the stored F2 live board and publish it.
 
     run_week calls it only for live weeks and marks the boards published after every hook succeeds.
     """

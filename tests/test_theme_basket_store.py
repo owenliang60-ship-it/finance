@@ -1025,4 +1025,4 @@ class TestStaticCompatibility:
         from terminal.prosperity.version import CODE_VERSION_SOURCES, code_version
         rel = "src/data/theme_basket_store.py"
         assert not any(rel == s or rel.startswith(s + "/") for s in CODE_VERSION_SOURCES)
-        assert code_version() == "4c9da30bd5001102"
+        assert code_version() == "259bbae18813efc7"

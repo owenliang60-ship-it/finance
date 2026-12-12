@@ -265,9 +265,10 @@ def test_expectation_factors_are_unknown_with_period_count():
     nz = {'surprise': {'raw': None, 'z': None, 'weight': None, 'contribution': None}}
     old = view([row('A', 1, breakdown=z), row('B', 2, breakdown=nz)], as_of='2026-05-30')
     new = view([row('A', 1, breakdown=nz), row('B', 2, breakdown=nz)], as_of='2026-08-29')
-    assert short_history([old, new], SCHEMES['F1']) == [
-        {'factor': 'surprise', 'periods': 1, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'},
-        {'factor': 'revision', 'periods': 0, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'}]
+    for sid in ('F1', 'F2'):
+        assert short_history([old, new], SCHEMES[sid]) == [
+            {'factor': 'surprise', 'periods': 1, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'},
+            {'factor': 'revision', 'periods': 0, 'latest_coverage': 0.0, 'verdict': 'UNKNOWN'}]
     assert short_history([old, new], SCHEMES['F0']) == []
 
 
@@ -635,8 +636,9 @@ def test_appendix_legend_explains_ignored():
 # --- P2-15: chapter 3 control — prosperity pool rule replayed on each frozen board ------------
 
 def _f1_weekly(as_of='2026-10-31'):
+    from src.data.prosperity_pool import POOL_SCHEME_ID
     from tests.prosperity_fixtures import storage_batch
-    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == 'F1')
+    return next(b for b in storage_batch(count=20, as_of=as_of) if b.board.scheme_id == POOL_SCHEME_ID)
 
 
 def _first_tier(stored):
@@ -719,8 +721,8 @@ def test_pool_control_stays_out_of_the_bh_family():
     top_days = {f'R{i:02d}': 45 + i for i in range(45)}
     b = book(closes)
     reps = {sid: scheme_report(views, [], b, funds, liquidity={v.as_of: top_days for v in views})
-            for sid in ('F1', 'F1-rank', 'F1-exfin', 'F0')}
-    assert apply_bh(reps)['family'] == 24
+            for sid in ('F2', 'F1', 'F1-rank', 'F1-exfin', 'F0')}
+    assert apply_bh(reps)['family'] == 30
     for rep in reps.values():
         for h in ('1', '2', '3'):
             assert 'p_bh' not in rep['chapters']['对照组']['horizons'][h]['pool']['excess']
@@ -742,3 +744,44 @@ def test_load_pool_liquidity_once_per_board_date_and_none_on_failure(tmp_path, m
     out = health.load_pool_liquidity(object(), views)
     assert out == {'d1': {'A': 31, 'B': 32, 'X': 33}, 'bad': None}
     assert calls == [(('A', 'B', 'X'), 'd1'), (('A', 'B', 'X'), 'bad')]
+
+
+def test_price_book_load_as_of_truncates_prices_splits_and_calendar(tmp_path):
+    """PIT as_of hides future prices, calendar days and later-dated split records (APH 2026-08-29 case)."""
+    from backtest.research.prosperity_health import PriceBook
+    from src.data.market_store import MarketStore
+    from tests.prosperity_fixtures import seed_prices
+
+    as_of = CAL[251]
+    future_split_day = CAL[254]   # 3 trading days (~5 calendar days) after as_of, within SPLIT_SEARCH_DAYS of CAL[250]
+    path = seed_prices(tmp_path / 'market.db', {
+        'SPY': [(d, 400.0, 10**6) for d in CAL],
+        'APH': [(d, 100.0 if k < 250 else 50.0, 1000) for k, d in enumerate(CAL)],
+    })
+    w = MarketStore(db_path=path)
+    conn = w._get_conn()
+    conn.execute(
+        "INSERT INTO fmp_stock_splits (symbol, date, numerator, denominator, split_type, source, fetched_at) "
+        "VALUES ('APH', ?, 2, 1, 'split', 'test', 't')",
+        (future_split_day,),
+    )
+    conn.commit()
+    w.close()
+
+    market = MarketStore(db_path=path, read_only=True)
+    try:
+        pit = PriceBook.load(market, ['APH'], as_of=as_of)
+        full = PriceBook.load(market, ['APH'])
+        with pytest.raises(ValueError, match='invalid date'):
+            PriceBook.load(market, ['APH'], as_of='20260829')
+    finally:
+        market.close()
+
+    assert pit.calendar[-1] == as_of
+    assert pit.last_date('APH') == as_of
+    assert pit.adjustments == ()
+    assert pit.window_closes('APH', 240, 251) == (None, 'split_suspect')
+
+    assert full.calendar[-1] == CAL[-1]
+    assert full.adjustments == (('APH', CAL[250], 2.0),)
+    assert full.window_closes('APH', 240, 251)[1] == 'ok'

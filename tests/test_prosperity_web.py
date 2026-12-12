@@ -24,7 +24,8 @@ def store(tmp_path):
 def test_pages_cover_latest_weekly_and_every_quarter_final(store):
     pages = load_pages(store, code_version='test-v1')
     assert [(p.scheme_id, p.board_type, p.as_of) for p in pages[:3]] == [
-        ('F1', 'weekly', '2026-10-03'), ('F1', 'quarter_final', '2026-10-03'), ('F1', 'quarter_final', '2026-09-26')]
+        ('F2', 'weekly', '2026-10-03'), ('F2', 'quarter_final', '2026-10-03'), ('F2', 'quarter_final', '2026-09-26')]
+    assert 'F0' not in {p.scheme_id for p in pages}
     assert len(pages) == 4 * 3
     assert len({section_id(p) for p in pages}) == len(pages)
 
@@ -79,7 +80,7 @@ def test_badges_order_demotions_labels_and_approximate_pit(store):
     assert w.badges == ('pe_redflag', 'net_margin_down', 'eps_turnaround', 'semiannual_period', 'approximate')
 
 
-F1 = scheme_hash(SCHEMES['F1'])
+F1 = scheme_hash(SCHEMES['F2'])
 
 
 def fake_liquidity(stored):
@@ -166,7 +167,7 @@ def test_pool_note_only_on_f1_latest_weekly(pool_store):
     pool = pool_for(stored)
     pages = load_pages(pool_store, code_version='test-v1', pool=pool)
     noted = [p for p in pages if p.pool_note]
-    assert [(p.scheme_id, p.board_type) for p in noted] == [('F1', 'weekly')]
+    assert [(p.scheme_id, p.board_type) for p in noted] == [('F2', 'weekly')]
     assert noted[0].pool_note.startswith('入池')
     marked = {r.symbol: r.pool_days for r in noted[0].rows if r.pool_days is not None}
     assert marked == {m['symbol']: m['top100_days'] for m in pool['members']}
@@ -262,14 +263,16 @@ def test_strict_full_open_others_folded(pages):
 
 
 def test_numbers_and_missing_families(pages):
-    html = render_page(pages, generated_at='x', source={})
-    f0 = next(p for p in pages if p.scheme_id == 'F0')
-    r = next(r for r in f0.rows if r.status == 'ranked')
-    section = html.split(f'<section id="{section_id(f0)}"')[1].split('</section>')[0]
+    f2 = next(p for p in pages if p.scheme_id == 'F2')
+    r = next(r for r in f2.rows if r.status == 'ranked')
+    r_missing = replace(r, family_scores={**r.family_scores, 'expectation': None})
+    edited = replace(f2, rows=tuple(r_missing if x.symbol == r.symbol else x for x in f2.rows))
+    html = render_page([edited], generated_at='x', source={})
+    section = html.split(f'<section id="{section_id(edited)}"')[1].split('</section>')[0]
     from src.data.prosperity_web import _score
     cells = row_of(section, r.symbol)['cells']
     assert cells[5] == _score(r.score) and cells[6] == f"{r.family_scores['growth']:.0f}"
-    assert cells[9] == '—'                                          # F0 has no expectation family
+    assert cells[9] == '—'                                          # missing expectation family renders dash
 
 
 def test_badges_in_chinese_unknown_codes_kept(pages):
@@ -301,7 +304,7 @@ def test_pool_columns_only_on_noted_board(pages_with_pool):
 
 
 def test_toc_marks_a_scheme_without_boards(pages):
-    html = render_page([p for p in pages if p.scheme_id == 'F1'], generated_at='x', source={})
+    html = render_page([p for p in pages if p.scheme_id == 'F2'], generated_at='x', source={})
     toc = html.split('id="toc"')[1].split('</nav>')[0]
     assert toc.count('无榜') == 3 * 3                               # three schemes × three rows
 
@@ -375,7 +378,7 @@ def test_no_live_weekly_board_says_why_nothing_is_marked(tmp_path):
             pages = load_pages(s, code_version='test-v1', pool=pool, pool_error=pool_error)
             html = render_page(pages, generated_at='x', source={}, pool_error=pool_error)
             head = html.split('<nav id="toc">')[0]
-            assert '未标入池：库中无 F1 live 周榜' in head
+            assert '未标入池：库中无 F2 live 周榜' in head
             assert (pool_error or '') in head
 
 
@@ -414,7 +417,7 @@ def test_pool_list_at_the_top_in_rank_order(pages_with_pool):
         [str(r.rank), r.symbol, r.name, r.sector or '—', r.grade, _score(r.score), f'{r.pool_days}/90']
         for r in members]
     assert f'精选池 · {weekly.as_of}' in block and '入池 4 只' in block
-    assert f'href="#{section_id(weekly)}"' in block
+    assert f'href="#{section_id(weekly)}"' in block and 'F2 最新周榜' in block
 
 
 def test_pool_list_says_why_when_the_pool_is_not_bound(pool_store):

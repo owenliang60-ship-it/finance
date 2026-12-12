@@ -73,6 +73,17 @@ def _is_pure_date(s: str) -> bool:
     return bool(_PURE_DATE_RE.match(s))
 
 
+def _parse_utc_timestamp(stamp: str) -> datetime:
+    """Parse an ISO-8601 timestamp with an explicit UTC offset into UTC."""
+    if not isinstance(stamp, str) or not stamp:
+        raise ValueError(f"invalid UTC timestamp: {stamp!r}")
+    iso = stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp
+    moment = datetime.fromisoformat(iso)
+    if moment.tzinfo is None:
+        raise ValueError(f"observed_at without a UTC offset: {stamp!r}")
+    return moment.astimezone(timezone.utc)
+
+
 # ---------------------------------------------------------------------------
 # FMP field definitions (camelCase as received from API)
 # ---------------------------------------------------------------------------
@@ -3723,6 +3734,13 @@ class MarketStore:
         "cashflow": "cash_flow_quarterly",
     }
 
+    _DATE_REMOVING_REPAIRS = (
+        "equivalent_fiscal_alias",
+        "reviewed_fiscal_repair",
+        "reviewed_monthly_row_removed",
+    )
+    _IDENTITY_UPDATE_REPAIR = "reviewed_identity_update"
+
     def record_vintage_in_conn(self, conn: sqlite3.Connection, symbol: str,
                                 statement: str, rows: List[Dict],
                                 observed_at: str, quality: str) -> int:
@@ -3920,58 +3938,113 @@ class MarketStore:
         return {"rows": written, "vintage_rows": vintage_rows}
 
     def known_as_of(self, symbol: str, statement: str, observed_at: str) -> List[Dict]:
-        """Strict cognition-timeline replay: per fiscal_date, the latest
-        version with `observed_at <= observed_at` param. No fallback — if
-        nothing qualifies (as-of predates the first recorded vintage), returns
-        [] rather than silently reaching into current/restated tables.
+        """Strict cognition-timeline replay over `fundamental_vintage` and
+        `fundamental_current_archive`. No fallback — if nothing qualifies
+        (as-of predates the first recorded vintage), returns [] rather than
+        silently reaching into current/restated tables.
 
-        A pure-date param uses an EXCLUSIVE next-day bound —
-        `observed_at < <date+1>T00:00:00Z` — for "as of end of that day"
-        semantics (R3-m2). A full timestamp keeps the original INCLUSIVE
-        `observed_at <= observed_at` comparison, used as-is.
+        All timestamp comparisons run in UTC (not SQLite TEXT order, so mixed
+        `+00:00`, `Z`, fractional seconds, and non-UTC offsets compare by
+        instant). A pure-date param uses an EXCLUSIVE next-day UTC midnight
+        bound (`t < <date+1>T00:00:00+00:00`); a full timestamp uses an
+        INCLUSIVE bound (`t <= observed_at`).
 
-        (Fix-round-1 Finding 2: an inclusive compare against the literal
-        string `<date>T23:59:59.999999Z` looks equivalent but isn't — SQLite
-        compares TEXT lexicographically, and a vintage stored as exactly
-        `<date>T23:59:59Z` (no fractional seconds) sorts AFTER that bound
-        because "Z" (0x5A) > "." (0x2E) at the first differing byte, so it
-        was silently excluded. The exclusive next-day bound sidesteps the
-        byte-comparison trap entirely.)
+        Repairs recorded in `fundamental_current_archive` with `archived_at`
+        inside the same window are replayed on top of the append-only vintage:
+        date-removing repairs (`_DATE_REMOVING_REPAIRS`, single-table scope)
+        drop an older raw date unless it was re-observed at/after `archived_at`
+        or restored via `keep_date` / `plan.keep_date`; surviving rows then
+        apply symbol-wide `reviewed_identity_update` date renames across the
+        three financial statement tables, breaking collisions on the final date
+        by newest UTC `observed_at` and then native target-date over renamed.
 
-        Each returned row is annotated with `_vintage_quality` and
-        `_observed_at`.
+        Each returned row preserves its raw payload fields and is annotated
+        with `_vintage_quality` and `_observed_at`.
         """
+        table = self._VINTAGE_STATEMENT_TABLES.get(statement)
+        if table is None:
+            raise ValueError(f"unknown statement: {statement!r}")
         _validate_table("fundamental_vintage")
-        if _is_pure_date(observed_at):
-            next_day = (datetime.strptime(observed_at, "%Y-%m-%d").date()
-                        + timedelta(days=1))
-            operator, bound = "<", f"{next_day.isoformat()}T00:00:00Z"
+        _validate_table("fundamental_current_archive")
+        if isinstance(observed_at, str) and _is_pure_date(observed_at):
+            next_day = date.fromisoformat(observed_at) + timedelta(days=1)
+            bound = datetime.combine(next_day, datetime.min.time(), timezone.utc)
+            inclusive = False
         else:
-            operator, bound = "<=", observed_at
+            bound = _parse_utc_timestamp(observed_at)
+            inclusive = True
         sym = symbol.upper()
         conn = self._get_conn()
         rows = conn.execute(
-            f"""
-            SELECT fiscal_date, payload, vintage_quality, observed_at FROM (
-                SELECT fiscal_date, payload, vintage_quality, observed_at,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY fiscal_date ORDER BY observed_at DESC
-                       ) AS rn
-                FROM fundamental_vintage
-                WHERE symbol = ? AND statement = ? AND observed_at {operator} ?
-            )
-            WHERE rn = 1
-            ORDER BY fiscal_date
-            """,
-            (sym, statement, bound),
+            "SELECT fiscal_date, payload, vintage_quality, observed_at "
+            "FROM fundamental_vintage "
+            "WHERE symbol = ? AND statement = ? "
+            "ORDER BY fiscal_date, observed_at",
+            (sym, statement),
         ).fetchall()
-        out = []
+        best: Dict[str, Any] = {}
         for r in rows:
+            seen = _parse_utc_timestamp(r["observed_at"])
+            if (seen <= bound) if inclusive else (seen < bound):
+                raw = r["fiscal_date"][:10]
+                if raw not in best or seen > best[raw][0]:
+                    best[raw] = (seen, r)
+        if not best:
+            return []
+
+        reasons = (*self._DATE_REMOVING_REPAIRS, self._IDENTITY_UPDATE_REPAIR)
+        stmt_tables = tuple(self._VINTAGE_STATEMENT_TABLES.values())
+        reason_marks = ",".join("?" * len(reasons))
+        table_marks = ",".join("?" * len(stmt_tables))
+        archive_rows = conn.execute(
+            "SELECT source_table, original_date, archived_at, reason, context "
+            "FROM fundamental_current_archive "
+            f"WHERE symbol = ? AND reason IN ({reason_marks}) "
+            f"AND source_table IN ({table_marks}) "
+            "ORDER BY archived_at, archive_id",
+            (sym, *reasons, *stmt_tables),
+        ).fetchall()
+        gone: Dict[str, datetime] = {}
+        kept_at: Dict[str, datetime] = {}
+        renames: Dict[str, Any] = {}
+        for r in archive_rows:
+            at = _parse_utc_timestamp(r["archived_at"])
+            if not ((at <= bound) if inclusive else (at < bound)):
+                continue
+            reason = r["reason"]
+            if reason in self._DATE_REMOVING_REPAIRS and r["source_table"] == table:
+                if r["original_date"]:
+                    day = r["original_date"][:10]
+                    gone[day] = max(at, gone.get(day, at))
+                ctx = json.loads(r["context"])
+                keep = ctx.get("keep_date") or (ctx.get("plan") or {}).get("keep_date")
+                if isinstance(keep, str) and keep:
+                    kday = keep[:10]
+                    kept_at[kday] = max(at, kept_at.get(kday, at))
+            elif reason == self._IDENTITY_UPDATE_REPAIR:
+                ctx = json.loads(r["context"])
+                new = ((ctx.get("plan") or {}).get("changes") or {}).get("date")
+                if isinstance(new, str) and new and r["original_date"]:
+                    orig = r["original_date"][:10]
+                    if orig not in renames or at > renames[orig][0]:
+                        renames[orig] = (at, new[:10])
+
+        final: Dict[str, Any] = {}
+        for raw, (seen, r) in best.items():
+            if raw in gone and gone[raw] > seen and not (
+                raw in kept_at and kept_at[raw] >= gone[raw]
+            ):
+                continue
             payload = json.loads(r["payload"])
+            if raw in renames:
+                payload["date"] = renames[raw][1]
             payload["_vintage_quality"] = r["vintage_quality"]
             payload["_observed_at"] = r["observed_at"]
-            out.append(payload)
-        return out
+            final_date = payload["date"]
+            rank = (seen, raw not in renames)
+            if final_date not in final or rank > final[final_date][0]:
+                final[final_date] = (rank, payload)
+        return [row for _, row in sorted(final.values(), key=lambda x: x[1]["date"])]
 
     def approximate_as_reported(self, symbol: str, statement: str, as_of: str) -> Dict[str, Any]:
         """Pre-golive approximate read: queries the CURRENT (latest-restated)

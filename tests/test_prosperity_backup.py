@@ -151,7 +151,7 @@ def test_retention_keeps_pre_write_point_across_noop_reruns(tmp_path):
             shutil.copyfileobj(src, dst)
         with sqlite3.connect(raw) as conn:
             return conn.execute('SELECT COUNT(*) FROM board').fetchone()[0]
-    assert boards(a) == 0 and boards(d) == 4
+    assert boards(a) == 0 and boards(d) == 5
     assert (d / 'state/runs/run-2.json').read_text() == '{"run": 2}'
 
 

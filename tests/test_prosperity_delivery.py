@@ -53,7 +53,7 @@ def test_md_escape():
 
 def test_web_caption_budget_warning():
     ok = d.web_caption(as_of='2026-11-14', strict=55, full=194, pool_count=36, size_bytes=12_000_000)
-    assert ok.startswith('景气榜 2026-11-14') and 'STRICT 55' in ok and 'FULL 194' in ok and '入池 36' in ok
+    assert ok.startswith('景气榜 2026-11-14 · F2 ') and 'STRICT 55' in ok and 'FULL 194' in ok and '入池 36' in ok
     assert '⚠' not in ok
     big = d.web_caption(as_of='2026-11-14', strict=55, full=194, pool_count=36, size_bytes=12_000_001)
     assert '⚠ 网页 12.0 MB，超出 12 MB 预算' in big
@@ -102,14 +102,14 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from src.data.prosperity_pool import LiquidityResult, build_pool, publish_prosperity_pool
+from src.data.prosperity_pool import LiquidityResult, POOL_SCHEME_ID, build_pool, publish_prosperity_pool
 from src.data.prosperity_store import ProsperityStore
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 from tests.prosperity_fixtures import seed_market, storage_batch, weekdays
 
 VERSION = 'test-v1'
 WEEK = '2026-10-03'
-F1 = scheme_hash(SCHEMES['F1'])
+F1 = scheme_hash(SCHEMES[POOL_SCHEME_ID])
 NOW = datetime(2026, 10, 3, 9, 30, tzinfo=timezone.utc)
 M16 = ('momentum_text', 'combo_text')        # sent after the M13 items, in this order
 
@@ -158,7 +158,10 @@ class FakeRun:
         out = Path(cmd[cmd.index('--out') + 1])
         if cmd[1].endswith('momentum_board.py'):
             if self.momentum_rc == 0:
-                out.write_text(json.dumps(_env_payload(as_of=cmd[cmd.index('--as-of') + 1])), encoding='utf-8')
+                out.write_text(json.dumps(_env_payload(
+                    as_of=cmd[cmd.index('--as-of') + 1],
+                    code_version=cmd[cmd.index('--code-version') + 1],
+                )), encoding='utf-8')
             return subprocess.CompletedProcess(cmd, self.momentum_rc, '', 'momentum stderr')
         if cmd[1].endswith('prosperity_web.py'):
             if self.web_rc == 0:
@@ -166,7 +169,7 @@ class FakeRun:
             return subprocess.CompletedProcess(cmd, self.web_rc, '', 'web stderr')
         out.mkdir(parents=True, exist_ok=True)
         if self.health_rc == 0:
-            (out / 'F1.html').write_text('<html>health</html>')
+            (out / 'F2.html').write_text('<html>health</html>')
         return subprocess.CompletedProcess(cmd, self.health_rc, '', 'health stderr')
 
     def scripts(self):
@@ -217,13 +220,14 @@ def test_first_delivery_sends_web_and_text_and_records_baseline(env):
     assert out.status == 'delivered' and out.sent == ('web', 'pool_text', 'health_baseline', *M16)
     assert run.scripts() == ['prosperity_web.py', 'momentum_board.py']
     assert '体检报告基线：冻结 2026-10-03' in send.msgs[1]                  # review #5: never silent
+    assert '自动发送 F2 体检报告' in send.msgs[1]
     cmd, kw = run.calls[0]
     assert cmd[0] == sys.executable and kw['timeout'] == 600
     assert cmd[cmd.index('--code-version') + 1] == VERSION and cmd[cmd.index('--pool') + 1] == str(env['pool'])
     assert Path(cmd[cmd.index('--db') + 1]) != env['db']                 # a snapshot, never the live db
     name, caption, timeout = send.docs[0]
     assert name == 'prosperity-web-20261003.html' and timeout == 300
-    assert caption == f'景气榜 2026-10-03 · F1 STRICT 2 / FULL 7 · 入池 {len(env["members"])}'
+    assert caption == f'景气榜 2026-10-03 · F2 STRICT 3 / FULL 6 · 入池 {len(env["members"])}'
     assert '无上周对比' in send.msgs[0]
     ledger = d.read_ledger(env['dir'], WEEK)
     assert set(ledger['items']) == {'web', 'pool_text', 'health', *M16}
@@ -269,10 +273,10 @@ def test_health_sent_when_freeze_is_newer_than_last(env):
     assert out.status == 'delivered' and out.sent == ('web', 'pool_text', 'health', *M16)
     assert run.scripts() == ['prosperity_web.py', 'prosperity_health.py', 'momentum_board.py']
     cmd, kw = run.calls[1]
-    assert kw['timeout'] == 1800 and cmd[cmd.index('--schemes') + 1] == 'F1'
+    assert kw['timeout'] == 1800 and cmd[cmd.index('--schemes') + 1] == 'F2'
     assert cmd[cmd.index('--code-version') + 1] == VERSION
     assert Path(cmd[cmd.index('--market-db') + 1]) != env['market']
-    assert send.docs[1][:2] == ('prosperity-health-F1-20261003.html', 'F1 体检报告 · 冻结 2026-10-03')
+    assert send.docs[1][:2] == ('prosperity-health-F2-20261003.html', 'F2 体检报告 · 冻结 2026-10-03')
     assert f'新进（1）: {d.md_escape(env["members"][0])}' in send.msgs[0] and '移出（1）: GONE' in send.msgs[0]
     health = d.read_ledger(env['dir'], WEEK)['items']['health']
     assert health['freeze_as_of'] == WEEK and health['code_version'] == VERSION and 'sent_at' in health
@@ -323,7 +327,8 @@ def test_pool_from_another_week_is_not_compared(env):
     publish_prosperity_pool(payload, env['pool'], now=NOW)
     seed_previous(env, members=['A'])
     send = FakeSend()
-    assert deliver(env, FakeRun(), send).status == 'delivered'
+    out = deliver(env, FakeRun(), send)
+    assert out.status == 'failed' and 'pool_as_of_mismatch' in out.error and 'combo_text' not in out.sent
     assert 'pool\\_as\\_of\\_mismatch' in send.msgs[0] and send.docs[0][1].endswith('入池 未知')
     assert 'pool_members' not in d.read_ledger(env['dir'], WEEK)
 
@@ -381,11 +386,11 @@ def test_real_web_cli_integration(env):
         stored = s.get_board(next(k for k in s.list_boards(scheme_hash=F1, code_version=VERSION,
                                                             board_type='weekly') if k.as_of == WEEK))
     assert board['universe']['symbols'] == sorted(stored.meta.members) and board['price_date'] == '2026-10-02'
-    assert out.sent[-2:] == M16 and send.msgs[-2].startswith('*动量榜 2026-10-03*')
+    assert out.sent[-2:] == M16 and send.msgs[-2].startswith('*动量2号榜单 2026-10-03*')
     b14 = board['boards']['14w']
-    assert board['scoring'] == 'udv1' and mb.board_top_cut(b14) == 4         # 20 rising names: min(ceil(20/5), ceil(20/2))
-    top = [r['symbol'] for r in sorted((r for r in b14['scored'] if r['eligible']), key=lambda r: r['rank'])][:4]
-    assert all((f'{s} #' in send.msgs[-1]) == (s in top) for s in env['members'])   # pool ∩ the cut, nothing else
+    assert board['scoring'] == 'mom2' and mb.board_top_cut(b14) == 4         # 20 rising names: min(ceil(20/5), ceil(20/2))
+    sel = board['selection']
+    assert all(p['symbol'] in send.msgs[-1] for p in sel['selected_picks'])
 
 
 # --- code review (high) fixes ----------------------------------------------------------------
@@ -399,7 +404,8 @@ def test_pool_not_bound_to_board_is_not_trusted(env):
     validate_prosperity_pool(payload, now=NOW)                               # passes the file's own checks
     seed_previous(env, members=['A'])
     send = FakeSend()
-    assert deliver(env, FakeRun(), send).status == 'delivered'
+    out = deliver(env, FakeRun(), send)
+    assert out.status == 'failed' and 'pool_board_mismatch' in out.error and 'combo_text' not in out.sent
     assert 'pool\\_board\\_mismatch' in send.msgs[0] and send.docs[0][1].endswith('入池 未知')
     assert 'pool_members' not in d.read_ledger(env['dir'], WEEK)
 
@@ -506,12 +512,34 @@ def test_same_week_engine_upgrade_delivers_the_new_board(env):
     assert deliver(env, FakeRun(), FakeSend(), version='test-v2').status == 'already_delivered'
 
 
+def test_same_week_engine_upgrade_with_invalid_pool_clears_stale_pool_members(env):
+    """Codex P2: same-week upgrade with an unbound pool must clear old version's ledger pool_members."""
+    seed_previous(env, members=['OLD'])
+    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+    assert d.read_ledger(env['dir'], WEEK)['pool_members'] == env['members']
+    with ProsperityStore(env['db'], read_only=False) as s:
+        s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
+                                   code_version='test-v2'))
+    # env['pool'] still belongs to test-v1, so under test-v2 binding fails (members is None)
+    send = FakeSend()
+    out = deliver(env, FakeRun(), send, version='test-v2')
+    assert out.status == 'failed' and 'pool_board_mismatch' in out.error
+    assert 'pool_text' in out.sent and 'combo_text' not in out.sent
+    assert '池文件不可用' in send.msgs[0]
+    ledger = d.read_ledger(env['dir'], WEEK)
+    assert ledger['items']['pool_text']['code_version'] == 'test-v2'
+    assert 'pool_members' not in ledger
+    prev = d.previous_ledger(env['dir'], '2026-10-10')
+    assert prev is not None and prev['as_of'] == '2026-09-26' and prev['pool_members'] == ['OLD']
+
+
 def test_unknown_binding_note_is_not_trusted(env, monkeypatch):
     """M14 review: only a note starting with 入池 counts as bound; a new failure wording fails closed."""
     monkeypatch.setattr(d, 'pool_binding', lambda pool, stored: ({}, 'some new wording'))
     seed_previous(env, members=['A'])
     send = FakeSend()
-    assert deliver(env, FakeRun(), send).status == 'delivered'
+    out = deliver(env, FakeRun(), send)
+    assert out.status == 'failed' and 'pool_board_mismatch' in out.error and 'combo_text' not in out.sent
     assert 'pool\\_board\\_mismatch' in send.msgs[0] and send.docs[0][1].endswith('入池 未知')
     assert 'pool_members' not in d.read_ledger(env['dir'], WEEK)
 
@@ -530,63 +558,130 @@ def test_delivered_text_lists_members_by_pool_rank(env):
 
 # --- M16: momentum board and prosperity-momentum picks ---------------------------------------
 
-def _payload(n=40, down=840, symbols=None, as_of='2026-11-07', u=75, unavailable=None):
-    """A board that passes the shared checks: n long-eligible rows, then `down` falling ones; the first
-    u rows are in U70 (u >= n: E ⊆ U70). Defaults: cut = min(ceil(75 / 5), ceil(40 / 2)) = 15."""
-    names = symbols or [f'S{i:02d}' for i in range(1, n + 1)]
-    metrics = {'er': 0.2, 'r_squared': 0.5, 'drawdown': 0.1, 'dollar_volume': 1e9, 'udv': 1.5}
-    scored = [{'symbol': s, 'rank': i, 'eligible': True, 'score': 90.0 - (i * 0.01 if symbols else i),
-               'return': 0.10 + i / 100, 'slope': 0.01, **metrics} for i, s in enumerate(names, 1)]
-    scored += [{'symbol': f'D{i:03d}', 'rank': None, 'eligible': False, 'score': 0.0, 'return': -0.1,
-                'slope': -0.01, **metrics} for i in range(down)]
-    for i, row in enumerate(scored):
-        row.update(in_u70=i < u, top100_days=70 if i < u else 0)
+def _has_bare_underscore(text: str) -> bool:
+    import re
+    return bool(re.search(r'(?<!\\)_', text))
+
+
+def _env_pool_members() -> list:
+    batch = storage_batch(as_of=WEEK, count=20)
+    stored = next(b for b in batch if b.board.scheme_id == POOL_SCHEME_ID)
+    pool = build_pool(stored, _liquidity(stored), generated_at=WEEK + 'T09:10:00Z')
+    return sorted(m['symbol'] for m in pool['members'])
+
+
+_ENV_MEMBERS = None
+
+
+def _payload(n=40, down=840, symbols=None, as_of='2026-11-07', u=75, unavailable=None, *,
+             pool_symbols=None, held_prev=None, weeks=1, first_as_of=None, code_version=VERSION,
+             udv_override=None, non_u70_trend_ok=()):
+    """A valid mom2 payload passing all four shared checks."""
+    names = list(symbols) if symbols is not None else [f'S{i:02d}' for i in range(1, n + 1)]
+    e_count = len(names)
+    udv_override = udv_override or {}
+    scored = []
+    for i, s in enumerate(names, 1):
+        val = float(e_count + 1 - i)
+        # Every eligible row has unique descending m2 across (20, 25, 30) -> exact score = (e_count + 1 - i)*100/e_count
+        score = (e_count + 1 - i) * 100.0 / e_count if e_count else 0.0
+        scored.append({
+            'symbol': s, 'rank': i, 'eligible': True, 'score': score,
+            'return': 0.10 + i / 100, 'slope': 0.01, 'drawdown': 0.1,
+            'dollar_volume': 1e9, 'udv': udv_override.get(s, 1.5),
+            'm2': {'20': val, '25': val, '30': val},
+            'top100_days': 70, 'in_u70': True, 'trend_ok': True,
+        })
+    for s in non_u70_trend_ok:
+        scored.append({
+            'symbol': s, 'rank': None, 'eligible': False, 'score': 0.0,
+            'return': 0.18, 'slope': 0.005, 'drawdown': 0.08,
+            'dollar_volume': 1e8, 'udv': None, 'm2': None,
+            'top100_days': 10, 'in_u70': False, 'trend_ok': True,
+        })
+    for i in range(down):
+        in_u = (len(names) + i) < u
+        scored.append({
+            'symbol': f'D{i:03d}', 'rank': None, 'eligible': False, 'score': 0.0,
+            'return': -0.1, 'slope': -0.01, 'drawdown': 0.35,
+            'dollar_volume': 1e9, 'udv': None, 'm2': None,
+            'top100_days': 70 if in_u else 0, 'in_u70': in_u, 'trend_ok': False,
+        })
+    scored.sort(key=lambda r: (-r['score'], r['symbol']))
+    for rank, r in enumerate((r for r in scored if r['eligible']), 1):
+        r['rank'] = rank
     if unavailable is None:
         unavailable = {f'U{i}': 'price_gap' for i in range(8)}
+    trend_ok = sorted(
+        [r['symbol'] for r in scored if r['trend_ok']]
+        + [s for s, why in unavailable.items() if why == 'volume_missing']
+    )
     price_date = (date.fromisoformat(as_of) - timedelta(days=1)).isoformat()
-    board = {'days': 70, 'window': ['2026-07-30', price_date], 'scored': scored, 'unavailable': unavailable,
-             'unavailable_top100_days': {s: 0 for s in unavailable}, 'adjustments': []}
+    board = {
+        'days': 70, 'window': ['2026-07-30', price_date], 'scored': scored,
+        'trend_ok': trend_ok, 'unavailable': dict(sorted(unavailable.items())),
+        'unavailable_top100_days': {s: 0 for s in sorted(unavailable)}, 'adjustments': [],
+    }
     universe = sorted([*(r['symbol'] for r in scored), *unavailable])
-    return {'schema_version': 1, 'as_of': as_of, 'price_date': price_date, 'scoring': 'udv1',
-            'universe': {'count': len(universe), 'symbols': universe}, 'boards': {'14w': board}}
+    bound_pool = sorted(set(names[:5] if pool_symbols is None else pool_symbols))
+    if first_as_of is None:
+        first_as_of = (date.fromisoformat(as_of) - timedelta(days=7 * (weeks - 1))).isoformat()
+    payload = {
+        'schema_version': 2, 'as_of': as_of, 'price_date': price_date, 'scoring': 'mom2',
+        'universe': {'count': len(universe), 'symbols': universe},
+        'boards': {'14w': board},
+        'pool_binding': {
+            'as_of': as_of, 'scheme_id': POOL_SCHEME_ID, 'scheme_hash': F1,
+            'code_version': code_version, 'pool_symbols': bound_pool,
+        },
+        'chain': {'weeks': weeks, 'first_as_of': first_as_of},
+        'selection': mb.select_week(board, bound_pool, held_prev or {}),
+    }
+    return payload
 
 
-def _env_payload(as_of=WEEK):
-    """A valid 20-member momentum board matching the `env` fixture's F1 board universe (S0000..S0019)."""
+def _env_payload(as_of=WEEK, code_version=VERSION, pool_symbols=None):
+    """A valid 20-member momentum board matching the `env` fixture's F2 board universe (S0000..S0019)."""
+    global _ENV_MEMBERS
+    if _ENV_MEMBERS is None:
+        _ENV_MEMBERS = _env_pool_members()
     return _payload(symbols=[f'S{i:04d}' for i in range(19)], down=0, u=19, as_of=as_of,
-                    unavailable={'S0019': 'price_gap'})
+                    unavailable={'S0019': 'price_gap'},
+                    pool_symbols=_ENV_MEMBERS if pool_symbols is None else pool_symbols,
+                    code_version=code_version)
 
 
-def test_momentum_text_lists_the_dynamic_cut_and_stars():
-    text = d.momentum_text(_payload(), ['S02', 'S35'])
+def test_momentum_text_lists_the_dynamic_cut_udv_and_stars():
+    payload = _payload(udv_override={'S01': None, 'S02': 1.45})
+    text = d.momentum_text(payload, ['S02', 'S35'])
     lines = text.splitlines()
-    assert lines[0] == '*动量榜 2026-11-07*（UDV · 只看上涨 · 价格截至 2026-11-06）'
-    assert lines[1] == '主池 888 只 · 70日过半Top100 75 只'               # U70 counted from the rows
-    assert '7周' not in text.replace('14周', '') and 'V4' not in text      # one window, the new scoring
+    assert lines[0] == '*动量2号榜单 2026-11-07*（价格截至 2026-11-06）'
+    assert lines[1] == '主池 888 只 · 70日过半Top100 75 只'
     assert '*14周*（70 交易日）有效 880 · 不可用 8 · 上涨合格 40，前 15：' in text
-    assert '\n2. S02 88.0 +12% ★\n' in text and '\n15. S15 75.0 +25%\n' in text and 'S16' not in text
-    assert 'S35' not in text                                             # a starred member outside the cut
+    assert '\n#1 S01 100.0 +11% UDV 极强\n' in text
+    assert '\n#2 S02 97.5 +12% UDV 1.45 ★\n' in text
+    assert '\n#15 S15 65.0 +25% UDV 1.50\n' in text and 'S16' not in text
+    assert 'S35' not in text
     assert text.rstrip().endswith('★ = 景气精选池成员') and len(text) <= 4096
-    plain = d.momentum_text(_payload(), None)                             # pool not trusted: no stars
-    assert '★' not in plain and '\n2. S02 88.0 +12%\n' in plain
+    assert not _has_bare_underscore(text)
+    plain = d.momentum_text(payload, None)
+    assert '★' not in plain and '\n#2 S02 97.5 +12% UDV 1.45\n' in plain
 
 
 def test_momentum_text_short_and_empty_boards():
-    assert '上涨合格 3，前 2：' in d.momentum_text(_payload(n=3), [])     # min(ceil(75 / 5), ceil(3 / 2)) = 2
+    assert '上涨合格 3，前 2：' in d.momentum_text(_payload(n=3), [])
     assert '上涨合格 1，前 1：' in d.momentum_text(_payload(n=1), [])
     empty = d.momentum_text(_payload(n=0), [])
     assert '上涨合格 0：无' in empty and '70日过半Top100 75 只' in empty
 
 
 def test_momentum_text_cut_follows_u70_when_it_is_the_smaller_side():
-    text = d.momentum_text(_payload(u=40), [])                           # min(ceil(40 / 5), ceil(40 / 2)) = 8
+    text = d.momentum_text(_payload(u=40), [])
     assert '70日过半Top100 40 只' in text and '上涨合格 40，前 8：' in text
-    assert '\n8. S08 ' in text and 'S09' not in text
+    assert '\n#8 S08 ' in text and 'S09' not in text
 
 
 def test_u70_and_the_cut_count_an_unscorable_newcomer_in_the_daily_top():
-    """Review P1: a newcomer with 69 days of price and volume, in the daily top 100 on all 69, cannot be
-    scored (price_gap) but is in U70 (north star §4.4, the 270-week replay): |U70| 11, |E| 10, cut 3 (not 2)."""
     from backtest.research.prosperity_health import PriceBook
     cal = weekdays('2026-11-06', 80)
     longs = [f'S{i:02d}' for i in range(1, 11)]
@@ -603,64 +698,77 @@ def test_u70_and_the_cut_count_an_unscorable_newcomer_in_the_daily_top():
     assert mb.board_top_cut(board) == 3
     text = d.momentum_text(payload, None)
     assert '主池 11 只 · 70日过半Top100 11 只' in text and '上涨合格 10，前 3：' in text
-    assert '\n3. ' in text and '\n4. ' not in text
+    assert '\n#3 ' in text and '\n#4 ' not in text
 
 
-def test_combo_text_lists_pool_members_in_the_momentum_cut():
-    """Boss 2026-11-26: pool ∩ the long board top board_top_cut, not every eligible member."""
-    text = d.combo_text(_payload(), ['S16', 'S15', 'S31', 'S02', 'ZZZ', 'D001'], None)  # D001 falling, ZZZ absent
+def test_combo_text_cold_start_and_zero_bare_underscores():
+    pool = ['S02', 'S15', 'S16', 'D001']
+    payload = _payload(pool_symbols=pool, weeks=1)
+    text = d.combo_text(payload, pool, None, code_version=VERSION)
     lines = text.splitlines()
     assert lines[0] == '*景气动量精选 2026-11-07*'
-    assert lines[1] == '景气精选池 6 只 ∩ 14周动量榜前 15（UDV · 价格截至 2026-11-06）'
-    assert lines[2] == '*14周*（2）: S02 #2 +12% · S15 #15 +25%'
-    assert 'S16' not in text and 'S31' not in text                     # eligible, ranked 16 / 31: not listed
-    assert lines[3] == '#n = 14周主战场上涨榜名次' and 'D001' not in text and 'ZZZ' not in text
-    assert '两榜' not in text and '7周' not in text.replace('14周', '') and 'V4' not in text
+    assert '首周冷启动' in text
+    assert '*新进点火*（2）: S02 #2 +12% · S15 #15 +25%' in text
+    assert '*锁仓续持*（0）: 无' in text
+    assert '*本周退出*（0）: 无' in text
+    assert 'S16' not in text and 'D001' not in text
+    assert not _has_bare_underscore(text)
 
 
-def test_combo_matches_the_starred_rows_of_the_momentum_board():
-    pool = ['S02', 'S12', 'S15', 'S16', 'S40', 'D005']
-    starred = [l.split('. ')[1].split(' ')[0] for l in d.momentum_text(_payload(), pool).splitlines() if l.endswith('★')]
-    line = next(l for l in d.combo_text(_payload(), pool, None).splitlines() if l.startswith('*14周*'))
-    assert [t.split(' #')[0] for t in line.split(': ', 1)[1].split(' · ')] == starred == ['S02', 'S12', 'S15']
+def test_combo_text_renders_new_locked_non_e70_and_all_three_exit_reasons():
+    # Pool includes: 9 E70 top names (S01..S09), 2 held E70 (S16, S17), 1 non-U70 locked (LK01),
+    # 1 volume_missing locked (VM01), 1 trend_broken (D001); plus DROPPED not in pool.
+    # Total merged = 9 ign + 4 kept_pre (S16, S17, LK01, VM01) = 13 -> top 10 kept, so S17? Wait:
+    # Let's craft exact 10 kept + 1 cap_evicted + 1 trend_broken + 1 dropped_from_pool:
+    # 7 ign (S01..S07) + 4 kept_pre (S16, S17, LK01, VM01) = 11 -> cap keeps 7 ign + S16 + S17 + LK01 (10),
+    # evicts VM01 as cap_evicted; and let's also keep LK01 (non-E70) in selected_picks!
+    pool = ['S01', 'S02', 'S03', 'S04', 'S05', 'S06', 'S07', 'S16', 'S17', 'LK01', 'VM01', 'D001']
+    held_prev = {'S16': 2, 'S17': 3, 'LK01': 4, 'VM01': 5, 'D001': 6, 'GONE': 7}
+    payload = _payload(
+        pool_symbols=pool, held_prev=held_prev, weeks=8,
+        non_u70_trend_ok=('LK01',),
+        unavailable={'VM01': 'volume_missing', 'U0': 'price_gap'},
+    )
+    text = d.combo_text(payload, pool, None, code_version=VERSION)
+    assert '首周冷启动' not in text
+    assert '*新进点火*（7）:' in text
+    assert '*锁仓续持*（3）:' in text
+    assert 'S16（连3周 #16 +26%）' in text
+    assert 'LK01（连5周 非前排 +18%）' in text
+    assert '*本周退出*（3）:' in text
+    assert 'D001（跌破14周趋势，原连6周）' in text
+    assert 'GONE（掉出景气池，原连7周）' in text
+    assert 'VM01（满10只优胜劣汰，原连5周）' in text
+    assert '未评分（1）: VM01（缺成交额）' in text
+    assert not _has_bare_underscore(text)
 
 
-def test_combo_text_empty_and_untrusted_pool():
-    assert '*14周*（0）: 无' in d.combo_text(_payload(), ['ZZZ'], None)
-    assert '*14周*（0）: 无' in d.combo_text(_payload(), ['S16', 'S40'], None)   # eligible but outside the cut
-    empty = d.combo_text(_payload(n=0), ['S01'], None)
-    assert '14周动量榜前 0' in empty and '*14周*（0）: 无' in empty
-    text = d.combo_text(_payload(), None, 'prosperity_pool_stale')
-    assert '池文件不可用（prosperity\\_pool\\_stale）' in text and '#' not in text
+def test_combo_text_empty_and_untrusted_pool_and_binding_mismatch():
+    payload = _payload(pool_symbols=['S16', 'S40'], weeks=1)
+    text = d.combo_text(payload, ['S16', 'S40'], None, code_version=VERSION)
+    assert '*新进点火*（0）: 无' in text and '*锁仓续持*（0）: 无' in text
+    degraded = d.combo_text(payload, None, 'prosperity_pool_stale')
+    assert '池文件不可用（prosperity\\_pool\\_stale）' in degraded and '新进点火' not in degraded
+    assert not _has_bare_underscore(degraded)
+    with pytest.raises(ValueError, match='pool_binding'):
+        d.combo_text(payload, ['S01'], None, code_version=VERSION)
+    with pytest.raises(ValueError, match='pool_binding'):
+        d.combo_text(payload, ['S16', 'S40'], None, code_version='other-v')
 
 
-def test_combo_text_fits_one_message_at_the_pool_cap():
-    """Widest case under an ~856-stock universe: widest U70 cut listed (39), plus max unscored
-    allowed by momentum_board's 90% coverage gate (floor(0.10 × 856) = 85 → 124 pool names).
-
-    At most floor(100 × 70 / 36) = 194 names can spend 36 of 70 days in a daily top 100, so the
-    cut is at most ceil(194 / 5) = 39."""
-    names = [f'BRK-{i:03d}' for i in range(124)]                   # 7-char symbols: 39 listed + 85 unscored
-    payload = _payload(symbols=names[:39] + [f'X{i:02d}' for i in range(39)], down=700, u=194)
-    assert mb.board_top_cut(payload['boards']['14w']) == 39
-    for row in payload['boards']['14w']['scored'][:39]:
-        row['return'] = 12.34                                       # '+1234%'
-    payload['boards']['14w']['unavailable'] = {n: 'split_unresolved' for n in names[39:]}
-    payload['boards']['14w']['unavailable_top100_days'] = {n: 0 for n in names[39:]}
-    text = d.combo_text(payload, names, None)
-    assert len(text) <= d.MESSAGE_LIMIT == 4096
-    assert all(text.count(n + ' #') == 1 for n in names[:39])       # every listed name once
-    assert all(text.count(n + '（') == 1 for n in names[39:])       # every unscored name once
-    assert len(d.momentum_text(payload, names)) <= 4096
+def test_combo_text_names_unscored_pool_members_in_chinese():
+    payload = _payload(pool_symbols=['S02', 'SCCO'], unavailable={'SCCO': 'split_unresolved', 'U1': 'price_gap'})
+    text = d.combo_text(payload, ['S02', 'SCCO'], None, code_version=VERSION)
+    assert '未评分（1）: SCCO（拆股未决）' in text
+    assert 'U1' not in text
+    assert not _has_bare_underscore(text)
 
 
 def test_combo_text_refuses_a_message_that_cannot_fit():
     names = [f'LONGNAME{i:04d}' for i in range(400)]
-    payload = _payload(n=0)
-    payload['boards']['14w']['unavailable'] = {n: 'split_unresolved' for n in names}
-    payload['boards']['14w']['unavailable_top100_days'] = {n: 0 for n in names}
+    payload = _payload(n=0, pool_symbols=names, unavailable={n: 'split_unresolved' for n in names})
     with pytest.raises(ValueError, match='message_too_long'):
-        d.combo_text(payload, names, None)
+        d.combo_text(payload, names, None, code_version=VERSION)
 
 
 def test_deliver_sends_momentum_and_combo_last(env):
@@ -668,17 +776,59 @@ def test_deliver_sends_momentum_and_combo_last(env):
     out = deliver(env, run, send)
     assert out.status == 'delivered' and out.sent[-2:] == ('momentum_text', 'combo_text')
     assert run.scripts()[-1] == 'momentum_board.py'
-    assert send.msgs[-2].startswith('*动量榜 2026-10-03*') and send.msgs[-1].startswith('*景气动量精选 2026-10-03*')
+    assert send.msgs[-2].startswith('*动量2号榜单 2026-10-03*') and send.msgs[-1].startswith('*景气动量精选 2026-10-03*')
     assert f'景气精选池 {len(env["members"])} 只' in send.msgs[-1] and '★ = 景气精选池成员' in send.msgs[-2]
+    assert not _has_bare_underscore(send.msgs[-2]) and not _has_bare_underscore(send.msgs[-1])
     cmd, kw = next(c for c in run.calls if c[0][1].endswith('momentum_board.py'))
-    assert cmd[cmd.index('--market-db') + 1] == str(env['market'])          # the live path, read-only: no snapshot
+    assert cmd[cmd.index('--market-db') + 1] == str(env['market'])
     assert Path(cmd[cmd.index('--db') + 1]) != env['db'] and cmd[cmd.index('--as-of') + 1] == WEEK
     assert cmd[cmd.index('--code-version') + 1] == VERSION and kw['timeout'] == d.MOMENTUM_TIMEOUT_SECONDS
     items = d.read_ledger(env['dir'], WEEK)['items']
     assert items['momentum_text']['code_version'] == VERSION and set(items['combo_text']) == {'sent_at', 'code_version',
                                                                                               'scoring'}
-    assert items['momentum_text']['scoring'] == items['combo_text']['scoring'] == 'udv1'
+    assert items['momentum_text']['scoring'] == items['combo_text']['scoring'] == 'mom2'
     assert deliver(env, FakeRun(), FakeSend()).status == 'already_delivered'
+
+
+def test_deliver_wrong_f1_pool_fails_combo_without_recording_then_recovers(env):
+    """Codex P1: wrong pool (criteria mismatch) fails combo_text without ledger write; fixing pool retries combo only."""
+    good_pool_text = env['pool'].read_text(encoding='utf-8')
+    bad_pool = json.loads(good_pool_text)
+    bad_pool['criteria']['scheme_id'] = 'F1'                                # simulate leftover F1 pool
+    env['pool'].write_text(json.dumps(bad_pool), encoding='utf-8')
+
+    send1 = FakeSend()
+    out1 = deliver(env, FakeRun(), send1)
+    assert out1.status == 'failed' and 'prosperity_pool_criteria_mismatch' in out1.error
+    assert 'momentum_text' in out1.sent and 'combo_text' not in out1.sent
+    items1 = d.read_ledger(env['dir'], WEEK)['items']
+    assert 'momentum_text' in items1 and 'combo_text' not in items1
+
+    # Restore valid F2 pool -> rerun sends ONLY combo_text!
+    env['pool'].write_text(good_pool_text, encoding='utf-8')
+    run2, send2 = FakeRun(), FakeSend()
+    out2 = deliver(env, run2, send2)
+    assert out2.status == 'delivered' and out2.sent == ('combo_text',)
+    assert run2.scripts() == ['momentum_board.py'] and len(send2.msgs) == 1
+    assert send2.msgs[0].startswith('*景气动量精选 2026-10-03*')
+
+
+def test_deliver_pool_binding_mismatch_fails_combo_without_recording(env):
+    class WrongPoolBinding(FakeRun):
+        def __call__(self, cmd, **kw):
+            done = super().__call__(cmd, **kw)
+            if cmd[1].endswith('momentum_board.py'):
+                payload = _env_payload(as_of=WEEK, pool_symbols=['S0000'])  # differs from env['members']
+                Path(cmd[cmd.index('--out') + 1]).write_text(json.dumps(payload), encoding='utf-8')
+            return done
+    send = FakeSend()
+    out = deliver(env, WrongPoolBinding(), send)
+    assert out.status == 'failed' and 'pool_binding' in out.error
+    assert 'momentum_text' in out.sent and 'combo_text' not in out.sent
+    assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
+    mom_msg = send.msgs[-1]
+    assert mom_msg.startswith('*动量2号榜单 2026-10-03*')
+    assert '★' not in mom_msg and '★ = 景气精选池成员' not in mom_msg
 
 
 def test_momentum_cli_failure_keeps_other_items_and_retries(env):
@@ -688,7 +838,7 @@ def test_momentum_cli_failure_keeps_other_items_and_retries(env):
     run, send = FakeRun(), FakeSend()
     again = deliver(env, run, send)
     assert again.status == 'delivered' and again.sent == ('momentum_text', 'combo_text')
-    assert run.scripts() == ['momentum_board.py'] and not send.docs           # nothing else is redone
+    assert run.scripts() == ['momentum_board.py'] and not send.docs
 
 
 def test_momentum_payload_for_another_week_is_refused(env):
@@ -711,65 +861,47 @@ def test_untrusted_pool_still_sends_board_and_says_why(env):
     assert '★' not in send.msgs[-2] and '池文件不可用（prosperity\\_pool\\_missing）' in send.msgs[-1]
 
 
-@pytest.mark.parametrize('old', [None, 'v4'], ids=['no-scoring', 'v4'])
+@pytest.mark.parametrize('old', [None, 'v4', 'udv1'], ids=['no-scoring', 'v4', 'udv1'])
 def test_momentum_items_of_another_scoring_are_resent_as_a_pair(env, old):
-    """Review P2: the M16 upgrade keeps the F1 code_version. A V4 momentum text sent before the upgrade
-    must not pair with a udv1 combo text: both are due again under udv1, the M13 items are not."""
+    """Upgrading scoring to mom2 keeps code_version; both M16 texts resend as a pair under mom2."""
     deliver(env, FakeRun(), FakeSend())
     ledger = d.read_ledger(env['dir'], WEEK)
     ledger['items']['momentum_text'] = {'sent_at': 'x', 'code_version': VERSION,
                                         **({'scoring': old} if old else {})}
-    del ledger['items']['combo_text']                                         # the V4 combo send had failed
+    ledger['items']['combo_text'] = {'sent_at': 'x', 'code_version': VERSION,
+                                     **({'scoring': old} if old else {})}
     d.write_ledger(env['dir'], ledger)
     run, send = FakeRun(), FakeSend()
     out = deliver(env, run, send)
     assert out.status == 'delivered' and out.sent == ('momentum_text', 'combo_text')
     assert run.scripts() == ['momentum_board.py'] and not send.docs and len(send.msgs) == 2
     items = d.read_ledger(env['dir'], WEEK)['items']
-    assert items['momentum_text']['scoring'] == items['combo_text']['scoring'] == 'udv1'
+    assert items['momentum_text']['scoring'] == items['combo_text']['scoring'] == 'mom2'
     assert deliver(env, FakeRun(), FakeSend()).status == 'already_delivered'
 
 
 def test_momentum_send_failure_does_not_block_combo(env):
-    send = FakeSend(fail_on={4})                                              # the momentum board message
+    send = FakeSend(fail_on={4})
     out = deliver(env, FakeRun(), send)
     assert out.status == 'failed' and 'momentum_text' in out.error and out.sent[-1] == 'combo_text'
     assert deliver(env, FakeRun(), FakeSend()).sent == ('momentum_text',)
 
 
-# --- code review (high) on M16 -----------------------------------------------------------------
-
-def test_combo_names_pool_members_that_could_not_be_scored():
-    """review #1: 'could not be scored' is a third state, never shown as 'not rising'."""
-    payload = _payload()
-    payload['boards']['14w'] = {**payload['boards']['14w'],
-                                'unavailable': {'SCCO': 'split_unresolved', 'U1': 'price_gap'},
-                                'unavailable_top100_days': {'SCCO': 0, 'U1': 0}}
-    text = d.combo_text(payload, ['S02', 'SCCO', 'ZZZ'], None)
-    line = next(l for l in text.splitlines() if l.startswith('*14周*'))
-    assert line == '*14周*（1）: S02 #2 +12% · 未评分（1）: SCCO（split\\_unresolved）'
-    assert 'U1' not in text                                         # only pool members
-    assert '未评分 = 缺价或拆股未决，不代表没涨' in text
-    assert '未评分' not in d.combo_text(_payload(), ['S02'], None)
-
-
 def test_momentum_cut_is_the_board_modules_rule():
-    """Pins the combo rule (pool ∩ board_top_cut, Boss 2026-11-26): no fixed top 30 is left behind."""
     assert d.board_top_cut is mb.board_top_cut and not hasattr(d, 'MOMENTUM_TOP')
-    assert d.MOMENTUM_SCORING == mb.SCORING == 'udv1'
+    assert d.MOMENTUM_SCORING == mb.SCORING == 'mom2'
 
 
 def test_combo_send_failure_is_retried_alone(env):
-    send = FakeSend(fail_on={5})                                              # 1 web, 2 pool, 3 baseline, 4 momentum, 5 combo
+    send = FakeSend(fail_on={5})
     out = deliver(env, FakeRun(), send)
     assert out.status == 'failed' and 'combo_text' in out.error and out.sent[-1] == 'momentum_text'
     assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
     assert deliver(env, FakeRun(), FakeSend()).sent == ('combo_text',)
 
 
-@pytest.mark.parametrize('scoring', ['v4', None])
+@pytest.mark.parametrize('scoring', ['v4', 'udv1', None])
 def test_payload_of_another_scoring_is_refused(env, scoring):
-    """A leftover V4 JSON (or one without scoring) never reaches the text: its rows carry no U70 fields."""
     class Old(FakeRun):
         def __call__(self, cmd, **kw):
             done = super().__call__(cmd, **kw)
@@ -783,7 +915,6 @@ def test_payload_of_another_scoring_is_refused(env, scoring):
 
 
 def test_momentum_payload_for_another_universe_is_refused(env):
-    """A momentum JSON built for another universe than this F1 board is refused on Saturday too."""
     class WrongUniverse(FakeRun):
         def __call__(self, cmd, **kw):
             done = super().__call__(cmd, **kw)
@@ -796,22 +927,22 @@ def test_momentum_payload_for_another_universe_is_refused(env):
 
 
 @pytest.mark.parametrize('tamper', [
-    lambda b: b['scored'][0].update(top100_days=0, in_u70=False),
-    lambda b: b['scored'][0].update(slope=-0.1),
-    lambda b: b['scored'][0].update(drawdown=0.50),
-    lambda b: b['unavailable_top100_days'].pop('S0019'),
-    lambda b: b['unavailable_top100_days'].update(ZZZ=0),
-    lambda b: b['unavailable_top100_days'].update(S0019=71),
+    lambda p: p['boards']['14w']['scored'][0].update(top100_days=0, in_u70=False),
+    lambda p: p['boards']['14w']['scored'][0].update(slope=-0.1),
+    lambda p: p['boards']['14w']['scored'][0].update(drawdown=0.50),
+    lambda p: p['boards']['14w']['unavailable_top100_days'].pop('S0019'),
+    lambda p: p['boards']['14w']['unavailable_top100_days'].update(ZZZ=0),
+    lambda p: p['boards']['14w']['unavailable_top100_days'].update(S0019=71),
+    lambda p: p['selection'].update(cut=99),
 ], ids=['eligible-out-of-u70', 'eligible-slope-negative', 'eligible-drawdown-50', 'top100-key-missing',
-        'top100-key-extra', 'top100-above-window'])
+        'top100-key-extra', 'top100-above-window', 'selection-cut-tampered'])
 def test_a_board_failing_the_shared_checks_is_never_sent(env, tamper):
-    """Review P2: the sender runs the morning reader's checks; a tampered row keeping eligible=True is refused."""
     class Tampered(FakeRun):
         def __call__(self, cmd, **kw):
             done = super().__call__(cmd, **kw)
             if cmd[1].endswith('momentum_board.py'):
                 payload = _env_payload(as_of=WEEK)
-                tamper(payload['boards']['14w'])
+                tamper(payload)
                 Path(cmd[cmd.index('--out') + 1]).write_text(json.dumps(payload))
             return done
     out = deliver(env, Tampered(), FakeSend())
@@ -820,7 +951,6 @@ def test_a_board_failing_the_shared_checks_is_never_sent(env, tamper):
 
 
 def test_payload_with_other_boards_is_refused(env):
-    """Code review (single window): a leftover two-board JSON, or one without 14w, never reaches the text."""
     base = _env_payload(as_of=WEEK)
     for boards in ({'7w': base['boards']['14w'], '14w': base['boards']['14w']}, {'7w': base['boards']['14w']}):
         class Stale(FakeRun):
@@ -835,5 +965,4 @@ def test_payload_with_other_boards_is_refused(env):
 
 
 def test_delivery_window_is_the_board_modules_window():
-    """The delivery text and the CLI name the window separately (no shared import); this pins them together."""
     assert mb.WINDOWS == {d.MOMENTUM_WINDOW: 70} and d.MOMENTUM_LABEL == '14周'

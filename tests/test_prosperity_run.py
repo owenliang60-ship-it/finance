@@ -46,7 +46,7 @@ def test_week_compute_once_and_empty_publishers_do_not_mark(env):
     calls = []
     opts = options(env, calls)
     first = run_week(**opts)
-    assert first.exit_code == 0 and len(first.keys) == 4
+    assert first.exit_code == 0 and len(first.keys) == 5
     assert all(env[1].publication_state(k).published_at is None for k in first.keys)
     assert run_week(**opts).exit_code == 0
     assert calls == ['2026-10-24']
@@ -75,7 +75,7 @@ def test_hard_gate_and_replay_never_publish(env):
     assert run_week(**opts).exit_code == 3
     assert not calls
     replay = run_week(**{**opts, 'saturday': '2026-10-17', 'mode': 'replay', 'publishers': (publications.append,)})
-    assert replay.exit_code == 0 and len(replay.keys) == 4 and not publications
+    assert replay.exit_code == 0 and len(replay.keys) == 5 and not publications
     assert run_week(**{**opts, 'mode': 'replay'}).exit_code == 4
 
 
@@ -89,8 +89,9 @@ def test_freeze_eight_boards_and_next_week_uses_params(env):
     opts.update(saturday='2026-12-26', now=lambda: freeze_now,
                 packet_builder=builder_with(calls, {'2026-12-26': '2026Q3'}))
     out = run_week(**opts)
-    assert out.exit_code == 0 and len(out.keys) == 8
-    for k in out.keys[4:]:
+    assert out.exit_code == 0 and len(out.keys) == 10
+    assert all(k.board_type == 'quarter_final' for k in out.keys[5:])
+    for k in out.keys[5:]:
         assert env[1].get_board(k).meta.frozen_at == '2026-12-26T12:30:00Z'
     later = run_week(**{**opts, 'saturday': '2027-01-02', 'mode': 'replay',
                         'now': lambda: datetime(2027, 1, 9, 9, tzinfo=timezone.utc)})
@@ -125,7 +126,7 @@ def test_candidate_receipt_prevents_rejudging_and_detects_pending_drift(env, mon
     assert bad.exit_code == 6 and 'recovery_input_changed' in bad.error
     assert calls[-1] == '2026-12-26' and calls.count('2026-09-26') == 1
     recovered = rebuild_freeze_chain(**opts)
-    assert recovered.exit_code == 0 and len(recovered.keys) == 8
+    assert recovered.exit_code == 0 and len(recovered.keys) == 10
     assert all(k.as_of == '2026-12-26' for k in recovered.keys)
     assert calls.count('2026-09-26') == 1                                     # the frozen quarter is not re-judged
     candidates = state_path(env[1]) / 'candidates'
@@ -145,7 +146,9 @@ def test_partial_freeze_is_not_published(env):
     from src.data.prosperity_run import run_week
     from tests.prosperity_fixtures import storage_batch
     batch = storage_batch(as_of='2026-10-24', code_version='test-m9', freeze=True)
-    env[1].save_batch(batch[:5])
+    partial = batch[:6]
+    assert sum(b.meta.board_type == 'quarter_final' for b in partial) == 1
+    env[1].save_batch(partial)
     published = []
     out = run_week(**{**options(env, []), 'publishers': (published.append,)})
     assert out.exit_code == 6 and 'partial_freeze' in out.error
@@ -175,7 +178,7 @@ def test_version_rebuild_preserves_old_rows(env):
     old = rebuild_freeze_chain(**opts, version='old')
     frozen = [env[1].get_board(k) for k in old.keys]
     new = rebuild_freeze_chain(**opts, version='new')
-    assert old.exit_code == new.exit_code == 0 and len(new.keys) == 8
+    assert old.exit_code == new.exit_code == 0 and len(new.keys) == 10
     assert [env[1].get_board(k) for k in old.keys] == frozen
 
 
@@ -209,7 +212,8 @@ def test_live_pending_retry_rebuilds_at_original_cutoff(env, monkeypatch):
     clock[0] = datetime(2026, 12, 26, 12, 30, tzinfo=timezone.utc)
     out = run_week(**opts)
     assert out.exit_code == 0 and cutoffs[-1] == 8
-    assert all(env[1].get_board(k).meta.frozen_at == '2026-12-26T08:30:00Z' for k in out.keys[4:])
+    assert len(out.keys[5:]) == 5 and all(k.board_type == 'quarter_final' for k in out.keys[5:])
+    assert all(env[1].get_board(k).meta.frozen_at == '2026-12-26T08:30:00Z' for k in out.keys[5:])
 
 
 def test_stale_live_pending_receipt_is_retired_by_next_week_chain(env, monkeypatch):
@@ -237,7 +241,7 @@ def test_stale_live_pending_receipt_is_retired_by_next_week_chain(env, monkeypat
     out = run_week(**{**opts, 'saturday': '2027-01-02'})
     assert out.exit_code == 0, out.error
     chain = [k for k in out.detail['chain_keys'] if k['as_of'] == '2026-12-26']
-    assert len(chain) == 8
+    assert len(chain) == 10
     from src.data.prosperity_storage import BoardKey
     for k in chain:
         meta = env[1].get_board(BoardKey(**k)).meta
@@ -259,10 +263,10 @@ def test_replay_week_before_the_freeze_date_does_not_block_chain(env):
     opts = {**options(env, calls), 'mode': 'replay', 'saturday': '2026-09-19',
             'start_quarter': '2026Q2', 'packet_builder': build}
     week = run_week(**opts)
-    assert week.exit_code == 0 and len(week.keys) == 4
+    assert week.exit_code == 0 and len(week.keys) == 5
     result = rebuild_freeze_chain(market=env[0], store=env[1], through='2026-09-26',
         start_quarter='2026Q2', now=lambda: NOW, version='test-m9', packet_builder=build)
-    assert result.exit_code == 0 and len(result.keys) == 8
+    assert result.exit_code == 0 and len(result.keys) == 10
     assert all(k.as_of == '2026-09-26' for k in result.keys)
     assert calls.count('2026-09-19') == 1 and calls.count('2026-09-26') == 1
 
@@ -294,12 +298,12 @@ def test_missed_freeze_week_is_replayed_on_its_date_next_week(env):
         'coverage': {'fundamental_ready': {'ratio': .96}}}}))
     out = run_week(**{**options(env, calls), 'saturday': '2027-01-02', 'packet_builder': build,
                       'now': lambda: datetime(2027, 1, 2, 9, tzinfo=timezone.utc)})
-    assert out.exit_code == 0 and len(out.keys) == 4                         # this week: weekly boards only
+    assert out.exit_code == 0 and len(out.keys) == 5                         # this week: weekly boards only
     assert all(k.as_of == '2027-01-02' and k.board_type == 'weekly' for k in out.keys)
     chain = [BoardKey(**k) for k in out.detail['chain_keys']]
-    assert len(chain) == 8 and {k.as_of for k in chain} == {'2026-12-26'}     # the planned date, not 01-02
+    assert len(chain) == 10 and {k.as_of for k in chain} == {'2026-12-26'}     # the planned date, not 01-02
     finals = [k for k in chain if k.board_type == 'quarter_final']
-    assert len(finals) == 4
+    assert len(finals) == 5
     assert all(env[1].get_board(k).meta.mode == 'replay'
                and env[1].get_board(k).meta.frozen_at == '2026-12-27T00:00:00Z' for k in finals)
     assert all(env[1].get_board(k).board.frozen_as_of == '2026-12-26' for k in out.keys)

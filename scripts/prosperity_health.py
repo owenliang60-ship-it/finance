@@ -9,7 +9,7 @@ content: pass a self-contained `.backup` snapshot so its SHA256 covers every byt
 6 an input database changed while it was read (nothing written). 3 also covers an empty trading
 calendar (no SPY prices in market.db).
 
-The BH family always covers all four registered schemes, whatever --schemes selects, so a
+The BH family always covers all five registered schemes, whatever --schemes selects, so a
 subset run reports the same p_bh as the full run.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ from src.data.prosperity_store import ProsperityStore  # noqa: E402
 from terminal.prosperity.schemes import SCHEMES, scheme_hash  # noqa: E402
 from terminal.prosperity.version import code_version  # noqa: E402
 
-DEFAULT_SCHEMES = ('F1', 'F1-rank', 'F1-exfin', 'F0')
+DEFAULT_SCHEMES = ('F2', 'F1', 'F1-rank', 'F1-exfin', 'F0')
 
 
 BH_SCHEMES = DEFAULT_SCHEMES                 # fixed BH family: every scheme, every run (review #4)
@@ -90,6 +90,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "SELECT as_of FROM board WHERE board_type='weekly' AND mode='live' AND scheme_hash=? "
                 'AND code_version=? ORDER BY as_of', (h, version)).fetchall()
             weekly[sid] = [board_view(store.get_board(BoardKey('weekly', r[0], h, version))) for r in live]
+
+    ref_sid = computed[0]
+    ref_periods = [(v.quarter_label, v.as_of) for v in boards[ref_sid]]
+    for sid in computed[1:]:
+        periods = [(v.quarter_label, v.as_of) for v in boards[sid]]
+        if periods != ref_periods:
+            missing = [p for p in ref_periods if p not in periods]
+            extra = [p for p in periods if p not in ref_periods]
+            print(f'quarter_final periods mismatch ({ref_sid} vs {sid}): missing={missing} extra={extra}',
+                  file=sys.stderr)
+            return 3
 
     symbols = {r.symbol for views in boards.values() for v in views for r in v.rows if r.status != 'excluded'}
     market = MarketStore(db_path=args.market_db, read_only=True)

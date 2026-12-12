@@ -504,15 +504,17 @@ def _compute_signal_betas(
 
 
 def _prosperity_momentum_summary(momentum: dict) -> dict:
-    """What 0d keeps of load_prosperity_momentum_picks: the picks and their week, or why there are none."""
+    """What 0d keeps of load_prosperity_momentum_picks: the picks, exits and week, or why there are none."""
     if not momentum.get("available"):
         extra = {"error": momentum["error"]} if "error" in momentum else {}
         return {"available": False, "reason": momentum.get("reason") or "prosperity_momentum_invalid",
-                "picks": [], "unscored": [], **extra}
+                "picks": [], "exited": [], "unscored": [], **extra}
     picks = list(momentum.get("picks") or [])
     return {"available": True, "reason": None,
-            **{key: momentum.get(key) for key in ("as_of", "price_date", "window", "days", "top_n")},
-            "pick_count": len(picks), "picks": picks, "unscored": list(momentum.get("unscored") or [])}
+            **{key: momentum.get(key) for key in ("as_of", "price_date", "window", "days", "top_n", "chain_weeks")},
+            "pick_count": len(picks), "picks": picks,
+            "exited": list(momentum.get("exited") or []),
+            "unscored": list(momentum.get("unscored") or [])}
 
 
 def _build_prosperity_compass(price_frames: dict, as_of: str, scan) -> dict:
@@ -1723,15 +1725,23 @@ def format_section_volume_concentration(payload: dict) -> str:
 # --- 0d. 景气动量精选池（试运行）: M14 pool binding + M16 momentum picks (2026-11-19) -----------------
 
 PROSPERITY_COMPASS_TITLE = "0d. 景气动量精选池（试运行）"
-PROSPERITY_COMPASS_COLUMNS = ["标的", "动量名次", "14周涨幅", "景气排名", "评级", "景气分", "收盘", "EMA30", "相对EMA30",
+PROSPERITY_COMPASS_COLUMNS = ["标的", "状态·名次", "14周涨幅", "景气排名", "评级", "景气分", "收盘", "EMA30", "相对EMA30",
                               "当前市值"]
 PROSPERITY_COMPASS_WIDTHS = [170, 150, 160, 150, 140, 130, 190, 170, 160, 170]
-PROSPERITY_MEMBERS_TITLE = "按 14 周动量名次排序"
+PROSPERITY_MEMBERS_TITLE = "按动量2号优先级排序"
+PROSPERITY_EXITED_TITLE = "0d. 本周退出标的"                            # HTML block heading
+PROSPERITY_EXITED_BLOCK_TITLE = "本周退出标的"                          # image block title
+PROSPERITY_EXITED_COLUMNS = ["标的", "退出说明"]
 PROSPERITY_UNSCORED_TITLE = "0d. 未评分标的（不代表没涨）"           # HTML block heading
 PROSPERITY_UNSCORED_BLOCK_TITLE = "未评分标的（不代表没涨）"         # image block title
 PROSPERITY_UNSCORED_COLUMNS = ["标的", "原因"]
 PROSPERITY_UNSCORED_WIDTHS = [300, 1948]
 _PROSPERITY_POSITION = {True: "上方", False: "下方"}
+MOMENTUM_EXIT_REASON_LABELS = {
+    "dropped_from_pool": "掉出景气池",
+    "trend_broken": "跌破14周趋势",
+    "cap_evicted": "满10只优胜劣汰",
+}
 PROSPERITY_COMPASS_REASON_LABELS = {
     "prosperity_pool_missing": "景气池尚未生成",
     "prosperity_pool_stale": "景气池已过期",
@@ -1791,25 +1801,45 @@ def _prosperity_compass_display(payload: dict | None) -> dict:
 
     members = {m["symbol"]: m for m in payload.get("members") or []}
     picked = []
-    for pick in sorted(momentum.get("picks") or [], key=lambda p: (p["momentum_rank"], p["symbol"])):
+    for pick in momentum.get("picks") or []:
         member = members.get(pick["symbol"])
         if member is None:
             raise ValueError("prosperity pick {} missing from the scanned pool".format(pick["symbol"]))
-        row = {**member, "momentum_rank": pick["momentum_rank"], "momentum_return": pick["momentum_return"]}
-        if (not _is_int(row["momentum_rank"]) or not 1 <= row["momentum_rank"] <= top_n
-                or not _finite(row["momentum_return"])
+        status = pick.get("status")
+        streak = pick.get("streak_weeks")
+        m_rank = pick.get("momentum_rank")
+        m_ret = pick.get("momentum_return")
+        row = {**member, "status": status, "streak_weeks": streak,
+               "momentum_rank": m_rank, "momentum_return": m_ret}
+        rank_ok = (m_rank is None) if status == "locked" else False
+        if _is_int(m_rank):
+            rank_ok = (1 <= m_rank <= top_n) if status == "new" else (m_rank >= 1)
+        ret_ok = (m_ret is None) or _finite(m_ret)
+        streak_ok = _is_int(streak) and ((streak == 1) if status == "new" else (streak >= 2))
+        if (status not in ("new", "locked") or not streak_ok or not rank_ok or not ret_ok
                 or not _is_int(row.get("rank")) or row["rank"] < 1
                 or not isinstance(row.get("grade"), str) or not row["grade"]):
             raise ValueError("prosperity pick {} has an invalid row".format(pick["symbol"]))
         picked.append(row)
 
+    exited_rows = []
+    for item in momentum.get("exited") or []:
+        if not isinstance(item, dict) or not item.get("symbol") or not _is_int(item.get("streak_weeks")) or item["streak_weeks"] < 1:
+            raise ValueError("prosperity exited row invalid")
+        why_label = MOMENTUM_EXIT_REASON_LABELS.get(item.get("reason"), "原因未知")
+        exited_rows.append([str(item["symbol"]), "{}（原连{}周）".format(why_label, item["streak_weeks"])])
+
     pool = payload.get("pool") or {}
     pool_count, as_of, price_date = pool.get("member_count", 0), pool.get("as_of"), momentum.get("price_date")
+    new_count = sum(1 for m in picked if m["status"] == "new")
+    locked_count = sum(1 for m in picked if m["status"] == "locked")
+    chain_weeks = momentum.get("chain_weeks")
     if pool_count == 0:
         head = "景气动量精选池 0 只（景气池合格为零，截至 {}，动量价至 {}）".format(as_of, price_date)
     else:
-        head = "景气动量精选池 {} 只（截至 {}，景气池 {} 只 ∩ 14周动量榜前 {}，动量价至 {}）".format(
-            len(picked), as_of, pool_count, top_n, price_date)
+        cold = " · 首周冷启动" if chain_weeks == 1 else ""
+        head = "动量2号精选 {} 只（新{} 锁{} 退{}，截至 {}，池 {} 只 · 前 {} 点火，价至 {}{}）".format(
+            len(picked), new_count, locked_count, len(exited_rows), as_of, pool_count, top_n, price_date, cold)
     # Counts come from the shown rows (plan P1-1), never from the whole-pool coverage.
     subtitle = "{} | EMA30 {}/{} | 站上EMA30 {} 只".format(
         head, sum(m.get("above") is not None for m in picked), len(picked),
@@ -1821,15 +1851,24 @@ def _prosperity_compass_display(payload: dict | None) -> dict:
             raise ValueError("prosperity pick {} without {}".format(member.get("symbol"), key))
         return "—" if value is None else "{:.2f}".format(value)
 
+    def status_rank(member):
+        if member["status"] == "new":
+            return "新进 #{}".format(member["momentum_rank"])
+        rank_s = "#{}".format(member["momentum_rank"]) if member["momentum_rank"] is not None else "—"
+        return "锁{}周 {}".format(member["streak_weeks"], rank_s)
+
     rows = [[
-        str(m["symbol"]), str(m["momentum_rank"]), "{:+.0%}".format(m["momentum_return"]), str(m["rank"]),
+        str(m["symbol"]),
+        status_rank(m),
+        "—" if m["momentum_return"] is None else "{:+.0%}".format(m["momentum_return"]),
+        str(m["rank"]),
         m["grade"], _score(m.get("score")), price(m, "close"), price(m, "ema30"),
         _PROSPERITY_POSITION.get(m.get("above"), "—"), _format_market_cap(m.get("marketCap")),
     ] for m in picked]
     unscored = [[str(item["symbol"]), MOMENTUM_UNSCORED_REASON_LABELS.get(item.get("reason"), "原因未知")]
                 for item in momentum.get("unscored") or []]
     return {"state": "table", "subtitle": subtitle, "columns": PROSPERITY_COMPASS_COLUMNS, "rows": rows,
-            "unscored_rows": unscored}
+            "exited_rows": exited_rows, "unscored_rows": unscored}
 
 
 def _safe_prosperity_display(payload: dict | None) -> dict:
@@ -1853,6 +1892,11 @@ def format_section_prosperity_compass(payload: dict | None) -> str:
         if display["rows"]:
             lines.append(" | ".join(display["columns"]))
             lines.extend(" | ".join(row) for row in display["rows"])
+        if display["exited_rows"]:
+            lines.append("本周退出（{} 只）: {}".format(
+                len(display["exited_rows"]),
+                "、".join("{}（{}）".format(symbol, desc.replace("（", "，").rstrip("）"))
+                         for symbol, desc in display["exited_rows"])))
         if display["unscored_rows"]:
             lines.append("未评分（{} 只，不代表没涨）: {}".format(
                 len(display["unscored_rows"]),
@@ -2352,6 +2396,12 @@ def build_html_payload(market_signals: dict, dv_result: dict, as_of: str) -> dic
             "columns": prosperity_display["columns"],
             "rows": [dict(zip(prosperity_display["columns"], row)) for row in prosperity_display["rows"]],
         })
+        if prosperity_display["exited_rows"]:
+            blocks.append({
+                "heading": PROSPERITY_EXITED_TITLE,
+                "columns": PROSPERITY_EXITED_COLUMNS,
+                "rows": [dict(zip(PROSPERITY_EXITED_COLUMNS, row)) for row in prosperity_display["exited_rows"]],
+            })
         if prosperity_display["unscored_rows"]:
             blocks.append({
                 "heading": PROSPERITY_UNSCORED_TITLE,
@@ -2569,6 +2619,12 @@ def build_morning_visual_sections(
                  "widths": PROSPERITY_COMPASS_WIDTHS, "grouped": False,
                  "rows": [{"cells": row} for row in prosperity_display["rows"]]},
             ] if table else []
+            if table and prosperity_display["exited_rows"]:
+                # its own 2-col block, never in the subtitle: the image cuts the subtitle at 2248 px
+                prosperity_blocks.append(
+                    {"title": PROSPERITY_EXITED_BLOCK_TITLE, "columns": PROSPERITY_EXITED_COLUMNS,
+                     "widths": PROSPERITY_UNSCORED_WIDTHS, "grouped": False,
+                     "rows": [{"cells": row} for row in prosperity_display["exited_rows"]]})
             if table and prosperity_display["unscored_rows"]:
                 # its own block, never in the subtitle: the image cuts the subtitle at 2248 px (plan P2-2)
                 prosperity_blocks.append(

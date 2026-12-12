@@ -20,8 +20,9 @@ import sys
 import tempfile
 from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
-from backtest.research.momentum_board import (SCORING as MOMENTUM_SCORING, board_top_cut, board_u70_count, check_board,
-                                             check_header, reject_non_finite)
+from backtest.research.momentum_board import (SCORING as MOMENTUM_SCORING, board_top_cut, board_u70_count,
+                                              check_board, check_header, check_pool_binding, check_selection,
+                                              reject_non_finite)
 from src import telegram_bot
 from src.data.prosperity_backup import _quick_check, check_space
 from src.data.prosperity_pool import POOL_SCHEME_ID, load_prosperity_pool
@@ -43,6 +44,25 @@ MESSAGE_LIMIT = 4096                   # Telegram sendMessage text limit
 MOMENTUM_WINDOW = '14w'                # the one board the CLI writes (momentum_board.WINDOWS); a test pins the pair
 MOMENTUM_LABEL = '14周'
 MOMENTUM_ITEMS = ('momentum_text', 'combo_text')
+_POOL_MISMATCH_REASONS = frozenset({
+    'prosperity_pool_criteria_mismatch',
+    'pool_board_mismatch',
+    'pool_as_of_mismatch',
+})
+_EXIT_REASON_ZH = {
+    'dropped_from_pool': '掉出景气池',
+    'trend_broken': '跌破14周趋势',
+    'cap_evicted': '满10只优胜劣汰',
+}
+_UNAVAILABLE_REASON_ZH = {
+    'volume_missing': '缺成交额',
+    'price_gap': '行情缺口',
+    'no_price': '缺行情',
+    'ended_early': '行情提前中止',
+    'no_start_price': '缺起始价',
+    'split_suspect': '疑似拆股未决',
+    'split_unresolved': '拆股未决',
+}
 KEEP_OUTPUT_WEEKS = 2
 NEVER = object()                       # last_health_freeze: no report was ever sent or baselined
 VERSION_CHANGED = object()             # last_health_freeze: the last sent report used another code_version
@@ -142,7 +162,7 @@ def md_escape(text: str) -> str:
 def web_caption(*, as_of: str, strict: int, full: int, pool_count: Optional[int], size_bytes: int) -> str:
     """Plain-text caption (send_document sends no parse_mode). pool_count None = pool not trusted."""
     pool = '未知' if pool_count is None else str(pool_count)
-    caption = f'景气榜 {as_of} · F1 STRICT {strict} / FULL {full} · 入池 {pool}'
+    caption = f'景气榜 {as_of} · {POOL_SCHEME_ID} STRICT {strict} / FULL {full} · 入池 {pool}'
     if size_bytes > WEB_BUDGET_BYTES:
         caption += f'\n⚠ 网页 {size_bytes / 1e6:.1f} MB，超出 12 MB 预算'
     return caption[:CAPTION_LIMIT]
@@ -187,21 +207,27 @@ def _counted(text: str) -> str:
     return text
 
 
+def _fmt_udv(udv: Optional[float]) -> str:
+    return 'UDV 极强' if udv is None else f'UDV {udv:.2f}'
+
+
 def momentum_text(payload: dict, pool: Optional[Sequence[str]]) -> str:
-    """M16 item 1: top rows of the 14-week U70 + UDV long board. pool None = pool not trusted (no stars).
-    Counts come from the row lists, never from a stored total."""
+    """M16 item 1: top rows of the 14-week mom2 long board. pool None = pool not trusted (no stars)."""
     starred = set(pool or ())
     board = payload['boards'][MOMENTUM_WINDOW]
     rows, top = _long_rows(board), _top_rows(board)
     u_count = board_u70_count(board)
     head = (f'*{MOMENTUM_LABEL}*（{board["days"]} 交易日）有效 {len(board["scored"])} · '
             f'不可用 {len(board["unavailable"])} · 上涨合格 {len(rows)}')
-    lines = [f'*动量榜 {md_escape(payload["as_of"])}*（UDV · 只看上涨 · 价格截至 {md_escape(payload["price_date"])}）',
+    lines = [f'*动量2号榜单 {md_escape(payload["as_of"])}*（价格截至 {md_escape(payload["price_date"])}）',
              f'主池 {payload["universe"]["count"]} 只 · 70日过半Top100 {u_count} 只', '']
     if top:
         lines.append(head + f'，前 {len(top)}：')
-        lines.extend(f'{r["rank"]}. {md_escape(r["symbol"])} {r["score"]:.1f} {r["return"]:+.0%}'
-                     + (' ★' if r['symbol'] in starred else '') for r in top)
+        lines.extend(
+            f'#{r["rank"]} {md_escape(r["symbol"])} {r["score"]:.1f} {r["return"]:+.0%} {_fmt_udv(r["udv"])}'
+            + (' ★' if r['symbol'] in starred else '')
+            for r in top
+        )
     else:
         lines.append(head + '：无')
     if pool is not None:
@@ -209,29 +235,60 @@ def momentum_text(payload: dict, pool: Optional[Sequence[str]]) -> str:
     return _counted('\n'.join(lines))
 
 
-def combo_text(payload: dict, pool: Optional[Sequence[str]], reason: Optional[str]) -> str:
-    """M16 item 2: pool members in the momentum board top board_top_cut (Boss 2026-11-26), with their
-    long-board rank: exactly the starred rows of momentum_text. pool None = pool not trusted.
-    """
+def combo_text(payload: dict, pool: Optional[Sequence[str]], reason: Optional[str], *,
+               code_version: Optional[str] = None) -> str:
+    """M16 item 2: render authoritative mom2 selection (new/locked/exited) verified against F2 pool."""
     title = f'*景气动量精选 {md_escape(payload["as_of"])}*'
     if pool is None:
         return _counted(f'{title}\n池文件不可用（{md_escape(reason or "unknown")}），本周不列名单')
-    members = set(pool)
+    members = sorted(set(pool))
+    check_pool_binding(payload, as_of=payload['as_of'], pool_symbols=members, code_version=code_version)
+    sel = check_selection(payload)
     board = payload['boards'][MOMENTUM_WINDOW]
-    cut = board_top_cut(board)
-    hits = [r for r in _top_rows(board) if r['symbol'] in members]
-    listed = ' · '.join(f'{md_escape(r["symbol"])} #{r["rank"]} {r["return"]:+.0%}' for r in hits) or '无'
-    line = f'*{MOMENTUM_LABEL}*（{len(hits)}）: {listed}'
-    # third state (review #1): a member that could not be scored is named, never read as "not rising"
-    missing = sorted((s, why) for s, why in board['unavailable'].items() if s in members)
+    chain = payload['chain']
+    selected = sel['selected_picks']
+    new_rows = [p for p in selected if p['status'] == 'new']
+    locked_rows = [p for p in selected if p['status'] == 'locked']
+    exited = sel['exited_picks']
+
+    lines = [
+        title,
+        (f'动量2号 · 景气精选池 {len(members)} 只 · 动量前 {sel["cut"]} 点火 · '
+         f'最多 {sel["max_holdings"]} 只（价格截至 {md_escape(payload["price_date"])}）'),
+    ]
+    if chain['weeks'] == 1:
+        lines.append('首周冷启动（无上周锁仓续持）')
+
+    new_str = ' · '.join(
+        f'{md_escape(p["symbol"])} #{p["rank"]} {p["return"]:+.0%}' for p in new_rows
+    ) or '无'
+    lines.append(f'*新进点火*（{len(new_rows)}）: {new_str}')
+
+    def _fmt_locked(p: dict) -> str:
+        rank_s = f'#{p["rank"]}' if p['rank'] is not None else '非前排'
+        ret_s = f' {p["return"]:+.0%}' if p['return'] is not None else ''
+        return f'{md_escape(p["symbol"])}（连{p["streak_weeks"]}周 {rank_s}{ret_s}）'
+
+    locked_str = ' · '.join(_fmt_locked(p) for p in locked_rows) or '无'
+    lines.append(f'*锁仓续持*（{len(locked_rows)}）: {locked_str}')
+
+    exited_str = ' · '.join(
+        f'{md_escape(e["symbol"])}（{_EXIT_REASON_ZH[e["reason"]]}，原连{e["streak_weeks"]}周）'
+        for e in exited
+    ) or '无'
+    lines.append(f'*本周退出*（{len(exited)}）: {exited_str}')
+
+    member_set = set(members)
+    missing = sorted((s, why) for s, why in board['unavailable'].items() if s in member_set)
     if missing:
-        line += f' · 未评分（{len(missing)}）: ' + ', '.join(
-            f'{md_escape(s)}（{md_escape(str(why))}）' for s, why in missing)
-    lines = [title,
-             f'景气精选池 {len(members)} 只 ∩ {MOMENTUM_LABEL}动量榜前 {cut}（UDV · 价格截至 {md_escape(payload["price_date"])}）',
-             line, f'#n = {MOMENTUM_LABEL}主战场上涨榜名次']
-    if missing:
-        lines.append('未评分 = 缺价或拆股未决，不代表没涨')
+        miss_str = ', '.join(
+            f'{md_escape(s)}（{_UNAVAILABLE_REASON_ZH.get(str(why), md_escape(str(why)))}）'
+            for s, why in missing
+        )
+        lines.append(f'未评分（{len(missing)}）: {miss_str}')
+        lines.append('未评分 = 缺价、缺成交额或拆股未决，不代表没涨')
+
+    lines.append(f'#n = {MOMENTUM_LABEL}主战场动量名次 · 共精选 {len(selected)} 只')
     return _counted('\n'.join(lines))
 
 
@@ -293,7 +350,7 @@ def snapshot(src: Path, dst: Path) -> Path:
 
 
 def _load_board(snap: Path, as_of: str, code_version: str):
-    """This week's F1 live board and the latest F1 quarter-final as_of."""
+    """This week's primary-scheme (F2) live board and the latest quarter-final as_of."""
     h = scheme_hash(SCHEMES[POOL_SCHEME_ID])
     with ProsperityStore(snap, read_only=True) as store:
         stored = store.get_board(BoardKey('weekly', as_of, h, code_version))
@@ -334,6 +391,7 @@ def _read_momentum(path: Path, as_of: str, expected_symbols: Optional[Sequence[s
         if expected_symbols is not None and symbols != sorted(set(expected_symbols)):
             raise ValueError('momentum universe differs from the board')
         check_board(payload)
+        check_selection(payload)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise ValueError(f'momentum_payload_invalid: {exc}'[:200]) from exc
     return payload
@@ -372,7 +430,7 @@ def _claim(delivery_dir: Path) -> None:
 def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, pool_path: Path,
                  delivery_dir: Path, now: Callable[[], datetime],
                  send_document=None, send_message=None, run=subprocess.run) -> DeliveryOutcome:
-    """Send this week's web page, pool changes, (when a newer freeze exists) the F1 health report,
+    """Send this week's web page, pool changes, (when a newer freeze exists) the F2 health report,
     the M16 momentum board and the prosperity-momentum picks.
 
     The items are independent: each failure is collected and the others still run
@@ -455,6 +513,8 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version}
                 if members is not None:
                     ledger['pool_members'] = members
+                else:
+                    ledger.pop('pool_members', None)
                 write_ledger(delivery_dir, ledger)
                 sent.append('pool_text')
             except Exception as exc:
@@ -468,7 +528,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     record['baseline'] = True
                     if latest_freeze is not None:      # never silent (code review #5)
                         notice = (f'*景气体检报告基线：冻结 {md_escape(latest_freeze)}*\n'
-                                  '本次只记起点、不发送；之后出现更新的季末冻结时自动发送 F1 体检报告')
+                                  f'本次只记起点、不发送；之后出现更新的季末冻结时自动发送 {md_escape(POOL_SCHEME_ID)} 体检报告')
                         if not send_message(notice, channel='private'):
                             raise RuntimeError('send_message returned False')
                         baseline = latest_freeze
@@ -482,10 +542,10 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     report_dir = out / 'health'
                     _run_cli(run, 'prosperity_health.py',
                              ['--db', snap, '--market-db', msnap, '--code-version', code_version,
-                              '--out', report_dir, '--schemes', 'F1'], HEALTH_TIMEOUT_SECONDS)
-                    attachment = out / f'prosperity-health-F1-{latest_freeze.replace("-", "")}.html'
-                    shutil.copyfile(report_dir / 'F1.html', attachment)
-                    if not send_document(str(attachment), caption=f'F1 体检报告 · 冻结 {latest_freeze}',
+                              '--out', report_dir, '--schemes', POOL_SCHEME_ID], HEALTH_TIMEOUT_SECONDS)
+                    attachment = out / f'prosperity-health-{POOL_SCHEME_ID}-{latest_freeze.replace("-", "")}.html'
+                    shutil.copyfile(report_dir / f'{POOL_SCHEME_ID}.html', attachment)
+                    if not send_document(str(attachment), caption=f'{POOL_SCHEME_ID} 体检报告 · 冻结 {latest_freeze}',
                                          channel='private', timeout=UPLOAD_TIMEOUT_SECONDS):
                         raise RuntimeError('send_document returned False')
                     record['sent_at'] = _stamp(now)
@@ -508,6 +568,12 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
             except Exception as exc:
                 fail('momentum', exc)
             trusted = by_rank if members is not None else None
+            if payload is not None and trusted is not None:
+                try:
+                    check_pool_binding(payload, as_of=as_of, pool_symbols=sorted(members),
+                                       code_version=code_version)
+                except ValueError:
+                    trusted = None
             if payload is not None and not _sent(items, 'momentum_text', code_version):
                 try:
                     if not send_message(momentum_text(payload, trusted), channel='private'):
@@ -520,7 +586,11 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     fail('momentum_text', exc)
             if payload is not None and not _sent(items, 'combo_text', code_version):
                 try:
-                    if not send_message(combo_text(payload, trusted, pool_reason), channel='private'):
+                    if members is None and pool_reason in _POOL_MISMATCH_REASONS:
+                        raise ValueError(pool_reason)
+                    combo_pool = sorted(members) if members is not None else None
+                    if not send_message(combo_text(payload, combo_pool, pool_reason,
+                                                   code_version=code_version), channel='private'):
                         raise RuntimeError('send_message returned False')
                     items['combo_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
                                            'scoring': MOMENTUM_SCORING}

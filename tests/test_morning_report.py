@@ -3211,7 +3211,7 @@ class TestPremiumMorningHighlight:
 
 # --- 0d. 景气动量精选池（试运行）: display on text, HTML and image (2026-11-19) ----------------------
 
-_PROSPERITY_COLUMNS = ["标的", "动量名次", "14周涨幅", "景气排名", "评级", "景气分", "收盘", "EMA30", "相对EMA30",
+_PROSPERITY_COLUMNS = ["标的", "状态·名次", "14周涨幅", "景气排名", "评级", "景气分", "收盘", "EMA30", "相对EMA30",
                        "当前市值"]
 _PROSPERITY_TITLE = "0d. 景气动量精选池（试运行）"
 
@@ -3222,18 +3222,30 @@ def _prosperity_member(symbol, cap, *, rank=1, grade="STRICT", score=72.39, clos
             "close": close, "ema30": ema30, "above": above, "marketCap": cap}
 
 
-def _prosperity_momentum(picks=(), unscored=(), top_n=22):
-    """picks = [(symbol, momentum rank, 14-week return)]; unscored = [(symbol, reason code)].
-    top_n = that week's board_top_cut (Boss 2026-11-26), read as given, never a constant."""
+def _prosperity_momentum(picks=(), unscored=(), exited=(), top_n=22, chain_weeks=3):
+    """picks = [(symbol, rank, ret)] (defaults to status='new', streak=1) or 5-tuple (symbol, rank, ret, status, streak)."""
+    pick_rows = []
+    for item in picks:
+        if len(item) == 3:
+            s, r, ret = item
+            status, streak = "new", 1
+        else:
+            s, r, ret, status, streak = item
+        pick_rows.append({
+            "symbol": s, "status": status, "streak_weeks": streak,
+            "in_e70": r is not None,
+            "momentum_rank": r, "momentum_score": 80.0 if r is not None else None,
+            "momentum_return": ret,
+        })
     return {"available": True, "reason": None, "as_of": "2026-11-14", "price_date": "2026-11-13",
-            "window": "14w", "days": 70, "top_n": top_n, "pick_count": len(picks),
-            "picks": [{"symbol": s, "momentum_rank": r, "momentum_score": 80.0, "momentum_return": ret}
-                      for s, r, ret in picks],
+            "window": "14w", "days": 70, "top_n": top_n, "chain_weeks": chain_weeks,
+            "pick_count": len(pick_rows), "picks": pick_rows,
+            "exited": [{"symbol": s, "reason": why, "streak_weeks": wk} for s, why, wk in exited],
             "unscored": [{"symbol": s, "reason": why} for s, why in unscored]}
 
 
-def _prosperity_payload(*, available=True, reason=None, members=(), picks=(), unscored=(), pool_count=35,
-                        momentum="default"):
+def _prosperity_payload(*, available=True, reason=None, members=(), picks=(), unscored=(), exited=(),
+                        pool_count=35, chain_weeks=3, momentum="default"):
     """A saved prosperity_compass payload; `members` = every scanned pool row, `picks` = the momentum picks."""
     members = list(members)
     pool_ok = reason not in ("prosperity_pool_board_mismatch", "prosperity_pool_stale", "prosperity_pool_missing")
@@ -3247,7 +3259,8 @@ def _prosperity_payload(*, available=True, reason=None, members=(), picks=(), un
         "pool": {"available": pool_ok, "reason": None if pool_ok else reason, "as_of": "2026-11-14",
                  "generated_at": "2026-11-14T08:50:00Z", "member_count": pool_count if pool_ok else 0,
                  "symbols": [m["symbol"] for m in members]},
-        "momentum": _prosperity_momentum(picks, unscored) if momentum == "default" else momentum,
+        "momentum": _prosperity_momentum(picks, unscored, exited, chain_weeks=chain_weeks)
+        if momentum == "default" else momentum,
     }
 
 
@@ -3277,27 +3290,73 @@ class TestProsperityCompassDisplay:
         assert "00d_prosperity_pool" not in [s["slug"] for s in mr.build_morning_visual_sections(ms, None)]
 
     def test_table_cells_match_on_all_three_faces(self):
-        payload = _prosperity_payload(members=_POOL_ROWS, picks=[("SMALL", 5, 0.2098), ("BIG", 21, 0.1492)])
+        payload = _prosperity_payload(
+            members=_POOL_ROWS,
+            picks=[("SMALL", 5, 0.2098, "new", 1), ("BIG", 25, 0.1492, "locked", 3)],  # BIG locked > top_n=22!
+        )
         text, html, visual = _three_faces(payload)
         lines = text.splitlines()
         assert lines[0] == "*0d. 景气动量精选池（试运行）*"
-        assert lines[1] == ("景气动量精选池 2 只（截至 2026-11-14，景气池 35 只 ∩ 14周动量榜前 22，动量价至 2026-11-13）"
+        assert lines[1] == ("动量2号精选 2 只（新1 锁1 退0，截至 2026-11-14，池 35 只 · 前 22 点火，价至 2026-11-13）"
                             " | EMA30 2/2 | 站上EMA30 2 只")
         assert lines[2] == " | ".join(_PROSPERITY_COLUMNS)
-        expected = [["SMALL", "5", "+21%", "3", "FULL", "64.9", "110.00", "100.00", "上方", "$20.0B"],
-                    ["BIG", "21", "+15%", "1", "STRICT", "97.3", "110.00", "100.00", "上方", "$2.0T"]]
-        assert [row.split(" | ") for row in lines[3:]] == expected                  # nothing after the table
+        expected = [["SMALL", "新进 #5", "+21%", "3", "FULL", "64.9", "110.00", "100.00", "上方", "$20.0B"],
+                    ["BIG", "锁3周 #25", "+15%", "1", "STRICT", "97.3", "110.00", "100.00", "上方", "$2.0T"]]
+        assert [row.split(" | ") for row in lines[3:]] == expected
         (table,) = html
         assert table["heading"] == _PROSPERITY_TITLE and table["subtitle"] == lines[1]
         assert table["columns"] == _PROSPERITY_COLUMNS and [list(r.values()) for r in table["rows"]] == expected
         (section,) = visual
         assert section["title"] == _PROSPERITY_TITLE and section["subtitle"] == lines[1]
         (block,) = section["blocks"]
-        assert block["title"] == "按 14 周动量名次排序" and block["columns"] == _PROSPERITY_COLUMNS
+        assert block["title"] == "按动量2号优先级排序" and block["columns"] == _PROSPERITY_COLUMNS
         assert [r["cells"] for r in block["rows"]] == expected
         assert len(block["widths"]) == len(block["columns"]) == 10
         for face in (text, str(html), str(visual)):
-            assert "OTHER" not in face and "Premium" not in face
+            assert "OTHER" not in face and "Premium" not in face and "_" not in text
+
+    def test_locked_rank_none_and_return_none_and_three_exited_render_on_all_faces(self):
+        from PIL import Image, ImageDraw
+        members = [
+            _prosperity_member("BIG", 2e12, rank=1, score=97.35),
+            _prosperity_member("VMIS", 50e9, rank=2, grade="FULL", score=80.0),
+        ]
+        exited = [
+            ("AAPL", "dropped_from_pool", 14),
+            ("PLTR", "trend_broken", 12),
+            ("NVDA", "cap_evicted", 4),
+        ]
+        payload = _prosperity_payload(
+            members=members,
+            picks=[("BIG", 30, 0.25, "locked", 3), ("VMIS", None, None, "locked", 4)],
+            exited=exited,
+        )
+        text, html, visual = _three_faces(payload)
+        lines = text.splitlines()
+        assert "AAPL" not in lines[1] and "PLTR" not in lines[1] and "NVDA" not in lines[1]   # never in subtitle
+        assert "新0 锁2 退3" in lines[1]
+        assert lines[3].startswith("BIG | 锁3周 #30 | +25% |")
+        assert lines[4].startswith("VMIS | 锁4周 — | — |")
+        assert lines[5] == "本周退出（3 只）: AAPL（掉出景气池，原连14周）、PLTR（跌破14周趋势，原连12周）、NVDA（满10只优胜劣汰，原连4周）"
+        assert "_" not in text
+        assert [b["heading"] for b in html] == [_PROSPERITY_TITLE, "0d. 本周退出标的"]
+        assert html[1]["columns"] == ["标的", "退出说明"]
+        assert html[1]["rows"] == [
+            {"标的": "AAPL", "退出说明": "掉出景气池（原连14周）"},
+            {"标的": "PLTR", "退出说明": "跌破14周趋势（原连12周）"},
+            {"标的": "NVDA", "退出说明": "满10只优胜劣汰（原连4周）"},
+        ]
+        main_b, exit_b = visual[0]["blocks"]
+        assert exit_b["title"] == "本周退出标的" and exit_b["columns"] == ["标的", "退出说明"]
+        assert exit_b["widths"] == [300, 1948] and exit_b["grouped"] is False
+        assert [r["cells"] for r in exit_b["rows"]] == [
+            ["AAPL", "掉出景气池（原连14周）"],
+            ["PLTR", "跌破14周趋势（原连12周）"],
+            ["NVDA", "满10只优胜劣汰（原连4周）"],
+        ]
+        draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        width = mr._VISUAL_WIDTH - mr._VISUAL_MARGIN * 2
+        assert mr._fit_text(draw, visual[0]["subtitle"], mr._load_visual_font(32), width) == visual[0]["subtitle"]
 
     def test_unavailable_shows_reason_on_all_faces(self):
         payload = _prosperity_payload(available=False, reason="prosperity_pool_board_mismatch", momentum=None)
@@ -3334,7 +3393,7 @@ class TestProsperityCompassDisplay:
 
     def test_zero_picks_is_an_empty_table_not_a_warning(self):
         text, html, visual = _three_faces(_prosperity_payload(members=[], picks=[]))
-        head = "景气动量精选池 0 只（截至 2026-11-14，景气池 35 只 ∩ 14周动量榜前 22，动量价至 2026-11-13）"
+        head = "动量2号精选 0 只（新0 锁0 退0，截至 2026-11-14，池 35 只 · 前 22 点火，价至 2026-11-13）"
         assert text.splitlines() == ["*0d. 景气动量精选池（试运行）*", head]
         assert html[0]["subtitle"] == head and html[0]["rows"] == [] and len(html) == 1
         assert visual[0]["subtitle"] == head and [b["rows"] for b in visual[0]["blocks"]] == [[]]
@@ -3379,21 +3438,19 @@ class TestProsperityCompassDisplay:
         assert len(html) == 1 and len(visual[0]["blocks"]) == 1
 
     def test_subtitle_fits_the_image_at_the_widest_cut(self):
-        """Plan P2-2: the image subtitle is cut at 2248 px; the worst case must fit whole.
-
-        Worst case: a 100-member pool and the widest cut, ceil(194 / 5) = 39 (at most 194 names can
-        spend 36 of 70 days in a daily top 100)."""
+        """Plan P2-2: the image subtitle is cut at 2248 px; the worst case (10 picks, cold start, 100 pool) must fit."""
         from PIL import Image, ImageDraw
         members = [_prosperity_member("SYM{:02d}".format(i), 1e12, rank=i + 1) for i in range(100)]
-        picks = [(m["symbol"], i + 1, 0.5) for i, m in enumerate(members[:39])]
+        picks = [(m["symbol"], i + 1, 0.5, "new", 1) for i, m in enumerate(members[:10])]
         payload = _prosperity_payload(members=members, pool_count=100,
-                                      momentum=_prosperity_momentum(picks, top_n=39,
-                                                                    unscored=[("A{}".format(i), "split_unresolved")
-                                                                              for i in range(5)]))
+                                      momentum=_prosperity_momentum(
+                                          picks, top_n=39, chain_weeks=1,
+                                          exited=[("E{}".format(i), "trend_broken", 10) for i in range(5)],
+                                          unscored=[("A{}".format(i), "split_unresolved") for i in range(5)]))
         (section,) = _three_faces(payload)[2]
         subtitle = section["subtitle"]
-        assert "景气池 100 只 ∩ 14周动量榜前 39" in subtitle
-        assert subtitle.startswith("景气动量精选池 39 只") and subtitle.endswith("| EMA30 39/39 | 站上EMA30 39 只")
+        assert "池 100 只 · 前 39 点火" in subtitle and "首周冷启动" in subtitle
+        assert subtitle.startswith("动量2号精选 10 只") and subtitle.endswith("| EMA30 10/10 | 站上EMA30 10 只")
         draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
         width = mr._VISUAL_WIDTH - mr._VISUAL_MARGIN * 2
         assert mr._fit_text(draw, subtitle, mr._load_visual_font(32), width) == subtitle
@@ -3441,13 +3498,16 @@ class TestProsperityCompassDisplay:
     def test_top_n_zero_is_a_valid_empty_week(self):
         payload = _prosperity_payload(members=[], momentum=_prosperity_momentum([], top_n=0))
         assert mr.format_section_prosperity_compass(payload).splitlines()[1] == (
-            "景气动量精选池 0 只（截至 2026-11-14，景气池 35 只 ∩ 14周动量榜前 0，动量价至 2026-11-13）")
+            "动量2号精选 0 只（新0 锁0 退0，截至 2026-11-14，池 35 只 · 前 0 点火，价至 2026-11-13）")
 
-    def test_pick_rank_above_top_n_is_a_display_error(self):
-        momentum = _prosperity_momentum([("BIG", 9, 0.2)], top_n=8)
-        text, html, visual = _three_faces(_prosperity_payload(members=_POOL_ROWS, momentum=momentum))
+    def test_new_pick_rank_above_top_n_is_a_display_error_while_locked_is_allowed(self):
+        bad_new = _prosperity_momentum([("BIG", 9, 0.2, "new", 1)], top_n=8)
+        text, html, visual = _three_faces(_prosperity_payload(members=_POOL_ROWS, momentum=bad_new))
         warning = "⚠️ 景气动量精选池（试运行）不可用（显示异常）"
         assert text.splitlines()[1] == warning and html[0]["subtitle"] == warning and visual[0]["subtitle"] == warning
+        ok_locked = _prosperity_momentum([("BIG", 9, 0.2, "locked", 2)], top_n=8)
+        text2 = mr.format_section_prosperity_compass(_prosperity_payload(members=_POOL_ROWS, momentum=ok_locked))
+        assert "锁2周 #9" in text2
 
 
 class TestProsperityCompassMomentumFilter:
@@ -3465,19 +3525,19 @@ class TestProsperityCompassMomentumFilter:
         payload = _prosperity_payload(members=members, picks=[("DOWN", 2, 0.4), ("SPCX", 9, 0.3), ("UP", 22, 0.05)])
         text, html, visual = _three_faces(payload)
         lines = text.splitlines()
-        assert lines[1].endswith("动量价至 2026-11-13） | EMA30 2/3 | 站上EMA30 1 只")
-        expected = [["DOWN", "2", "+40%", "1", "STRICT", "90.0", "90.00", "100.00", "下方", "$3.0T"],
-                    ["SPCX", "9", "+30%", "17", "STRICT", "72.3", "—", "—", "—", "N/A"],
-                    ["UP", "22", "+5%", "4", "STRICT", "72.3", "110.00", "100.00", "上方", "$2.0T"]]
+        assert lines[1].endswith("价至 2026-11-13） | EMA30 2/3 | 站上EMA30 1 只")
+        expected = [["DOWN", "新进 #2", "+40%", "1", "STRICT", "90.0", "90.00", "100.00", "下方", "$3.0T"],
+                    ["SPCX", "新进 #9", "+30%", "17", "STRICT", "72.3", "—", "—", "—", "N/A"],
+                    ["UP", "新进 #22", "+5%", "4", "STRICT", "72.3", "110.00", "100.00", "上方", "$2.0T"]]
         assert [row.split(" | ") for row in lines[3:]] == expected
         assert [list(r.values()) for r in html[0]["rows"]] == expected
         assert [r["cells"] for r in visual[0]["blocks"][0]["rows"]] == expected
         assert "HIDDEN" not in text
 
-    def test_rows_follow_momentum_rank_not_payload_order(self):
-        payload = _prosperity_payload(members=_POOL_ROWS, picks=[("BIG", 21, 0.1), ("SMALL", 5, 0.2)])
+    def test_rows_preserve_authoritative_selection_priority_order(self):
+        payload = _prosperity_payload(members=_POOL_ROWS, picks=[("BIG", 21, 0.1, "locked", 3), ("SMALL", 5, 0.2, "new", 1)])
         lines = mr.format_section_prosperity_compass(payload).splitlines()
-        assert [row.split(" | ")[0] for row in lines[3:]] == ["SMALL", "BIG"]
+        assert [row.split(" | ")[0] for row in lines[3:]] == ["BIG", "SMALL"]
 
 
 # --- M14 T2 / 2026-11-19: trial section wiring (景气动量精选池) ------------------------------------
@@ -3498,13 +3558,15 @@ def _prosperity_trial_pool(symbols):
     }
 
 
-def _trial_momentum(picks, unscored=()):
-    """picks = [(symbol, momentum rank)], in rank order, as load_prosperity_momentum_picks returns them."""
+def _trial_momentum(picks, unscored=(), exited=(), chain_weeks=2):
+    """picks = [(symbol, momentum rank)], in priority order, as load_prosperity_momentum_picks returns them."""
     return {
         "available": True, "reason": None, "as_of": "2026-08-29", "price_date": "2026-08-28",
-        "window": "14w", "days": 70, "top_n": 30,
-        "picks": [{"symbol": s, "momentum_rank": r, "momentum_score": 90.0 - r, "momentum_return": 0.5 - r / 100}
+        "window": "14w", "days": 70, "top_n": 30, "chain_weeks": chain_weeks,
+        "picks": [{"symbol": s, "status": "new", "streak_weeks": 1, "in_e70": True,
+                   "momentum_rank": r, "momentum_score": 90.0 - r, "momentum_return": 0.5 - r / 100}
                   for s, r in picks],
+        "exited": [{"symbol": s, "reason": why, "streak_weeks": wk} for s, why, wk in exited],
         "unscored": [{"symbol": s, "reason": why} for s, why in unscored],
     }
 
@@ -3615,7 +3677,7 @@ class TestProsperityCompassWiring:
         split, note = mr._prosperity_split(result)                          # P2-16 (c): sections 1/2
         assert split == set(pool_symbols) and note is None
         text = mr.format_section_prosperity_compass(trial)
-        assert "景气池 20 只" in text and "| EMA30 2/2 |" in text and "N00" not in text
+        assert "池 20 只" in text and "| EMA30 2/2 |" in text and "N00" not in text
 
     def test_pick_gaps_show_per_row_on_every_face(self, monkeypatch, tmp_path):
         """P2-16 (b): a pick under 30 prices shows "—", a pick above EMA30 without a cap shows N/A."""
@@ -3634,8 +3696,8 @@ class TestProsperityCompassWiring:
         text, html, visual = _three_faces(trial)
         lines = text.splitlines()
         assert lines[1].endswith("| EMA30 1/2 | 站上EMA30 1 只")
-        expected = [["SHORT", "2", "+48%", "1", "STRICT", "80.0", "—", "—", "—", "N/A"],
-                    ["NOCAP", "6", "+44%", "2", "STRICT", "79.0", "279.00",
+        expected = [["SHORT", "新进 #2", "+48%", "1", "STRICT", "80.0", "—", "—", "—", "N/A"],
+                    ["NOCAP", "新进 #6", "+44%", "2", "STRICT", "79.0", "279.00",
                      "{:.2f}".format(trial["hits"][0]["ema30"]), "上方", "N/A"]]
         assert [row.split(" | ") for row in lines[3:]] == expected
         assert html[0]["subtitle"] == lines[1] and [list(r.values()) for r in html[0]["rows"]] == expected
@@ -3688,7 +3750,7 @@ class TestProsperityCompassWiring:
         assert trial["available"] is False and trial["reason"] == momentum["reason"]
         assert trial["coverage"] == {} and trial["hits"] == [] and "comparison" not in trial
         assert trial["pool"]["available"] is True and trial["pool"]["symbols"] == ["BOTH", "NEWP"]
-        expected = {"available": False, "reason": momentum["reason"], "picks": [], "unscored": []}
+        expected = {"available": False, "reason": momentum["reason"], "picks": [], "exited": [], "unscored": []}
         assert trial["momentum"] == ({**expected, "error": error} if error else expected)
         ms = _split_signals()
         ms["prosperity_compass"] = trial

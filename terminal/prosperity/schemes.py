@@ -20,7 +20,7 @@ SCORING_FACTORS = ("revenue_accel", "eps_accel", "revenue_yoy", "eps_sue", "grow
 TRANSFORMS = ("winsor_z", "rank_z")
 GATES = ("net_margin_down", "new_listing", "ntm_not_above_ttm")
 # North star: the expectation family is capped (least verifiable locally, most decay evidence in large caps)
-EXPECTATION_CAP = 0.10
+EXPECTATION_CAP = 0.20
 
 # D-3 A: margin-based factors do not describe banks, insurers, REITs or regulated utilities; IPPs keep them
 EXEMPT_INDUSTRIES = (
@@ -92,11 +92,14 @@ class Scheme:
 
 
 _FIRST = (("2026-09-29", "首批方案；权重取自北极星第二层，先验，不拟合"),)
+_F2_CHANGES = (("2026-11-27", "生产主方案升级为 F2：rank_z + 预期族 .20（revision .15、surprise .05），8 个财报因子按 F1 的 8/9 等比缩放"),)
 # North star F1: accel .35 (revenue .22, EPS .13); growth .30 (revenue YoY .10, SUE .15, 4Q .05);
 # quality .25 (GM YoY .12, GM .03, FCF margin YoY .10); expectation .10 (surprise .05, revision .05)
 _F1_WEIGHTS = (("revenue_accel", .22), ("eps_accel", .13), ("revenue_yoy", .10), ("eps_sue", .15),
                ("growth_4q", .05), ("gm_yoy", .12), ("gm_level", .03), ("fcf_margin_yoy", .10),
                ("surprise", .05), ("revision", .05))
+_F2_EXPECTATION = {"surprise": .05, "revision": .15}
+_F2_WEIGHTS = tuple((f, _F2_EXPECTATION[f] if f in _F2_EXPECTATION else w * 8 / 9) for f, w in _F1_WEIGHTS)
 # Original site scheme B without inventory (.13), rescaled by .87
 _F0_WEIGHTS = tuple((f, w / .87) for f, w in (("revenue_accel", .40), ("revenue_yoy", .14), ("gm_yoy", .14),
                                               ("gm_level", .05), ("fcf_margin_yoy", .14)))
@@ -108,6 +111,7 @@ SCHEMES: Mapping[str, Scheme] = {
                        universe_exclude_industries=EXFIN_EXCLUDED_INDUSTRIES, changes=_FIRST),
     "F0": Scheme("F0", "原框架基线：原站 B 方案去掉存货后按比例放大", _F0_WEIGHTS,
                  gates=("net_margin_down", "new_listing"), changes=_FIRST),
+    "F2": Scheme("F2", "融合主方案 v2（排名 z + 预期族 20%）", _F2_WEIGHTS, transform="rank_z", changes=_F2_CHANGES),
 }
 
 

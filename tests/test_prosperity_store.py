@@ -67,7 +67,7 @@ def test_round_trip_after_close_and_retry(tmp_path):
         assert tuple(store.get_board(k) for k in keys) == batch
         assert store.get_board(replace(keys[0], as_of='2026-09-19')) is None
     with sqlite3.connect(path) as conn:
-        assert conn.execute('SELECT count(*) FROM board').fetchone()[0] == 4
+        assert conn.execute('SELECT count(*) FROM board').fetchone()[0] == 5
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
 
 
@@ -104,10 +104,11 @@ def test_failure_on_third_board_rolls_back_every_new_table_row(tmp_path):
     path = tmp_path / 'atomic.db'
     with ProsperityStore(path, read_only=False) as store:
         old = storage_batch(as_of='2026-09-19')
+        assert len(old) == 5
         keys = store.save_batch(old)
         tables = ('board', 'input_set', 'stock_input', 'stock_period', 'factor_value', 'score', 'params', 'scheme')
         counts = {t: store._conn.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in tables}
-        store._conn.execute("CREATE TRIGGER fail_third BEFORE INSERT ON score WHEN NEW.board_id=7 "
+        store._conn.execute("CREATE TRIGGER fail_third BEFORE INSERT ON score WHEN NEW.board_id=8 "
                             "BEGIN SELECT RAISE(ABORT, 'injected'); END")
         with pytest.raises(sqlite3.IntegrityError, match='injected'):
             store.save_batch(storage_batch())
@@ -152,8 +153,9 @@ def test_cross_version_coexists_and_readonly_cannot_save(tmp_path):
 def test_detached_board_is_revalidated_and_freeze_requires_pair(tmp_path):
     with ProsperityStore(tmp_path / 'invalid.db', read_only=False) as store:
         batch = storage_batch(freeze=True)
+        assert len(batch[5:]) == 5 and all(b.meta.board_type == 'quarter_final' for b in batch[5:])
         with pytest.raises(ValueError, match='weekly'):
-            store.save_batch(batch[4:])
+            store.save_batch(batch[5:])
         bad = replace(batch[0], meta=replace(batch[0].meta, errors={'lost': 'failure'}))
         with pytest.raises(ValueError):
             store.save_batch([bad])
@@ -165,7 +167,8 @@ def test_detached_board_is_revalidated_and_freeze_requires_pair(tmp_path):
 
 def test_missing_frozen_reference_is_rejected(tmp_path):
     first = storage_batch(freeze=True)
-    frozen = {b.board.scheme_id: b.board.params for b in first[4:]}
+    assert len(first[5:]) == 5 and all(b.meta.board_type == 'quarter_final' for b in first[5:])
+    frozen = {b.board.scheme_id: b.board.params for b in first[5:]}
     next_batch = storage_batch(as_of='2026-10-03', frozen=frozen)
     with ProsperityStore(tmp_path / 'missing-reference.db', read_only=False) as store:
         with pytest.raises(ValueError, match='frozen'):
@@ -182,26 +185,28 @@ def test_weekly_board_is_not_a_frozen_parameter_source(tmp_path):
 
 def test_freeze_restore_respects_version_date_and_effective_instant(tmp_path):
     batch = storage_batch(freeze=True)
+    assert batch[5].meta.board_type == 'quarter_final' and batch[5].board.scheme_id == 'F1'
     with ProsperityStore(tmp_path / 'frozen.db', read_only=False) as store:
         keys = store.save_batch(batch)
+        assert keys[5].board_type == 'quarter_final'
         opts = dict(scheme_hash=keys[0].scheme_hash, code_version=keys[0].code_version,
                     as_of='2026-10-03', effective_at='2026-09-26T08:30:00Z')
-        assert store.get_frozen_params(**opts) == batch[4].board.params
-        assert store.get_frozen_params(**{**opts, 'effective_at': '2026-09-26T16:30:00+08:00'}) == batch[4].board.params
+        assert store.get_frozen_params(**opts) == batch[5].board.params
+        assert store.get_frozen_params(**{**opts, 'effective_at': '2026-09-26T16:30:00+08:00'}) == batch[5].board.params
         for changes in ({'effective_at': '2026-09-26T08:29:59Z'}, {'as_of': '2026-09-19'},
                         {'code_version': 'other'}, {'scheme_hash': 'other'}):
             assert store.get_frozen_params(**{**opts, **changes}) is None
         with pytest.raises(ValueError):
             store.get_frozen_params(**{**opts, 'effective_at': '2026-09-26T08:30:00'})
         store.save_batch(storage_batch(as_of='2026-10-03', freeze=True, quarter_label='2026Q3'))
-        assert store.get_frozen_params(**opts) == batch[4].board.params
+        assert store.get_frozen_params(**opts) == batch[5].board.params
         latest = store.get_frozen_params(**{**opts, 'effective_at': '2026-10-03T08:30:00Z'})
         assert latest.as_of == '2026-10-03'
         weekly = store.list_boards(scheme_hash=keys[0].scheme_hash, code_version=keys[0].code_version,
                                     board_type='weekly')
         assert [k.as_of for k in weekly] == ['2026-09-26', '2026-10-03']
         assert store.list_boards(scheme_hash=keys[0].scheme_hash, code_version=keys[0].code_version,
-                                  board_type='quarter_final', through='2026-09-26') == (keys[4],)
+                                  board_type='quarter_final', through='2026-09-26') == (keys[5],)
         store._conn.execute("UPDATE params SET payload_json='{}' WHERE as_of='2026-10-03'")
         with pytest.raises(ValueError):
             store.get_frozen_params(**{**opts, 'effective_at': '2026-10-03T08:30:00Z'})
@@ -213,11 +218,12 @@ def test_frozen_dependency_roundtrip_and_corruption(tmp_path):
         store.save_batch(initial)
         frozen = {b.board.scheme_id: store.get_frozen_params(scheme_hash=b.board.scheme_hash,
                   code_version=b.board.code_version, as_of='2026-10-03', effective_at='2026-10-03T08:00:00Z')
-                  for b in initial[:4]}
+                  for b in initial[:5]}
         following = storage_batch(as_of='2026-10-03', frozen=frozen)
         keys = store.save_batch(following)
         assert tuple(store.get_board(k) for k in keys) == following
-        store._conn.execute("UPDATE factor_value SET raw_value=999 WHERE board_id=5")
+        assert tuple(store._conn.execute('SELECT board_type, scheme_id FROM board WHERE board_id=6').fetchone()) == ('quarter_final', 'F1')
+        store._conn.execute("UPDATE factor_value SET raw_value=999 WHERE board_id=6")
         with pytest.raises(ValueError):
             store.get_board(keys[0])
 
@@ -261,7 +267,7 @@ def test_publication_failure_is_atomic(tmp_path, case):
         with pytest.raises(ValueError):
             store.mark_published(keys, published_at=at)
         assert store._conn.execute('SELECT count(*) FROM publication').fetchone()[0] == 0
-        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 4
+        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 5
 
 
 def test_state_validates_board_and_receipt(tmp_path):
@@ -284,7 +290,7 @@ def test_two_databases_and_recomputed_scores_across_weeks(tmp_path):
         store.save_batch(initial)
         frozen = {b.board.scheme_id: store.get_frozen_params(scheme_hash=b.board.scheme_hash,
                   code_version=b.board.code_version, as_of='2026-10-03', effective_at='2026-10-03T08:00:00Z')
-                  for b in initial[:4]}
+                  for b in initial[:5]}
         following = storage_batch(as_of='2026-10-03', frozen=frozen)
         for key, expected in zip(store.save_batch(following), following):
             restored = store.get_board(key)
@@ -296,7 +302,7 @@ def test_two_databases_and_recomputed_scores_across_weeks(tmp_path):
         assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 0
         store.save_batch(storage_batch(as_of='2026-10-10'))
     with ProsperityStore(research) as store:
-        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == research_count == 12
+        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == research_count == 15
     assert not (tmp_path / 'market.db').exists()
 
 
@@ -362,7 +368,7 @@ def test_keyboard_interrupt_rolls_back_and_releases_transaction(tmp_path, monkey
         assert not store._conn.in_transaction
         assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 0
         monkeypatch.setattr(store, '_insert_board', original)
-        assert len(store.save_batch(storage_batch())) == 4
+        assert len(store.save_batch(storage_batch())) == 5
 
 
 def test_weekly_expectations_change_while_quarterly_parameters_stay_frozen(tmp_path):
@@ -382,7 +388,7 @@ def test_weekly_expectations_change_while_quarterly_parameters_stay_frozen(tmp_p
                                  archive={**p.archive, 'revision': asdict(revision)})
         factors = [compute_factor_row(p) for p in packets]
         output = []
-        for first in initial[:4]:
+        for first in initial[:5]:
             scheme = first.scheme
             frozen = store.get_frozen_params(scheme_hash=first.board.scheme_hash, code_version='test-v1',
                                              as_of='2026-10-03', effective_at='2026-10-03T08:30:00Z')
@@ -472,7 +478,8 @@ def _replay(batch, computed_at):
 def test_replay_cannot_cite_a_freeze_that_was_not_effective_on_its_date(tmp_path):
     """Boss 2026-10-23 #1: write path must apply the same as-of rule as get_frozen_params."""
     late = _replay(storage_batch(freeze=True, frozen_at='2026-10-20T08:30:00Z'), '2026-10-20T09:00:00Z')
-    frozen = {b.board.scheme_id: b.board.params for b in late[4:]}
+    assert len(late[5:]) == 5 and all(b.meta.board_type == 'quarter_final' for b in late[5:])
+    frozen = {b.board.scheme_id: b.board.params for b in late[5:]}
     following = _replay(storage_batch(as_of='2026-10-03', frozen=frozen), '2026-10-25T09:00:00Z')
     with ProsperityStore(tmp_path / 'pit.db', read_only=False) as store:
         store.save_batch(late)
@@ -500,8 +507,8 @@ def test_one_quarter_final_board_per_quarter_label(tmp_path):
         store.save_batch(storage_batch(freeze=True, quarter_label='2026Q2'))
         with pytest.raises((ValueError, sqlite3.IntegrityError)):
             store.save_batch(storage_batch(as_of='2026-10-03', freeze=True, quarter_label='2026Q2'))
-        assert store._conn.execute("SELECT count(*) FROM board WHERE board_type='quarter_final'").fetchone()[0] == 4
-        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 8
+        assert store._conn.execute("SELECT count(*) FROM board WHERE board_type='quarter_final'").fetchone()[0] == 5
+        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 10
 
 
 def test_quarter_final_unique_index_is_part_of_the_schema(tmp_path):
@@ -554,7 +561,7 @@ def test_new_week_or_version_gets_its_own_input_archive(tmp_path):
         store.save_batch(storage_batch(as_of='2026-10-03'))
         store.save_batch(storage_batch(code_version='v2'))
         assert store._conn.execute('SELECT count(*) FROM input_set').fetchone()[0] == 3
-        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 12
+        assert store._conn.execute('SELECT count(*) FROM board').fetchone()[0] == 15
 
 
 @pytest.mark.parametrize('frozen_at', ['2026-09-26T08:45:00Z', '2026-09-27T08:30:00Z'])
@@ -562,10 +569,29 @@ def test_corrupt_freeze_time_is_an_error_not_a_cold_start(tmp_path, frozen_at):
     """Codex 2026-10-23 P2: a stored freeze must be verified before its frozen_at is trusted for filtering."""
     batch = storage_batch(freeze=True)
     with ProsperityStore(tmp_path / 'freeze-time.db', read_only=False) as store:
-        key = store.save_batch(batch)[4]
+        key = store.save_batch(batch)[5]
+        assert key.board_type == 'quarter_final'
         store._conn.execute("UPDATE board SET frozen_at=? WHERE board_type='quarter_final'", (frozen_at,))
         with pytest.raises(ValueError):
             store.get_board(key)
         with pytest.raises(ValueError):
             store.get_frozen_params(scheme_hash=key.scheme_hash, code_version=key.code_version,
                                     as_of='2026-09-26', effective_at='2026-09-26T08:35:00Z')
+
+
+def test_list_boards_filters_by_mode_and_rejects_invalid_mode(tmp_path):
+    live1 = storage_batch(as_of='2026-09-26')[0]
+    replay_base = storage_batch(as_of='2026-10-03')[0]
+    replay = replace(replay_base, meta=replace(replay_base.meta, mode='replay'))
+    live2 = storage_batch(as_of='2026-10-10')[0]
+    with ProsperityStore(tmp_path / 'mode.db', read_only=False) as store:
+        k_live1 = store.save_batch([live1])[0]
+        k_replay = store.save_batch([replay])[0]
+        k_live2 = store.save_batch([live2])[0]
+        kwargs = dict(scheme_hash=k_live1.scheme_hash, code_version=k_live1.code_version, board_type='weekly')
+        assert store.list_boards(**kwargs) == (k_live1, k_replay, k_live2)
+        assert store.list_boards(**kwargs, mode='live') == (k_live1, k_live2)
+        assert store.list_boards(**kwargs, mode='replay') == (k_replay,)
+        assert store.list_boards(**kwargs, through='2026-10-03', mode='live') == (k_live1,)
+        with pytest.raises(ValueError, match='invalid_mode'):
+            store.list_boards(**kwargs, mode='backfill')
