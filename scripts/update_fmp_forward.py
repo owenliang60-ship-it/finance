@@ -32,6 +32,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.pool_exclusions import excluded_from_pool
 from src.data.fmp_client import FMPResponseError, _sanitize_log_text
 from src.data.fmp_forward_ingestion import (
     ETF_HOLDING_SOURCES,
@@ -652,7 +653,7 @@ def build_pool_loaders(data_root: Optional[Path]):
             for e in entries
         })
         base = sorted({str(s).upper() for s in cache.get("symbols", [])})
-        return extras, base
+        return [s for s in extras if not excluded_from_pool(s)], base
 
     def data_root_pair() -> Tuple[List[str], List[str]]:
         market_db = root / "market.db"
@@ -727,7 +728,7 @@ def build_pool_loaders(data_root: Optional[Path]):
                 )
                 extras, base = legacy_pair()
             resolved["extras"] = sorted({s.upper() for s in extras})
-            resolved["base"] = sorted({s.upper() for s in base})
+            resolved["base"] = sorted({s.upper() for s in base if not excluded_from_pool(s)})
         return resolved["extras"], resolved["base"]
 
     def extras_loader() -> List[str]:

@@ -279,3 +279,19 @@ def test_identity_conflict_writes_identity_blocked_coverage(tmp_store):
     assert reasons == {"AA": "identity_conflict", "BB": "identity_conflict"}
     assert tmp_store.get_coverage("identity")["AA"] == "identity_blocked"
     assert tmp_store.get_coverage("identity")["BB"] == "identity_blocked"
+
+
+def test_bootstrap_cannot_restore_excluded_members(tmp_store, fake_client_full):
+    assert run_bootstrap(store=tmp_store, client=fake_client_full,
+                         raw_loader=lambda: ["AAPL", "mstr"]) == 0
+    assert tmp_store.get_active_members() == ["AAPL"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_excluded_current_only_with_history_cannot_empty_pool(tmp_store, fake_client_full, dry_run):
+    tmp_store.record_membership_snapshot(["AAPL"], as_of="2026-12-01")
+    _seed_hmcap(tmp_store, "OLDCO", "2025-06-30", 12e9)
+    rc = run_bootstrap(store=tmp_store, client=fake_client_full, raw_loader=lambda: ["JBS"],
+                       as_of="2026-12-13", dry_run=dry_run)
+    assert rc == 2
+    assert tmp_store.get_active_members() == ["AAPL"]

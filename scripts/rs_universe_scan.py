@@ -25,6 +25,7 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.pool_exclusions import excluded_from_pool
 from config.settings import (
     DATA_DIR, SCANS_DIR,
 )
@@ -64,7 +65,7 @@ def fetch_universe(client: FMPClient, min_mcap_b: float) -> list:
     stocks = client.get_large_cap_stocks(min_mcap)
     symbols = [s["symbol"] for s in stocks if s.get("symbol")]
     logger.info("Screener 返回 %d 只股票", len(symbols))
-    return sorted(set(symbols))
+    return sorted({s for s in symbols if not excluded_from_pool(s)})
 
 
 def load_price_data(symbols: list, client: FMPClient) -> dict:

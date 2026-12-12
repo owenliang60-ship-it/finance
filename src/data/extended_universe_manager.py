@@ -29,6 +29,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+if __name__ == "__main__" and not __package__:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from config.pool_exclusions import LIVE_POOL_EXCLUSIONS, excluded_from_pool
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -55,7 +61,12 @@ def _read_cache() -> Dict:
     if not EXTENDED_UNIVERSE_FILE.exists():
         return {}
     with open(EXTENDED_UNIVERSE_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+        cache = json.load(f)
+    # Old caches can outlive a failed publish. Preserve their original timestamp.
+    if "symbols" in cache:
+        cache["symbols"] = [s for s in cache["symbols"] if not excluded_from_pool(s)]
+        cache["count"] = len(cache["symbols"])
+    return cache
 
 
 def _cache_path(cache_dir: Optional[Path] = None) -> Path:
@@ -115,7 +126,7 @@ def refresh_with_snapshot(
     Order is the semantics:
 
       1. floor guard — a short screener return raises before ANY write
-      2. entrants (list − SM) get their identity resolved (`bootstrap_entrants`)
+      2. remove live exclusions, then resolve entrants (`bootstrap_entrants`)
       3. `record_membership_snapshot(list ∩ eligible)` — THE commit point
       4. only then rebuild `extended_universe.json` (derived cache)
 
@@ -156,6 +167,8 @@ def refresh_with_snapshot(
             f"below floor {min_count_floor}. Old cache preserved."
         )
 
+    # The floor measures provider completeness before intentional exclusions.
+    symbols = [s for s in symbols if s not in LIVE_POOL_EXCLUSIONS]
     known = store.get_security_eligibility()  # fail-loud on empty SM (T3)
     entrants = [s for s in symbols if s not in known]
 
@@ -228,7 +241,7 @@ def refresh_extended_universe(
             live FMP client, config cache path, today).
 
     Returns:
-        Sorted list of screener symbols (the raw list, not the eligible subset).
+        Sorted screener list after live exclusions, before security eligibility.
 
     Raises:
         RuntimeError: FMP returned < min_count_floor symbols (API failure mode);

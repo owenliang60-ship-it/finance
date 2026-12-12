@@ -12,6 +12,7 @@ from typing import List, Dict, Set, Tuple
 
 import sys
 sys.path.insert(0, str(__file__).rsplit("/src", 1)[0])
+from config.pool_exclusions import excluded_from_pool
 from config.settings import (
     POOL_DIR, FUNDAMENTAL_DIR, MARKET_CAP_THRESHOLD,
     TECH_MARKET_CAP_THRESHOLD, TECH_SECTORS, TECH_COMM_INDUSTRIES,
@@ -64,16 +65,26 @@ def _deduplicate_stocks(stocks: List[Dict]) -> List[Dict]:
     return list(seen.values())
 
 
-def load_universe() -> List[Dict]:
-    """加载当前股票池"""
+def _allowed_stocks(stocks: List[Dict]) -> List[Dict]:
+    return [s for s in stocks if not excluded_from_pool(s.get("symbol"))]
+
+
+def _stored_stocks() -> List[Dict]:
+    """读取上次保存的完整名单，用于记录首次退出。"""
     if UNIVERSE_FILE.exists():
         with open(UNIVERSE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
     return []
 
 
+def load_universe() -> List[Dict]:
+    """加载当前股票池，立即应用跨池排除名单。"""
+    return _allowed_stocks(_stored_stocks())
+
+
 def save_universe(stocks: List[Dict]):
     """保存股票池"""
+    stocks = _allowed_stocks(stocks)
     POOL_DIR.mkdir(parents=True, exist_ok=True)
     with open(UNIVERSE_FILE, "w", encoding="utf-8") as f:
         json.dump(stocks, f, ensure_ascii=False, indent=2)
@@ -107,7 +118,7 @@ def _apply_filters(stocks: List[Dict]) -> List[Dict]:
         sector = s.get("sector", "")
         industry = s.get("industry", "")
 
-        if symbol in PERMANENTLY_EXCLUDED:
+        if symbol in PERMANENTLY_EXCLUDED or excluded_from_pool(symbol):
             excluded_count += 1
             continue
         if sector in EXCLUDED_SECTORS:
@@ -185,8 +196,8 @@ def refresh_universe() -> Tuple[List[Dict], List[str], List[str]]:
     new_stocks = sorted(new_stocks, key=lambda x: x.get("marketCap", 0), reverse=True)
 
     # 保留非 screener 来源的股票 (analysis, manual 等)
-    old_stocks = load_universe()
-    non_screener_stocks = _get_non_screener_stocks(old_stocks)
+    old_stocks = _stored_stocks()
+    non_screener_stocks = _get_non_screener_stocks(_allowed_stocks(old_stocks))
     screener_symbols = {s.get("symbol") for s in new_stocks}
     preserved = []
     for s in non_screener_stocks:
@@ -353,6 +364,9 @@ def ensure_in_pool(symbol: str) -> Dict:
     """
     symbol = symbol.upper()
 
+    if excluded_from_pool(symbol):
+        return {}
+
     # Already in pool?
     info = get_stock_info(symbol)
     if info:
@@ -435,7 +449,7 @@ def batch_add_to_pool(symbols: List[str], source: str = "manual", reason: str = 
     result = {"added": [], "skipped": [], "failed": []}
 
     for sym in symbols:
-        if sym in existing:
+        if sym in existing or excluded_from_pool(sym):
             result["skipped"].append(sym)
             continue
 
@@ -530,11 +544,11 @@ def merge_universe(incoming_path: str, target_path: str = None) -> int:
         target_stocks = []
 
     # 建立 target 索引
-    target_by_symbol = {s.get("symbol"): s for s in target_stocks if s.get("symbol")}
+    target_by_symbol = {s["symbol"]: s for s in _allowed_stocks(target_stocks) if s.get("symbol")}
     original_count = len(target_by_symbol)
 
     # 合并: 遍历 incoming，只增不减
-    for entry in incoming_stocks:
+    for entry in _allowed_stocks(incoming_stocks):
         sym = entry.get("symbol")
         if not sym:
             continue

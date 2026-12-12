@@ -53,6 +53,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.pool_exclusions import LIVE_POOL_EXCLUSIONS  # noqa: E402
 from src.data import delisted_universe_manager  # noqa: E402
 from src.data.extended_universe_manager import get_extended_symbols  # noqa: E402
 from src.data.fmp_client import FMPClient  # noqa: E402
@@ -245,8 +246,7 @@ def run_bootstrap(
     `extended_universe_manager.get_extended_symbols`,
     `delisted_universe_manager.get_delisted_large_cap_symbols`).
 
-    Returns 0 on success, 2 on either fail-loud condition (raw union empty,
-    or zero eligible securities after classification).
+    Returns 0 on success, 2 for an empty union or no eligible current members.
     """
     overrides = overrides or {}
     as_of = as_of or date.today().isoformat()
@@ -255,7 +255,7 @@ def run_bootstrap(
     # never reach into the real repo's data/ directory (tests never pass
     # this, and must never touch real paths as a side effect).
 
-    current_symbols = {s.upper() for s in raw_loader()}
+    current_symbols = {s.strip().upper() for s in raw_loader()} - LIVE_POOL_EXCLUSIONS
 
     if current_only:
         historical_symbols: set = set()
@@ -330,30 +330,29 @@ def run_bootstrap(
     if dry_run:
         needs_review = sorted(rec.symbol for rec in resolved_records
                               if rec.reason == "needs_review_primary")
-        eligible_count = sum(1 for rec in resolved_records if rec.eligible)
+        eligible_symbols = {rec.symbol for rec in resolved_records if rec.eligible}
     else:
         try:
             eligibility = store.get_security_eligibility()
         except RuntimeError:
             eligibility = {}
         needs_review = store.get_needs_review_symbols()
-        eligible_count = sum(1 for v in eligibility.values() if v)
+        eligible_symbols = {s for s, v in eligibility.items() if v}
 
     report["needs_review"] = needs_review
-    report["eligible_total"] = eligible_count
+    report["eligible_total"] = len(eligible_symbols)
 
-    if eligible_count == 0:
+    membership_symbols = sorted(current_symbols & eligible_symbols)
+    if not membership_symbols:
         report["result"] = "FAIL_EMPTY_ELIGIBLE"
         _print_report(report)
         if report_path is not None:
             _atomic_write_json(report_path, report)
-        print("bootstrap: zero eligible securities after classification — refusing to "
+        print("bootstrap: zero eligible current securities after classification — refusing to "
               "publish an empty denominator (exit 2)")
         return 2
 
     if not dry_run:
-        eligible_symbols = {s for s, v in eligibility.items() if v}
-        membership_symbols = sorted(current_symbols & eligible_symbols)
         snapshot = store.record_membership_snapshot(membership_symbols, as_of=as_of)
         report["membership_initialized"] = len(membership_symbols)
         report["membership_entered"] = snapshot["entered"]

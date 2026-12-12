@@ -29,6 +29,7 @@ import requests
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.pool_exclusions import excluded_from_pool
 from config.settings import (
     BROAD_SCAN_GROUP_ALERT_MIN_ADV,
     BROAD_SCAN_GROUP_ALERT_MIN_MCAP,
@@ -195,6 +196,15 @@ def fetch_universe_metadata(
     refresh: bool = False,
     cache_path: Path = UNIVERSE_CACHE_PATH,
     as_of_date: Optional[str] = None,
+) -> dict:
+    """共享给放量扫描和晨报的自动选股名单。保留原始行情缓存。"""
+    data = _fetch_universe_metadata(min_mcap_b, refresh, cache_path, as_of_date)
+    stocks = {s: row for s, row in data.get("stocks", {}).items() if not excluded_from_pool(s)}
+    return {**data, "stocks": stocks}
+
+
+def _fetch_universe_metadata(
+    min_mcap_b: float, refresh: bool, cache_path: Path, as_of_date: Optional[str],
 ) -> dict:
     """获取或刷新 universe metadata cache。"""
     as_of_date = as_of_date or date.today().isoformat()

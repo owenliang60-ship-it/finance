@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, Optional, Tuple
 
+from config.pool_exclusions import LIVE_POOL_EXCLUSIONS
+
 VALID_BASES = ("extended", "none")
 
 _PREBOOTSTRAP_ERRORS = frozenset({
@@ -65,7 +67,7 @@ def resolve_universe(
 
     if base == "extended":
         loader = symbol_loader or _default_symbol_loader
-        base_symbols = {s.upper() for s in loader()}
+        base_symbols = {s.strip().upper() for s in loader()} - LIVE_POOL_EXCLUSIONS
         if eligible_only:
             elig_loader = eligibility_loader or _default_eligibility_loader
             eligibility = elig_loader()  # fail-loud propagates (empty SM, T3)
@@ -90,7 +92,7 @@ def resolve_universe(
 
 
 def current_base_universe(store=None) -> list:
-    """Active Extended membership ∩ SM eligible — DB SSOT (R3-P1-1, R4-P1-1).
+    """Active eligible Extended members minus live exclusions (R3-P1-1, R4-P1-1).
 
     T10/T11/T14/T18's unified entry point. Deliberately distinct from the SM
     full set (which includes historical/delisted identities). Never reads
@@ -105,5 +107,5 @@ def current_base_universe(store=None) -> list:
         raise RuntimeError("extended_membership empty — run bootstrap first")
 
     eligibility = store.get_security_eligibility()  # fail-loud on empty SM (T3)
-    active_set = {s.upper() for s in active}
+    active_set = {s.strip().upper() for s in active} - LIVE_POOL_EXCLUSIONS
     return sorted(s for s in active_set if eligibility.get(s, False))
