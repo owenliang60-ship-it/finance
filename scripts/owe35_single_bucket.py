@@ -27,7 +27,7 @@ from backtest.theme_crowding.sb_report import render_single_bucket_html
 from backtest.theme_crowding.sb_study import run_full_single_bucket_study, save_study_artifacts
 from terminal.prosperity.version import code_version
 
-EXPECTED_CODE_VERSION = "4c9da30bd5001102"
+EXPECTED_CODE_VERSION = "259bbae18813efc7"
 DEFAULT_DB = REPO_ROOT / "data" / "market.db"
 DEFAULT_OUT_DIR = REPO_ROOT / "backtest" / "new" / "owe35_single_bucket_20261130"
 DEFAULT_HTML = REPO_ROOT / "notes" / "2026-11-30_单主题拥挤度信号策略定型回测.html"

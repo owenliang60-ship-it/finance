@@ -82,7 +82,7 @@ def test_cli_guard_and_code_version() -> None:
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod._guard_env(REPO_ROOT / "data" / "market.db") == "4c9da30bd5001102"
+    assert mod._guard_env(REPO_ROOT / "data" / "market.db") == "259bbae18813efc7"
 
 
 def test_report_plain_language_hero_and_shared_scale() -> None:
