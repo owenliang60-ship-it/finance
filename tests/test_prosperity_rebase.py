@@ -62,14 +62,18 @@ def test_staging_produces_unsent_baseline_and_next_week(tmp_path):
     (prod/"ledger").mkdir(parents=True)
     old = prod/"ledger"/f"{DAY}.json"
     old.write_text(json.dumps({"as_of": DAY, "items": {"web": {"sent_at": "original"}}, "pool_members": ["OLD"]}))
-    args = ["--as-of", DAY, "--market-db", str(market), "--delivery-dir", str(prod), "--staging"]
+    prior_pool = prod / "pool.json"
+    prior_pool.write_text(json.dumps({"as_of": DAY, "members": [{"symbol": "OLD", "rank": 6}]}))
+    args = ["--as-of", DAY, "--market-db", str(market), "--delivery-dir", str(prod),
+            "--original-pool", str(prior_pool), "--staging"]
     assert main(args + [str(prod)], now=lambda: NOW) == 4
     assert main(args + [str(stage)], now=lambda: NOW) == 0
     pool = load_bound_prosperity_pool(stage/"prosperity_pool.json", db, now=NOW)
     assert pool["available"] and load_prosperity_momentum_picks(pool, stage)["available"]
     folder = stage/"out"/DAY
     assert (folder/"prosperity-web-20261212.html").exists()
-    assert "OLD" in (folder/f"diff-{DAY}.json").read_text()
+    diff = json.loads((folder/f"diff-{DAY}.json").read_text())
+    assert diff["removed"] == ["OLD"] and diff["ranks"]["OLD"] == [6, None]
     held, chain = load_prev(folder/"momentum-20261212.json", "2026-12-19")
     assert chain == {"weeks": 2, "first_as_of": DAY}
     ledger = previous_ledger(stage, "2026-12-19")

@@ -31,6 +31,7 @@ def main(argv=None, *, now=utcnow):
     parser.add_argument("--delivery-dir", type=Path, default=PROSPERITY_DELIVERY_DIR,
                         help="Original receipts and momentum files (read only)")
     parser.add_argument("--original-momentum", type=Path)
+    parser.add_argument("--original-pool", type=Path, default=POOL_PATH)
     args = parser.parse_args(argv)
     stage, day = args.staging.resolve(), args.as_of
     db, pool = stage / "prosperity.db", stage / "prosperity_pool.json"
@@ -49,8 +50,10 @@ def main(argv=None, *, now=utcnow):
             print(result.error or result.detail, file=sys.stderr)
             return result.exit_code
         keys = [k for k in result.keys if k.board_type == "weekly"]
-        if not keys or any(store.get_board(k).meta.mode != "replay" for k in keys):
+        boards = [store.get_board(k) for k in keys]
+        if not boards or any(b.meta.mode != "replay" for b in boards):
             raise ValueError("expected replay weekly boards")
+        ranks = {r.symbol: r.rank for b in boards if b.board.scheme_id == "F2" for r in b.board.rows}
         store.mark_published(keys, published_at=stamp(now()))
         pool_publisher(store=store, market=market, path=pool, now=now)(keys)
 
@@ -79,13 +82,21 @@ def main(argv=None, *, now=utcnow):
     current = json.loads(target.read_text())
     members = current["pool_binding"]["pool_symbols"]
     before = old["pool_binding"]["pool_symbols"] if old else original.get("pool_members")
+    prior_ranks = {}
+    if args.original_pool.is_file():
+        prior = json.loads(args.original_pool.read_text())
+        if prior["as_of"] == day:
+            prior_ranks = {r["symbol"]: r["rank"] for r in prior["members"]}
+            before = sorted(prior_ranks)
     added, removed = pool_diff(before, members)
+
     def picks(data):
         return [p["symbol"] for p in data["selection"]["selected_picks"]]
 
     diff = dict(as_of=day, code_version=version, previous_members=before, pool_members=members,
                 added=added if before is not None else None, removed=removed if before is not None else None,
-                previous_picks=picks(old) if old else None, picks=picks(current))
+                previous_picks=picks(old) if old else None, picks=picks(current),
+                ranks={x: [prior_ranks.get(x), ranks.get(x)] for x in sorted(set(before or []) | set(members))})
     (target.parent / f"diff-{day}.json").write_text(json.dumps(diff, indent=2) + "\n")
     write_ledger(stage, dict(as_of=day, items={}, pool_members=members, code_version=version,
                              archived_receipt=str(archive.relative_to(stage)) if source.exists() else None))
