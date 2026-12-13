@@ -99,9 +99,10 @@ def build_packet(history: SymbolHistory, as_of: str, *, mode: str, cutoff, membe
     last_close_date = history.closes[-1][0] if history.closes else None
     visible = visible_statements(history, as_of, mode, observed_at)
     qb = build_quarters(visible, as_of)
+    stmt_fiscals = [q.fiscal_date for q in qb.quarters]
     announced = pair_statement_dates(announced_eps(history.earnings, history.income, history.splits, as_of,
-                                                   last_close_date),
-                                     [q.fiscal_date for q in qb.quarters])
+                                                   last_close_date, statement_dates=stmt_fiscals),
+                                     stmt_fiscals)
     window, eps_reason = aligned_eps_window(announced, qb.current_fiscal)
     estimates = [r for r in history.estimates if r["snapshot_date"][:10] <= as_of[:10]]
     currency = qb.quarters[-1].reported_currency if qb.quarters else None
