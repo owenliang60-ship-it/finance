@@ -1,0 +1,762 @@
+[
+  {
+    "id": "EXPD-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "EXPD",
+    "cik": "0000746515",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 2894751000,
+      "cost_of_revenue": 2430094000,
+      "gross_profit": 464657000,
+      "operating_expenses": 176615000
+    },
+    "after": {
+      "revenue": 2894751000,
+      "cost_of_revenue": 1939657000,
+      "gross_profit": 955094000,
+      "operating_expenses": 667052000
+    },
+    "disclosed_at": "2026-11-03",
+    "source": "https://www.sec.gov/Archives/edgar/data/746515/000119312526444872/expd-ex99_1.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "直接运输及相关成本不含薪酬"
+  },
+  {
+    "id": "CEG-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "CEG",
+    "cik": "0001868275",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 6570000000,
+      "cost_of_revenue": 5078000000,
+      "gross_profit": 1492000000,
+      "operating_expenses": 406000000
+    },
+    "after": {
+      "revenue": 6570000000,
+      "cost_of_revenue": 3567000000,
+      "gross_profit": 3003000000,
+      "operating_expenses": 1917000000
+    },
+    "disclosed_at": "2026-11-09",
+    "source": "https://www.sec.gov/Archives/edgar/data/1868275/000186827526000119/ceg-20260930.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "采用购入电力和燃料成本，不含运营维护费"
+  },
+  {
+    "id": "BLK-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "BLK",
+    "cik": "0002012383",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 6509000000,
+      "cost_of_revenue": 3519000000,
+      "gross_profit": 2990000000,
+      "operating_expenses": 945000000
+    },
+    "after": {
+      "revenue": 6509000000,
+      "cost_of_revenue": 1162000000,
+      "gross_profit": 5347000000,
+      "operating_expenses": 3302000000
+    },
+    "disclosed_at": "2026-11-04",
+    "source": "https://www.sec.gov/Archives/edgar/data/2012383/000119312526447043/R4.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "按本季销售、资产与账户费用比较，排除员工薪酬"
+  },
+  {
+    "id": "PR-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "PR",
+    "cik": "0001658566",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 1321796000,
+      "cost_of_revenue": 878638000,
+      "gross_profit": 443158000,
+      "operating_expenses": 49963000
+    },
+    "after": {
+      "revenue": 1321796000,
+      "cost_of_revenue": 346790000,
+      "gross_profit": 975006000,
+      "operating_expenses": 581811000
+    },
+    "disclosed_at": "2026-11-05",
+    "source": "https://www.sec.gov/Archives/edgar/data/1658566/000165856626000124/pr-20260930.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "两期均含租赁运营、相关税和集输，排除折耗及勘探"
+  },
+  {
+    "id": "MRNA-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "MRNA",
+    "cik": "0001682852",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 1016000000,
+      "cost_of_revenue": 1008000000,
+      "gross_profit": 8000000,
+      "operating_expenses": 268000000
+    },
+    "after": {
+      "revenue": 1016000000,
+      "cost_of_revenue": 207000000,
+      "gross_profit": 809000000,
+      "operating_expenses": 1069000000
+    },
+    "disclosed_at": "2025-11-06",
+    "source": "https://www.sec.gov/Archives/edgar/data/1682852/000168285225000075/mrna-20250930.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "销售成本不含研发费"
+  },
+  {
+    "id": "JD-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "JD",
+    "cik": "0001549802",
+    "currency": "CNY",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 299059000000,
+      "cost_of_revenue": 270587000000,
+      "gross_profit": 28472000000,
+      "operating_expenses": 29523000000
+    },
+    "after": {
+      "revenue": 299059000000,
+      "cost_of_revenue": 248585000000,
+      "gross_profit": 50474000000,
+      "operating_expenses": 51525000000
+    },
+    "disclosed_at": "2026-11-17",
+    "source": "https://ir.jd.com/static-files/72f051e8-b85b-4518-b2f6-adf375ba0c6f#page=8",
+    "reviewed_at": "2026-12-13",
+    "basis": "收入成本不含履约费用"
+  },
+  {
+    "id": "LTH-income-2026-09-30-cost",
+    "kind": "statement",
+    "symbol": "LTH",
+    "cik": "0001869198",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2026-09-30",
+    "before": {
+      "revenue": 893524000,
+      "cost_of_revenue": 96099000,
+      "gross_profit": 797425000,
+      "operating_expenses": 639420000
+    },
+    "after": {
+      "revenue": 893524000,
+      "cost_of_revenue": 474518000,
+      "gross_profit": 419006000,
+      "operating_expenses": 261001000
+    },
+    "disclosed_at": "2026-10-29",
+    "source": "https://www.sec.gov/Archives/edgar/data/1869198/000186919826000055/lth-20260930.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "两期用中心运营费用，本期原值只含租金"
+  },
+  {
+    "id": "CQP-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "CQP",
+    "cik": "0001383650",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 2404000000,
+      "cost_of_revenue": 1451000000,
+      "gross_profit": 953000000,
+      "operating_expenses": 257000000
+    },
+    "after": {
+      "revenue": 2404000000,
+      "cost_of_revenue": 1278000000,
+      "gross_profit": 1126000000,
+      "operating_expenses": 430000000
+    },
+    "disclosed_at": "2026-10-29",
+    "source": "https://www.sec.gov/Archives/edgar/data/1383650/000138365026000038/cqp-20260930.htm",
+    "reviewed_at": "2026-12-13",
+    "basis": "销售成本不含折旧及摊销"
+  },
+  {
+    "id": "MRNA-income-2024-12-31-revenue",
+    "kind": "statement",
+    "symbol": "MRNA",
+    "cik": "0001682852",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2024-12-31",
+    "before": {
+      "revenue": 956000000,
+      "cost_of_revenue": 739000000,
+      "gross_profit": 217000000
+    },
+    "after": {
+      "revenue": 966000000,
+      "cost_of_revenue": 739000000,
+      "gross_profit": 227000000
+    },
+    "disclosed_at": "2026-02-13",
+    "source": "https://www.sec.gov/Archives/edgar/data/1682852/000168285226000015/exhibit9912025q4pressrelea.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "MRNA-income-2025-03-31-revenue",
+    "kind": "statement",
+    "symbol": "MRNA",
+    "cik": "0001682852",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-03-31",
+    "before": {
+      "revenue": 107000000,
+      "cost_of_revenue": 90000000,
+      "gross_profit": 17000000
+    },
+    "after": {
+      "revenue": 108000000,
+      "cost_of_revenue": 90000000,
+      "gross_profit": 18000000
+    },
+    "disclosed_at": "2025-05-01",
+    "source": "https://www.sec.gov/Archives/edgar/data/1682852/000168285225000031/exhibit9912025q1pressrelea.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "APP-cashflow-2025-09-30-capex",
+    "kind": "statement",
+    "symbol": "APP",
+    "cik": "0001751008",
+    "currency": "USD",
+    "table": "cashflow",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "operating_cash_flow": 1053422000,
+      "capital_expenditure": 0,
+      "free_cash_flow": 1053422000
+    },
+    "after": {
+      "operating_cash_flow": 1053422000,
+      "capital_expenditure": -105000,
+      "free_cash_flow": 1053317000
+    },
+    "disclosed_at": "2026-11-04",
+    "source": "https://www.sec.gov/Archives/edgar/data/1751008/000175100826000068/exhibit991-3q26earningspre.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "APP-cashflow-2026-09-30-capex",
+    "kind": "statement",
+    "symbol": "APP",
+    "cik": "0001751008",
+    "currency": "USD",
+    "table": "cashflow",
+    "fiscal_date": "2026-09-30",
+    "before": {
+      "operating_cash_flow": 1428842000,
+      "capital_expenditure": 0,
+      "free_cash_flow": 1428842000
+    },
+    "after": {
+      "operating_cash_flow": 1428842000,
+      "capital_expenditure": -7476000,
+      "free_cash_flow": 1421366000
+    },
+    "disclosed_at": "2026-11-04",
+    "source": "https://www.sec.gov/Archives/edgar/data/1751008/000175100826000068/exhibit991-3q26earningspre.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2025-09-28-capex",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2025-09-28",
+    "before": {
+      "operating_cash_flow": 559100000,
+      "capital_expenditure": -315400000,
+      "free_cash_flow": 243700000
+    },
+    "after": {
+      "operating_cash_flow": 559100000,
+      "capital_expenditure": -295900000,
+      "free_cash_flow": 263200000
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2026-06-30-capex",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2026-06-30",
+    "before": {
+      "operating_cash_flow": 1742327854,
+      "capital_expenditure": -305836238,
+      "free_cash_flow": 1436491616
+    },
+    "after": {
+      "operating_cash_flow": 1703000000,
+      "capital_expenditure": -299400000,
+      "free_cash_flow": 1403600000
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2025-06-30-capex",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2025-06-30",
+    "before": {
+      "operating_cash_flow": 747700000,
+      "capital_expenditure": -988300000,
+      "free_cash_flow": -240600000
+    },
+    "after": {
+      "operating_cash_flow": 747700000,
+      "capital_expenditure": -414800000,
+      "free_cash_flow": 332900000
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2025-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2025-03-31",
+    "before": {
+      "date": "2025-03-31",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-03-30",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2025-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2025-03-31",
+    "before": {
+      "date": "2025-03-31",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-03-30",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2025-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2025-03-31",
+    "before": {
+      "date": "2025-03-31",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-03-30",
+      "period": "Q1",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2025-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2025-06-30",
+    "before": {
+      "date": "2025-06-30",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-06-29",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2025-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2025-06-30",
+    "before": {
+      "date": "2025-06-30",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-06-29",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2025-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2025-06-30",
+    "before": {
+      "date": "2025-06-30",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "after": {
+      "date": "2025-06-29",
+      "period": "Q2",
+      "fiscal_year": "2025"
+    },
+    "disclosed_at": "2026-01-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026003701/financialstatementsusgaa.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2026-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2026-03-31",
+    "before": {
+      "date": "2026-03-31",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-03-29",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2026-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2026-03-31",
+    "before": {
+      "date": "2026-03-31",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-03-29",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2026-03-31-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2026-03-31",
+    "before": {
+      "date": "2026-03-31",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-03-29",
+      "period": "Q1",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2026-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2026-06-30",
+    "before": {
+      "date": "2026-06-30",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-06-28",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2026-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2026-06-30",
+    "before": {
+      "date": "2026-06-30",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-06-28",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2026-06-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2026-06-30",
+    "before": {
+      "date": "2026-06-30",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-06-28",
+      "period": "Q2",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2026-09-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2026-09-30",
+    "before": {
+      "date": "2026-09-30",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-09-27",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2026-09-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2026-09-30",
+    "before": {
+      "date": "2026-09-30",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-09-27",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2026-09-30-date",
+    "kind": "statement",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2026-09-30",
+    "before": {
+      "date": "2026-09-30",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "after": {
+      "date": "2026-09-27",
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-income-2026-09-27-disclosure",
+    "kind": "disclosure",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "income",
+    "fiscal_date": "2026-09-27",
+    "before": {
+      "date": "2026-06-28",
+      "fiscal_year": "2026",
+      "period": "Q2",
+      "revenue": 9326500000
+    },
+    "after": {
+      "revenue": 11662000000,
+      "cost_of_revenue": 4962200000,
+      "gross_profit": 6699800000,
+      "operating_expenses": 1527000000,
+      "net_income": 4960400000,
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-balance-2026-09-27-disclosure",
+    "kind": "disclosure",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "balance",
+    "fiscal_date": "2026-09-27",
+    "before": {
+      "date": "2026-06-28",
+      "fiscal_year": "2026",
+      "period": "Q2",
+      "total_assets": 50214800000
+    },
+    "after": {
+      "total_assets": 58981200000,
+      "goodwill_and_intangible_assets": 5171100000,
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "ASML-cashflow-2026-09-27-disclosure",
+    "kind": "disclosure",
+    "symbol": "ASML",
+    "cik": "0000937966",
+    "currency": "EUR",
+    "table": "cashflow",
+    "fiscal_date": "2026-09-27",
+    "before": {
+      "date": "2026-06-28",
+      "fiscal_year": "2026",
+      "period": "Q2",
+      "operating_cash_flow": 1703000000
+    },
+    "after": {
+      "operating_cash_flow": 11797600000,
+      "capital_expenditure": -413300000,
+      "free_cash_flow": 11384300000,
+      "period": "Q3",
+      "fiscal_year": "2026"
+    },
+    "disclosed_at": "2026-10-14",
+    "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
+    "reviewed_at": "2026-12-13"
+  }
+]

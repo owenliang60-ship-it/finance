@@ -1,0 +1,50 @@
+from dataclasses import replace
+
+from terminal.prosperity.calibration import LEDGER, calibrate
+from terminal.prosperity.packet import build_packet, packet_leaks
+from terminal.prosperity.statements import VisibleStatements
+from terminal.prosperity.types import SymbolHistory
+from tests.prosperity_fixtures import replay_cutoff
+
+
+def test_cost_applies_from_source_date_and_only_to_exact_values():
+    rule = next(r for r in LEDGER if r["symbol"] == "EXPD")
+    row = dict(rule["before"], date=rule["fiscal_date"], cik=rule["cik"], symbol="EXPD",
+               reported_currency="USD")
+    v = VisibleStatements({"income": [row]}, "strict", None)
+    assert calibrate("EXPD", v, "2026-11-02")[0] == v
+    corrected, flags = calibrate("EXPD", v, "2026-11-03")
+    assert corrected.rows["income"][0]["cost_of_revenue"] == 1939657000
+    assert "calibrated" in flags and row["cost_of_revenue"] == 2430094000
+    assert calibrate("EXPD", corrected, "2026-12-12") == (corrected, [])
+    row["revenue"] += 1
+    assert calibrate("EXPD", v, "2026-12-12") == (v, ["review_changed"])
+    assert calibrate("OTHER", v, "2026-12-12") == (v, [])
+
+
+def test_disclosure_requires_all_three_prior_rows_and_never_uses_late_observation():
+    vintage = {}
+    for rule in LEDGER:
+        if rule["kind"] != "disclosure":
+            continue
+        common = dict(cik=rule["cik"], reported_currency="EUR", symbol="ASML")
+        vintage[rule["table"]] = [
+            dict(common, **rule["before"], _observed_at="2026-09-30T00:00:00Z"),
+            dict(common, **rule["after"], date=rule["fiscal_date"], _observed_at="2026-12-14T00:00:00Z")]
+    h = SymbolHistory("ASML", [], [], [], vintage, [], [], [], [], [], None, False)
+
+    def packet(day):
+        return build_packet(h, day, mode="replay", cutoff=replay_cutoff(day),
+                            benchmark_closes=[], membership_basis="extended_membership")
+
+    assert packet("2026-10-13").current_fiscal == "2026-06-28"
+    p = packet("2026-12-12")
+    q = p.quarters[-1]
+    assert q.fiscal_date == "2026-09-27" and q.available_on == "2026-10-14"
+    assert q.observed_on is None and q.availability_basis == "reviewed_disclosure"
+    assert q.revenue == 11662000000 and q.capital_expenditure == -413300000
+    assert not packet_leaks(p)
+    assert packet_leaks(replace(p, quarters=(replace(q, observed_on="2026-12-14"),)))
+    vintage["balance"][0]["total_assets"] += 1
+    assert "review_changed" in packet("2026-12-12").flags
+    assert packet("2026-12-12").current_fiscal == "2026-06-28"

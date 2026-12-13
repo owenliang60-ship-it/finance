@@ -88,7 +88,16 @@ def load_history(store: MarketStore, symbol: str, *, with_vintage: bool) -> Symb
         "SELECT date, market_cap FROM historical_market_cap WHERE symbol = ? ORDER BY date", (symbol,)).fetchall()]
     prof = conn.execute("SELECT payload FROM company_profile WHERE symbol = ?", (symbol,)).fetchone()
     sm = conn.execute("SELECT is_adr FROM security_master WHERE symbol = ?", (symbol,)).fetchone()
+    failures = ()
+    if not with_vintage:
+        try:
+            ready = {r[0] for r in conn.execute(
+                "SELECT dataset FROM coverage_status WHERE symbol=? AND status='ok'", (symbol,))}
+            failures = tuple(sorted(set(MarketStore._VINTAGE_STATEMENT_TABLES.values()) - ready))
+        except sqlite3.Error:
+            failures = ("coverage_unavailable",)
     return SymbolHistory(
+        statement_failures=failures,
         symbol=symbol,
         income=by_date(store.get_income(symbol, limit=0)),
         balance=by_date(store.get_balance_sheet(symbol, limit=0)),
