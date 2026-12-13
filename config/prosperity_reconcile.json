@@ -1,0 +1,4 @@
+{
+  "exempt": {"GS": ["revenue"], "XOM": ["revenue"]},
+  "reviewed": []
+}
