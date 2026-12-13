@@ -27,6 +27,7 @@ import logging
 import sys
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -134,18 +135,43 @@ def refresh_splits(store, client, *, days: int, today: date, base_symbols,
             "refreshed": refreshed, "failed": failed, "skipped": skipped}
 
 
+def refresh_symbols(store, client, symbols: Sequence[str]) -> dict:
+    """Refresh the requested histories with the strict stored-date check."""
+    refreshed, failed = {}, {}
+    for symbol in symbols:
+        try:
+            refreshed[symbol], _ = _replace(store, client, symbol)
+        except Exception as exc:
+            failed[symbol] = str(exc)[:200]
+    return {"refreshed": refreshed, "failed": failed, "skipped": []}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=35,
                         help="calendar lookback; covers up to four skipped Saturdays")
     parser.add_argument("--max-new", type=int, default=150,
                         help="never-fetched base symbols per run (~513 at rollout -> 4 weeks)")
+    parser.add_argument("--symbols", help="comma-separated symbols for targeted refresh")
+    parser.add_argument("--market-db", type=Path, help="database for targeted refresh")
     args = parser.parse_args(argv)
+    if (args.symbols is None) != (args.market_db is None):
+        parser.error("--symbols and --market-db must be used together")
     if args.days < 1 or args.max_new < 0:
         parser.error("--days must be positive and --max-new non-negative")
     try:
         from src.data.fmp_client import fmp_client
-        from src.data.market_store import get_store
+        from src.data.market_store import MarketStore, get_store
+        if args.symbols is not None:
+            store = MarketStore(db_path=args.market_db)
+            try:
+                result = refresh_symbols(store, fmp_client, args.symbols.split(","))
+            finally:
+                store.close()
+            print(json.dumps(result, sort_keys=True))
+            if result["failed"]:
+                logger.error("targeted split refresh failed: %s", result["failed"])
+            return 1 if result["failed"] else 0
         from src.data.universe_resolver import current_base_universe
         store = get_store()
         base = current_base_universe(store=store)

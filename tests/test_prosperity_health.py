@@ -37,6 +37,26 @@ def test_window_return_and_unknown_reasons():
     assert b.window_return('ZZZ', s, e) == (None, 'no_price')
 
 
+def test_infinite_close_is_a_price_gap_for_only_that_symbol():
+    full = rising()
+    broken = full.copy()
+    broken[250] = (CAL[250], float('inf'))
+    b = book({'A': broken, 'B': full})
+    values, reason = b.window_closes('A', 240, 260)
+    assert reason == 'price_gap'
+    assert values is None
+    assert b.window_closes('B', 240, 260)[1] == 'ok'
+
+
+@pytest.mark.parametrize('factor', [float('inf'), float('nan'), 0.0, -2.0])
+def test_invalid_split_factor_marks_only_that_window_unresolved(factor):
+    b = book({'A': rising(), 'B': rising()}, {'A': [(CAL[250], factor)]})
+    assert b.split_events == (('A', CAL[250], 0.0, 'invalid'),)
+    assert b.window_closes('A', 240, 260) == (None, 'split_unresolved')
+    assert b.window_closes('A', 200, 240)[1] == 'ok'
+    assert b.window_closes('B', 240, 260)[1] == 'ok'
+
+
 def test_recorded_split_matched_within_five_days_small_factor_left_alone():
     k = [(d, 100.0) for d in CAL[:250]] + [(d, 10.0) for d in CAL[250:]]
     g = [(d, 50.0) for d in CAL]

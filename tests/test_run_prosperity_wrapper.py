@@ -53,3 +53,8 @@ def test_cron_entry_passes_delivery_dir(tmp_path):
     words = run(tmp_path, with_venv=False)
     i = words.index('--delivery-dir')
     assert words[i + 1] == str(tmp_path / 'data' / 'prosperity-delivery')
+
+
+
+def test_cron_entry_enables_held_split_refresh(tmp_path):
+    assert '--refresh-held-splits' in run(tmp_path, with_venv=False)

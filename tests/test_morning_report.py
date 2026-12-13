@@ -3358,6 +3358,32 @@ class TestProsperityCompassDisplay:
         width = mr._VISUAL_WIDTH - mr._VISUAL_MARGIN * 2
         assert mr._fit_text(draw, visual[0]["subtitle"], mr._load_visual_font(32), width) == visual[0]["subtitle"]
 
+    @pytest.mark.parametrize("detail,expected", [
+        ("split_suspect", "数据不可用·疑似拆股·非趋势破位"),
+        (None, "数据不可用·非趋势破位"),
+        ("future_code", "数据不可用·原因未知·非趋势破位"),
+    ])
+    def test_unavailable_exit_renders_on_all_faces(self, detail, expected):
+        payload = _prosperity_payload(exited=[("SNDK", "data_unavailable", 3)])
+        if detail is not None:
+            payload["momentum"]["exited"][0]["unavailable_reason"] = detail
+        text, html, visual = _three_faces(payload)
+        assert f"SNDK（{expected}，原连3周）" in text and "_" not in text
+        desc = f"{expected}（原连3周）"
+        assert html[1]["rows"] == [{"标的": "SNDK", "退出说明": desc}]
+        block = visual[0]["blocks"][-1]
+        assert block["widths"] == [300, 1948] and block["rows"] == [{"cells": ["SNDK", desc]}]
+
+    @pytest.mark.parametrize("pool_count", [0, 1])
+    def test_cold_start_prefix_renders_on_all_faces_even_with_empty_pool(self, pool_count):
+        members = _POOL_ROWS[:pool_count]
+        picks = [("BIG", 1, 0.2)] if pool_count else []
+        payload = _prosperity_payload(members=members, picks=picks, pool_count=pool_count, chain_weeks=1)
+        text, html, visual = _three_faces(payload)
+        subtitle = text.splitlines()[1]
+        assert subtitle.startswith("⚠️ 首周冷启动")
+        assert html[0]["subtitle"] == visual[0]["subtitle"] == subtitle
+
     def test_unavailable_shows_reason_on_all_faces(self):
         payload = _prosperity_payload(available=False, reason="prosperity_pool_board_mismatch", momentum=None)
         text, html, visual = _three_faces(payload)
@@ -3427,6 +3453,7 @@ class TestProsperityCompassDisplay:
     @pytest.mark.parametrize("code,label", [
         ("no_price", "缺价"), ("price_gap", "价格缺口"), ("split_unresolved", "拆股未决"),
         ("split_suspect", "疑似拆股"), ("volume_missing", "缺成交额"), (None, "原因未知"),
+        ("ended_early", "行情提前中止"), ("no_start_price", "缺起始价"), ("future_code", "原因未知"),
     ])
     def test_unscored_reason_labels_have_no_underscore(self, code, label):
         payload = _prosperity_payload(picks=[], unscored=[("ABC", code)])
@@ -3450,7 +3477,7 @@ class TestProsperityCompassDisplay:
         (section,) = _three_faces(payload)[2]
         subtitle = section["subtitle"]
         assert "池 100 只 · 前 39 点火" in subtitle and "首周冷启动" in subtitle
-        assert subtitle.startswith("动量2号精选 10 只") and subtitle.endswith("| EMA30 10/10 | 站上EMA30 10 只")
+        assert subtitle.startswith("⚠️ 首周冷启动 · 动量2号精选 10 只") and subtitle.endswith("| EMA30 10/10 | 站上EMA30 10 只")
         draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
         width = mr._VISUAL_WIDTH - mr._VISUAL_MARGIN * 2
         assert mr._fit_text(draw, subtitle, mr._load_visual_font(32), width) == subtitle
