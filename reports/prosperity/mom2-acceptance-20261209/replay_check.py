@@ -35,7 +35,7 @@ from terminal.prosperity.kernel import score_board  # noqa: E402
 from terminal.prosperity.schemes import SCHEMES, scheme_hash  # noqa: E402
 from terminal.prosperity.version import code_version  # noqa: E402
 
-EXPECTED_CODE_VERSION = '259bbae18813efc7'
+EXPECTED_CODE_VERSION = '57290ce42bc2ae3f'
 FREEZE_WEEK = '2026-09-26'
 CHECK_WEEKS = ('2026-11-07', '2026-11-14', '2026-11-21', '2026-11-28', '2026-12-05')
 SEED_HELD_PREV: Dict[str, int] = {'AAPL': 14, 'AMGN': 2, 'CVX': 9, 'PLTR': 12}

@@ -40,6 +40,7 @@ DEFAULT_OVERRIDES = REPO_ROOT / "config" / "theme_baskets" / "overrides.json"
 ACTIVE_HMC_MIN_USD = 10_000_000_000
 DATE_REMOVING_REPAIRS = (
     "equivalent_fiscal_alias",
+    "near_date_alias_restated",
     "reviewed_fiscal_repair",
     "reviewed_monthly_row_removed",
 )
@@ -88,7 +89,7 @@ ALL_STRATS = ("BH", "BH50") + SELL_REENTRY_STRATS + STATIC_STRATS + ADD_STRATS
 
 FLOAT_TOL = 1e-9
 IS_OOS_SPLIT_DATE = "2025-07-01"
-EXPECTED_CODE_VERSION = "4c9da30bd5001102"
+EXPECTED_CODE_VERSION = "57290ce42bc2ae3f"
 _SELL_SIMPLICITY = {"S2": 0, "S1": 1, "S3": 2, "S4": 3}
 _RE_SIMPLICITY = {"R_LOW": 0, "R_HV": 1, "R_COLD": 2, "R_F20": 3}
 _ADD_SIMPLICITY = {"C_Y": 0, "C_R": 1}

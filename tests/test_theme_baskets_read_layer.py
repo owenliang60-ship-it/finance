@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ BASKETS_PATH = REPO_ROOT / "config" / "theme_baskets" / "baskets.json"
 OVERRIDES_PATH = REPO_ROOT / "config" / "theme_baskets" / "overrides.json"
 
 
-def _seed_db(tmp_path: Path) -> Path:
+def _seed_db(tmp_path: Path, *, now=None) -> Path:
     db_path = tmp_path / "market.db"
     baskets_doc = json.loads(BASKETS_PATH.read_text(encoding="utf-8"))
     overrides_doc = json.loads(OVERRIDES_PATH.read_text(encoding="utf-8"))
@@ -82,6 +83,7 @@ def _seed_db(tmp_path: Path) -> Path:
             overrides_doc=overrides_doc,
             rows=rows,
             payload_id=store.compute_payload_id(rows),
+            now=now,
         )
         assert not res.quarantined, res.quarantined
     return db_path
@@ -135,7 +137,7 @@ def test_get_basket_members_active_rescues_10d_10b_and_excludes_small(tmp_path):
 
 
 def test_get_basket_members_as_of_backfill_and_exact(tmp_path):
-    db_path = _seed_db(tmp_path)
+    db_path = _seed_db(tmp_path, now=datetime(2026, 11, 26, tzinfo=timezone.utc))
     # Before min(effective_from) -> backfill_approximate + narrative_start_date
     early = tb.get_basket_members("digital_ads_social", scope="as_of", as_of="2025-06-01", db_path=db_path)
     assert early["pit_basis"] == "backfill_approximate"
@@ -174,4 +176,4 @@ def test_data_health_uses_10d_10b_active_rule(tmp_path):
 def test_code_version_unchanged():
     from terminal.prosperity.version import code_version
 
-    assert code_version() == "259bbae18813efc7"
+    assert code_version() == "57290ce42bc2ae3f"
