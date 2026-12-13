@@ -113,11 +113,14 @@ def _rescale(quarters: List[dict], breaks) -> Tuple[List[float], List[bool], Lis
 def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], splits: Sequence[Mapping],
                   as_of: str, last_close_date: Optional[str] = None,
                   statement_dates: Optional[Sequence[str]] = None) -> Tuple[EpsQuarter, ...]:
-    rows = [r for r in earnings if r.get("match_method") != "none"]
+    rows = list(earnings)
     full_stmt_dates = [r["date"] for r in income_rows if r.get("date")]
     vis_stmt_dates = list(statement_dates) if statement_dates is not None else full_stmt_dates
     stored_rows, _ = clean_earnings_rows(rows, full_stmt_dates, as_of=FULL_HISTORY)
     vis_rows, _ = clean_earnings_rows(rows, vis_stmt_dates, as_of=as_of)
+    # Unmapped announcements still establish the extent of a refresh.
+    stored_rows = [r for r in stored_rows if r.get("match_method") != "none"]
+    vis_rows = [r for r in vis_rows if r.get("match_method") != "none"]
 
     def breaks_in(series):
         return _breaks([q["fiscal_date"] for q in series],

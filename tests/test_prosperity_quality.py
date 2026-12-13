@@ -494,13 +494,15 @@ def test_clean_earnings_c1_uses_null_actual_rows_for_batch_span_fer():
          'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:28:59+00:00'},
         {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-28', 'eps_actual': 0.4415,
          'match_method': 'estimates_window', 'last_updated': '2026-08-01T03:35:01+00:00'},
-        {'fiscal_date': '2025-03-31', 'announce_date': '2025-05-13', 'eps_actual': None,
-         'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:28:59+00:00'},
+        {'fiscal_date': None, 'announce_date': '2025-05-13', 'eps_actual': None,
+         'match_method': 'none', 'last_updated': '2026-12-12T03:28:59+00:00'},
     ]
     cleaned, events = clean_earnings_rows(raw, ['2025-03-31', '2025-06-30', '2026-09-30'], as_of='2026-12-12')
     assert len(events) == 1 and events[0]['rule'] == 'C1'
     q = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned, '2026-12-12')['quarters']}['2025-06-30']
     assert q['eps_actual'] == 0.883 and q['announce_date'] == '2025-07-28' and q['issues'] == []
+    from terminal.prosperity.street_eps import announced_eps
+    assert announced_eps(raw, [], [], '2026-12-12')[0].eps_actual == 0.883
 
 
 def test_clean_earnings_c2_reassigns_bny_and_skips_occupied_target():
@@ -571,4 +573,3 @@ def test_clean_earnings_deep_refresh_survives_next_week_normal_refresh_and_infy_
     assert events_i == []
     qi = resolve_eps_quarters(cleaned_i, '2026-12-12')['quarters'][0]
     assert 'eps_conflicting_quarter' in qi['issues'] and qi['eps_actual'] is None
-
