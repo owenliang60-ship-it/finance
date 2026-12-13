@@ -109,3 +109,16 @@ def test_review_requires_complete_exact_values_and_prior_year():
     assert check(rows, facts, {"reviewed": prior}) == "verified"
     rows[0]["operating_cash_flow"] += 1
     assert check(rows, facts, {"reviewed": prior}) == "mismatch"
+
+
+@pytest.mark.parametrize("field,part", [("revenue", 1), ("operating_cash_flow", 2)])
+def test_derived_quarter_uses_latest_filed_amendment(field, part):
+    rows, facts = fixture()
+    records = facts["facts"]["us-gaap"][sec.TAGS[field][0]]["units"]["USD"]
+    records.append(dict(records[part], val=records[part]["val"] + 1, filed="2026-04-10",
+                        form="10-Q/A", accn="0000000001-26-000099"))
+    assert sec.reconcile_symbol(rows, facts, as_of="2026-04-09", overrides={})["status"] == "verified"
+    issue, = sec.reconcile_symbol(rows, facts, as_of=DAY, overrides={})["differences"]
+    assert issue["expected"] == FIELDS[field] - 1
+    assert issue["disclosed_at"] == "2026-04-10"
+    assert issue["source"].endswith("0000000001-26-000099-index.htm")

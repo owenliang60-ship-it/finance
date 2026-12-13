@@ -176,4 +176,4 @@ def test_data_health_uses_10d_10b_active_rule(tmp_path):
 def test_code_version_unchanged():
     from terminal.prosperity.version import code_version
 
-    assert code_version() == "57290ce42bc2ae3f"
+    assert code_version() == "54ff40da0c964532"

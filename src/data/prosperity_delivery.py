@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -481,7 +482,10 @@ def _reconcile_week(out, as_of, market_db, by_rank, stocks):
             results[stock["symbol"]]["quality"] = [QUALITY.get(k, k) for k in quality_badges(stock)]
     path = out / f"reconcile-{as_of}.json"
     path.write_text(json.dumps(results, ensure_ascii=False, indent=2))
-    write_review(out, as_of, results, quarantine_dir=Path(market_db).parent / "statement-quarantine")
+    try:
+        write_review(out, as_of, results, quarantine_dir=Path(market_db).parent / "statement-quarantine")
+    except Exception as exc:
+        logging.warning("Review ticket unavailable for %s (%s)", as_of, type(exc).__name__)
     return results, ["--reconcile", path]
 
 

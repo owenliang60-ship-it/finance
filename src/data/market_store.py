@@ -2160,7 +2160,7 @@ class MarketStore:
                 if (data.get("fiscal_date") is None or data.get("eps_actual") is None
                         or data.get("revenue_actual") is None):
                     existing = conn.execute(
-                        "SELECT fiscal_date, match_method, eps_actual, revenue_actual "
+                        "SELECT fiscal_date, match_method, eps_actual, revenue_actual, last_updated "
                         "FROM fmp_earnings "
                         "WHERE symbol = ? AND announce_date = ?",
                         [sym, data["announce_date"]],
@@ -2169,6 +2169,9 @@ class MarketStore:
                         if data.get("fiscal_date") is None and existing["fiscal_date"] is not None:
                             data["fiscal_date"] = existing["fiscal_date"]
                             data["match_method"] = existing["match_method"]
+                        # An inherited EPS has not been refreshed onto a newer split basis.
+                        if data.get("eps_actual") is None and existing["eps_actual"] is not None:
+                            data["last_updated"] = existing["last_updated"]
                         for field in ("eps_actual", "revenue_actual"):
                             if data.get(field) is None and existing[field] is not None:
                                 data[field] = existing[field]

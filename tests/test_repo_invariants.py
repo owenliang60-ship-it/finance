@@ -18,7 +18,7 @@ from scripts import lint_repo_invariants as linter
 from terminal.prosperity.version import code_version
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_PROSPERITY_CODE_VERSION = "57290ce42bc2ae3f"
+EXPECTED_PROSPERITY_CODE_VERSION = "54ff40da0c964532"
 
 
 # ---------------------------------------------------------------------------

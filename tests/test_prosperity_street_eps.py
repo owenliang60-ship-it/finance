@@ -280,7 +280,7 @@ def test_packet_passes_its_last_close_to_the_street_eps_split_filter():
     assert len(p.eps) == 4 and all(q.eps_actual is not None and not q.labels for q in p.eps)
 
 
-def test_split_stale_pre_split_quarters_are_blanked_sitm_and_rescaled_untouched():
+def test_split_stale_pre_split_quarters_are_blanked_sitm_and_rescaled_untouched(tmp_path):
     from terminal.prosperity.factors import eps_factors
     from tests.test_prosperity_quality import APH_EARN, APH_GAAP, APH_SPLITS, earn_rows, gaap
 
@@ -331,6 +331,22 @@ def test_split_stale_pre_split_quarters_are_blanked_sitm_and_rescaled_untouched(
     refreshed = [dict(r, last_updated="2026-12-12T04:01:28+00:00") for r in earnings]
     series2 = announced_eps(refreshed, income, splits, "2026-12-12", last_close_date="2026-12-11")
     assert all(q.eps_actual is not None and "eps_split_unconfirmed" not in q.labels for q in series2)
+
+    # A partial deep refresh still leaves the 2024 Q4 actual on the old basis.
+    from src.data.market_store import MarketStore
+    store = MarketStore(tmp_path / "market.db")
+    store.replace_fmp_earnings("SITM", earnings)
+    partial = [dict(r, eps_actual=None if r["fiscal_date"] == "2024-12-31" else r["eps_actual"] / 3)
+               if r["fiscal_date"] <= "2024-12-31" else r for r in refreshed]
+    store.replace_fmp_earnings("SITM", partial)
+    saved = store.get_fmp_earnings("SITM")
+    store.close()
+    series = pair_statement_dates(announced_eps(saved, income, splits, "2026-12-12"), stmt_dates)
+    window, _ = aligned_eps_window(series, "2026-09-30")
+    result = eps_factors(window)
+    assert result.values["eps_sue"] is None
+    assert result.missing["eps_sue"] == "eps_split_unconfirmed"
+    assert [q.fiscal_date for q in window if q.eps_actual is None] == ["2024-12-31"]
 
     # APH: stale rows already rescaled by ratio check must keep eps_split_rescaled and exact values
     aph_e = [dict(r, last_updated="2026-07-13T10:00:00+00:00" if r["fiscal_date"] <= "2024-12-31"

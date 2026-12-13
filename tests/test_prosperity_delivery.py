@@ -1163,3 +1163,19 @@ def test_red_flags_keep_summary_under_budget():
                        reason=None, current=list(checks), reconcile=checks,
                        stocks=[{"symbol": "X0", "flags": ["report_lag"]}])
     assert "SEC偏差 300" in text and "公告领先报表" in text and len(text) <= 1850
+
+
+def test_review_write_failure_keeps_sec_mismatch_in_web_and_message(env, monkeypatch):
+    symbol = env["members"][0]
+    monkeypatch.setattr(d, "run_reconcile", lambda *a, **kw: {symbol: {"status": "mismatch"}})
+
+    def broken(*args, **kwargs):
+        raise OSError("review output unavailable")
+
+    monkeypatch.setattr(d, "write_review", broken)
+    run, send = FakeRun(), FakeSend()
+    assert deliver(env, run, send).status == "delivered"
+    cmd = run.calls[0][0]
+    path = Path(cmd[cmd.index("--reconcile") + 1])
+    assert json.loads(path.read_text())[symbol]["status"] == "mismatch"
+    assert f"SEC偏差 · {symbol}" in send.msgs[0]

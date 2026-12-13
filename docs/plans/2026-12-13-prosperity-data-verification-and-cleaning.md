@@ -160,6 +160,9 @@ flowchart LR
 3. **部署代码与配置 `SEC_USER_AGENT`**：云端拉取最新 `main`，在云端 `.env` 配置 `SEC_USER_AGENT`。
 4. **持锁执行 66 只深刷与 ASML 常规采集**：在非 cron 窗口持 `market_db_writer` 锁，对 4 只拆股股 + 62 只同季冲突股跑一次 `limit=100` EPS 深刷（约 66 次 FMP 请求），并对 `ASML` 跑常规单股三表采集（单事务原子验证三表新增 `2026-09-27` 且 CIK 仍为 `0000937966`）。
 5. **生成并切换 `2026-12-12` 干净基线**（2026-12-14 周一起至 12-19 周六 16:30 前执行）：
-   - 先在 staging 目录跑 `scripts/rebase_prosperity_week.py --as-of 2026-12-12` 核对差异清单（`MRNA` 移出、`ASML` 入池、动量仅 `APP, AMGN`、晨报 `0d` 预览正常）；
-   - 避开 08:00 晨报窗口，将原 `out/2026-12-12/`、`ledger/2026-12-12.json`、`prosperity_pool.json` 整组移入 `archive/2026-12-12-original/`，再成对切入新池文件、新动量文件与新 ledger（默认静默切换，不重发 Telegram 打扰）。
+   - 避开 08:00 晨报窗口，持有 `finance_prosperity` 作业锁。用 `backup_bundle(prod_db, backup_dir)` 一致备份生产 `prosperity.db` 和 `prosperity.db.state/`，保留返回的原始备份包。
+   - 用 `publish_bundle(原始备份包, staging_db)` 初始化独立目录，其中 `staging_db` 为 `<staging>/prosperity.db`。执行 `scripts/rebase_prosperity_week.py --as-of 2026-12-12 --staging <staging>`，核对 `MRNA` 移出、`ASML` 前排、动量仅 `APP, AMGN`。
+   - 确认回放周榜已登记 `publication`，用 `backup_bundle(staging_db, backup_dir)` 打包新库和状态目录。确认生产库无读者且 WAL 为空后，先用 `publish_bundle(新备份包, prod_db)` 成对切回生产。
+   - 确认生产库可查到新 `code_version` 的已发布周榜。将旧池、当周输出和账本归档至 `archive/2026-12-12-original/`，再整组切换 `prosperity_pool.json`、`out/2026-12-12/`（含 `momentum-20261212.json`）和 `ledger/2026-12-12.json`。
+   - 用生产路径只读核对晨报 `0d`、网页和体检均采用该基线，再释放作业锁。不重发 Telegram。
 6. **`2026-12-19 16:30` 自然运行验收**：确认 `chain.weeks == 2`、锁仓承接 `{APP:1, AMGN:1}`、池进出对比基于新 `pool_members`、SEC 对账与 `review-2026-12-19.md` 正常落盘。

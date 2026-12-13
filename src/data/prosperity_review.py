@@ -25,6 +25,7 @@ def write_review(out, as_of, results, *, quarantine_dir=None):
         lines.append(f"## {symbol} · {report['status']}")
         lines.extend(report.get("quality", ()))
         lines.extend(report.get("missing", ()))
+        groups = {}
         for issue in report.get("differences", ()):
             day, field = issue["fiscal_date"], issue["field"]
             lines.append(f"- {day} {field} · 本地 {issue['actual']} · SEC {issue['expected']} "
@@ -32,10 +33,23 @@ def write_review(out, as_of, results, *, quarantine_dir=None):
             if not issue["source"] or issue["disclosed_at"] <= day:
                 continue
             table = "income" if field in ("revenue", "cost_of_revenue") else "cashflow"
-            candidates.append(dict(id=f"{symbol}-{day}-{field}", kind="statement", symbol=symbol,
+            groups.setdefault((day, table), []).append(issue)
+        for (day, table), issues in groups.items():
+            issue = max(issues, key=lambda i: i["disclosed_at"])
+            before = {}
+            for item in issues:
+                before.update(item.get("before", {item["field"]: item["actual"]}))
+            after = {**before, **{i["field"]: i["expected"] for i in issues}}
+            if "revenue" in after and "cost_of_revenue" in after:
+                before.setdefault("gross_profit", None)
+                after["gross_profit"] = after["revenue"] - after["cost_of_revenue"]
+            if "operating_cash_flow" in after and "capital_expenditure" in after:
+                before.setdefault("free_cash_flow", None)
+                after["free_cash_flow"] = after["operating_cash_flow"] + after["capital_expenditure"]
+            suffix = issue["field"] if len(issues) == 1 else table
+            candidates.append(dict(id=f"{symbol}-{day}-{suffix}", kind="statement", symbol=symbol,
                 table=table, cik=issue["cik"], currency=issue["currency"], fiscal_date=day,
-                before=issue.get("before", {field: issue["actual"]}),
-                after=issue.get("after", {field: issue["expected"]}),
+                before=before, after=after,
                 disclosed_at=issue["disclosed_at"], source=issue["source"], reviewed_at=date.today().isoformat()))
         lines.append("")
     evidence = []

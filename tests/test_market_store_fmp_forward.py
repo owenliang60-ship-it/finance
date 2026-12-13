@@ -153,7 +153,8 @@ def test_earnings_refresh_preserves_known_actuals_only_for_nulls(store, incoming
         got = store.get_fmp_earnings("FER")[0]
         assert (got["eps_actual"], got["revenue_actual"]) == expected
         assert got["eps_estimated"] == 0.2558
-        assert got["last_updated"] == refresh["last_updated"]
+        source = old if incoming["eps_actual"] is None else refresh
+        assert got["last_updated"] == source["last_updated"]
         assert got["fiscal_date"] == "2024-09-30"
     assert refresh == {**old, **incoming, "eps_estimated": 0.2558,
                        "last_updated": "2026-09-29T03:47:57Z"}

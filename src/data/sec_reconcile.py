@@ -70,19 +70,21 @@ def _quarter(records, end, as_of):
             continue
         for (a, b), prior in values.items():
             if a == start and 75 <= days(b, end) - 1 <= 105:
-                return r["val"] - prior["val"], r
+                return r["val"] - prior["val"], max(r, prior, key=lambda fact: fact["filed"])
         if 350 <= days(start, end) <= 380:
-            total = r["val"]
+            total, latest = r["val"], r
             for _ in range(3):
                 parts = [(b, p) for (a, b), p in values.items() if a == start and 75 <= days(a, b) <= 105]
                 if len(parts) != 1:
                     break
                 b, p = parts[0]
                 total -= p["val"]
+                if p["filed"] > latest["filed"]:
+                    latest = p
                 start = (date.fromisoformat(b) + timedelta(days=1)).isoformat()
             else:
                 if 75 <= days(start, end) <= 105:
-                    return total, r
+                    return total, latest
     return None
 
 
