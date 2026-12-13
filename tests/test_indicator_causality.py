@@ -161,6 +161,11 @@ class TestIndicatorCausality:
             perturb_fn=perturb_fn,
         )
 
+        # Boundary: < 13 (default bb_period=13) returns all-NaN
+        short = calculate_bbw(pd.Series(close[:12])).to_numpy()
+        assert len(short) == 12
+        assert np.all(np.isnan(short))
+
     def test_bbwp_causality_and_warmup_boundary(self) -> None:
         df = _make_synthetic_ohlcv(600)
         close = df["close"].to_numpy()
@@ -199,6 +204,11 @@ class TestIndicatorCausality:
             cut_lengths=[121, 122, 300, 599],
             perturb_fn=perturb_fn,
         )
+
+        # Boundary: <= 120 (default lookback=120) returns all-NaN
+        short = calculate_rvol_series(pd.Series(vol[:120])).to_numpy()
+        assert len(short) == 120
+        assert np.all(np.isnan(short))
 
     def test_fisher_transform_causality_and_min_length_error(self) -> None:
         df = _make_synthetic_ohlcv(600)

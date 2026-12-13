@@ -240,6 +240,25 @@ class TestExcessReturnAndMonotonicity:
         assert res_rf.psr == pytest.approx(res_bench.psr, rel=0.0, abs=1e-12)
         assert res_rf.dsr == pytest.approx(res_bench.dsr, rel=0.0, abs=1e-12)
 
+    def test_time_varying_benchmark_returns_matches_manual_excess(self) -> None:
+        rng = np.random.default_rng(101)
+        r = rng.normal(0.002, 0.015, size=150)
+        b = rng.normal(0.0005, 0.010, size=150)
+        excess = r - b
+        manual_sr = float(np.mean(excess) / np.std(excess, ddof=1))
+        const_b0_sr = float(np.mean(r - b[0]) / np.std(r - b[0], ddof=1))
+        assert not math.isclose(manual_sr, const_b0_sr, rel_tol=1e-2, abs_tol=1e-2)
+
+        assert sharpe_ratio(r, benchmark_returns=b) == pytest.approx(manual_sr, rel=0.0, abs=1e-12)
+        res_bench = sharpe_inference(r, benchmark_returns=b, n_trials=7, autocorr_lag=3)
+        res_excess = sharpe_inference(excess, n_trials=7, autocorr_lag=3)
+        assert res_bench.sr == pytest.approx(manual_sr, rel=0.0, abs=1e-12)
+        assert res_bench.psr == pytest.approx(res_excess.psr, rel=0.0, abs=1e-12)
+        assert res_bench.dsr == pytest.approx(res_excess.dsr, rel=0.0, abs=1e-12)
+        assert res_bench.autocorr_factor_psi == pytest.approx(
+            res_excess.autocorr_factor_psi, rel=0.0, abs=1e-12
+        )
+
     def test_risk_free_and_benchmark_returns_mutually_exclusive(self) -> None:
         r = np.array([0.01, 0.02, -0.01, 0.03])
         b = np.array([0.001, 0.001, 0.001, 0.001])
@@ -343,6 +362,42 @@ class TestHACAutocorrelation:
         assert not math.isclose(
             res.autocorr_factor_psi, res.autocorr_factor_null, rel_tol=1e-3, abs_tol=1e-3
         )
+
+    def test_hac_influence_function_exact_sign_and_values(self) -> None:
+        rng = np.random.default_rng(2026)
+        # Skewed autocorrelated returns with positive drift so psi sign (- vs +) clearly diverges
+        base = rng.exponential(scale=1.0, size=240) - 1.0
+        r = np.empty_like(base)
+        r[0] = base[0]
+        for i in range(1, len(base)):
+            r[i] = 0.4 * r[i - 1] + base[i]
+        r = r * 0.01 + 0.005
+        lag = 4
+
+        mu = float(np.mean(r))
+        sr_ref = mu / float(np.std(r, ddof=1))
+        sigma0 = float(np.sqrt(np.mean((r - mu) ** 2)))
+        u = (r - mu) / sigma0
+        psi_minus = u - 0.5 * sr_ref * (u**2 - 1.0)
+        psi_plus = u + 0.5 * sr_ref * (u**2 - 1.0)
+
+        def _raw_bartlett(x: np.ndarray, m: int) -> float:
+            c = x - float(np.mean(x))
+            g0 = float(np.dot(c, c) / len(c))
+            lrv = g0 + sum(
+                2.0 * (1.0 - k / (m + 1.0)) * float(np.dot(c[k:], c[:-k]) / len(c))
+                for k in range(1, m + 1)
+            )
+            return lrv / g0
+
+        exp_a_null = _raw_bartlett(u, lag)
+        exp_a_psi = _raw_bartlett(psi_minus, lag)
+        wrong_a_psi = _raw_bartlett(psi_plus, lag)
+        assert not math.isclose(exp_a_psi, wrong_a_psi, rel_tol=1e-2, abs_tol=1e-2)
+
+        res = sharpe_inference(r, autocorr_lag=lag)
+        assert res.autocorr_factor_null == pytest.approx(exp_a_null, rel=0.0, abs=1e-12)
+        assert res.autocorr_factor_psi == pytest.approx(exp_a_psi, rel=0.0, abs=1e-12)
 
 
 class TestFailClosedValidation:
