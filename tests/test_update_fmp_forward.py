@@ -94,6 +94,9 @@ class FakeStore:
         self.earnings = {}
         self.weekly_exists = weekly_exists
 
+    def get_stock_splits(self, symbol):
+        return []
+
     def has_fmp_weekly_estimates(self, snapshot_date):
         self.calls.append(("has_weekly", snapshot_date))
         return self.weekly_exists
@@ -1358,3 +1361,68 @@ def test_data_root_pair_holdings_from_sheet_not_company_db(tmp_path):
     assert "HHH" in extras and "WCH" in extras
     assert "STALE" not in extras
     assert base_loader() == ["AAPL"]
+
+
+def test_run_forward_data_refreshes_splits_before_update_fmp_forward():
+    script = (Path(__file__).parent.parent / "scripts" / "run_forward_data.sh").read_text(encoding="utf-8")
+    split_pos = script.index("refresh_stock_splits.py")
+    update_pos = script.index("update_fmp_forward.py")
+    assert split_pos < update_pos
+
+
+def test_recent_eligible_split_with_stale_rows_triggers_deep_refresh_and_preserves_fiscal_mapping(tmp_path):
+    from src.data.market_store import MarketStore
+    from scripts.update_fmp_forward import EARNINGS_LIMIT_BACKFILL, EARNINGS_LIMIT_WEEKLY, _process_symbol
+
+    store = MarketStore(str(tmp_path / "market.db"))
+    # Seed SITM with a recent 3:1 split on 2026-07-07 and a stale pre-split earnings row with mapped fiscal_date
+    store.replace_stock_splits("SITM", [
+        {"date": "2026-07-07", "numerator": 3.0, "denominator": 1.0, "split_type": "stock-split",
+         "source": "fmp", "fetched_at": "2026-07-12T00:00:00Z"},
+    ])
+    store.replace_fmp_earnings("SITM", [
+        {"announce_date": "2023-02-01", "fiscal_date": "2022-12-29", "match_method": "statement_window",
+         "eps_actual": 0.64, "eps_estimated": 0.55, "revenue_actual": None, "revenue_estimated": None},
+        {"announce_date": "2026-05-06", "fiscal_date": "2026-03-31", "match_method": "estimates_window",
+         "eps_actual": 0.48, "eps_estimated": 0.39, "revenue_actual": None, "revenue_estimated": None},
+    ])
+    # Force last_updated of 2023-02-01 to pre-split date
+    import sqlite3
+    with sqlite3.connect(tmp_path / "market.db") as conn:
+        conn.execute("UPDATE fmp_earnings SET last_updated = '2026-06-01T00:00:00+00:00' WHERE symbol = 'SITM'")
+        conn.commit()
+    # Seed an income row for 2024-03-31 to verify statement_window matching on deep refresh
+    store.upsert_income("SITM", [
+        {"date": "2024-03-31", "symbol": "SITM", "reported_currency": "USD", "cik": "0001451809",
+         "filing_date": "2024-05-09", "accepted_date": "2024-05-09", "fiscal_year": "2024", "period": "Q1",
+         "revenue": 100.0},
+    ])
+
+    sitm_earn_raw = [
+        {"date": "2026-05-06", "epsActual": 0.48, "epsEstimated": 0.39},
+        {"date": "2024-05-08", "epsActual": -0.0267, "epsEstimated": -0.0467},
+        {"date": "2023-02-01", "epsActual": 0.2133, "epsEstimated": 0.1833},
+    ]
+    client = FakeClient(earnings={"SITM": sitm_earn_raw, "AAPL": _earnings_raw()})
+    args = SimpleNamespace(mode="weekly", snapshot_date=SNAP, backfill_start="2021-01-01")
+    summary = ForwardRunSummary(mode="weekly", snapshot_date=SNAP, target_count=2)
+
+    assert _process_symbol(client, store, "SITM", args, summary, dry_run=False) is True
+    assert _process_symbol(client, store, "AAPL", args, summary, dry_run=False) is True
+
+    earn_calls = {sym: kw["limit"] for m, sym, kw in client.calls if m == "earnings"}
+    assert earn_calls["SITM"] == EARNINGS_LIMIT_BACKFILL
+    assert earn_calls["AAPL"] == EARNINGS_LIMIT_WEEKLY
+
+    saved = {r["announce_date"]: r for r in store.get_fmp_earnings("SITM")}
+    # Stored fiscal_date preserved (not wiped or remapped even though estimates_raw only has 2026+ dates)
+    assert saved["2023-02-01"]["fiscal_date"] == "2022-12-29"
+    assert saved["2023-02-01"]["eps_actual"] == pytest.approx(0.2133)
+    # New historical row matched against income_quarterly via reconcile_mappings
+    assert saved["2024-05-08"]["fiscal_date"] == "2024-03-31"
+    assert saved["2024-05-08"]["match_method"] == "statement_window"
+
+    # Second run now that all rows have last_updated >= split_date drops back to normal limit=8
+    client.calls.clear()
+    assert _process_symbol(client, store, "SITM", args, summary, dry_run=False) is True
+    assert [kw["limit"] for m, sym, kw in client.calls if m == "earnings" and sym == "SITM"] == [EARNINGS_LIMIT_WEEKLY]

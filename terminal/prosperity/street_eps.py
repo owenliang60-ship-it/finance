@@ -26,6 +26,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from src.data.prosperity_quality import (SAME_QUARTER_DAYS, clean_earnings_rows, resolve_eps_quarters,
                                         split_basis_audit, split_unrestated_audit)
 from terminal.prosperity.config import EPS_QUARTERS, EPS_STATEMENT_MATCH_DAYS, EPS_STATEMENT_PAIR_DAYS
+from terminal.prosperity.consensus import split_events
 from terminal.prosperity.types import EpsQuarter
 
 CLUSTER_GAP = 2   # boundaries this close with the same ratio are one break seen by overlapping windows
@@ -110,6 +111,12 @@ def _rescale(quarters: List[dict], breaks) -> Tuple[List[float], List[bool], Lis
     return divisor, blank, labels
 
 
+def stale_announcements(rows, split_date):
+    return {r["announce_date"] for r in rows if r.get("eps_actual") is not None
+            and r.get("fiscal_date") and r["announce_date"] < split_date
+            and "" < (r.get("last_updated") or "")[:10] < split_date}
+
+
 def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], splits: Sequence[Mapping],
                   as_of: str, last_close_date: Optional[str] = None,
                   statement_dates: Optional[Sequence[str]] = None) -> Tuple[EpsQuarter, ...]:
@@ -156,8 +163,14 @@ def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], s
         if last_visible is None or (_d(max(ends)) - _d(last_visible)).days > SAME_QUARTER_DAYS:
             labels[k].append("eps_split_retrospective")
 
+    latest_refresh = max(((r.get("last_updated") or "")[:10] for r in rows), default="")
+    events = split_events(splits, latest_refresh)
+    stale = stale_announcements(vis_rows, events[-1][0]) if events else set()
     out = []
     for k, (q, tags) in enumerate(zip(quarters, labels)):
+        if q["announce_date"] in stale and "eps_split_rescaled" not in tags:
+            blank[k] = True
+            tags.append("eps_split_unconfirmed")
         out.append(EpsQuarter(q["fiscal_date"], q["announce_date"][:10],
                               _scaled(q["eps_actual"], divisor[k], blank[k]),
                               _scaled(_attach_estimated(q, vis_rows), divisor[k], blank[k]), tuple(dict.fromkeys(tags))))
