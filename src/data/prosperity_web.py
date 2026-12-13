@@ -13,7 +13,8 @@ from typing import List, Mapping, Optional, Sequence, Tuple
 
 from src.data.prosperity_pool import (LIQUIDITY_DAYS, LIQUIDITY_MIN_TOP_DAYS, LIQUIDITY_TOP, POOL_GRADES,
                                       POOL_SCHEME_ID, board_mismatch, criteria_payload, validate_prosperity_pool)
-from src.data.prosperity_storage import BoardKey, content_hash
+from src.data.prosperity_storage import content_hash
+from src.data.prosperity_store import production_week
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
 WEB_SCHEMES = ('F2', 'F1', 'F1-rank', 'F1-exfin')   # table-of-contents column order (F0 omitted to stay under 12 MB)
@@ -152,7 +153,7 @@ def pool_binding(pool: Optional[dict], stored) -> Tuple[Mapping[str, int], str]:
     board, meta = stored.board, stored.meta
     checks = (
         ('board', board.scheme_id == POOL_SCHEME_ID and board.scheme_hash == scheme_hash(SCHEMES[POOL_SCHEME_ID])
-         and meta.board_type == 'weekly' and meta.mode == 'live'),
+         and production_week(stored)),
         ('as_of', pool['as_of'] == board.as_of),
         ('criteria', pool['criteria'] == criteria_payload()),
         ('code_version', pool['source']['code_version'] == board.code_version),
@@ -175,19 +176,11 @@ def pool_binding(pool: Optional[dict], stored) -> Tuple[Mapping[str, int], str]:
 
 def load_pages(store, *, code_version: str, pool: Optional[dict] = None,
                pool_error: Optional[str] = None, reconcile=None) -> List[BoardPage]:
-    """Per scheme: the latest live weekly board, then every quarter-end board, newest first.
-
-    A rebuilt chain also stores replay weekly boards; none of them is "latest" (review 2026-11-03),
-    so before the first live Saturday a scheme has no latest weekly section. Boards are read one at
-    a time and dropped once converted. A scheme with no board is skipped.
-    """
+    """Latest live or published replay week and all quarter-end boards per scheme."""
     pages = []
     for sid in WEB_SCHEMES:
         h = scheme_hash(SCHEMES[sid])
-        # list_boards has no mode filter; same header-only query as scripts/prosperity_health.py
-        live = store._conn.execute("SELECT MAX(as_of) FROM board WHERE board_type='weekly' AND mode='live' "
-                                   'AND scheme_hash=? AND code_version=?', (h, code_version)).fetchone()[0]
-        weekly = [BoardKey('weekly', live, h, code_version)] if live else []
+        weekly = store.production_weeks(h, code_version)[-1:]
         finals = store.list_boards(scheme_hash=h, code_version=code_version, board_type='quarter_final')
         for key in weekly + list(finals[::-1]):
             stored = store.get_board(key)

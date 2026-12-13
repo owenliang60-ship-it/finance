@@ -28,7 +28,7 @@ from src import telegram_bot
 from src.data.prosperity_backup import _quick_check, check_space
 from src.data.prosperity_pool import POOL_SCHEME_ID, _day, load_prosperity_pool
 from src.data.prosperity_storage import BoardKey
-from src.data.prosperity_store import ProsperityStore
+from src.data.prosperity_store import ProsperityStore, production_week
 from src.data.prosperity_web import QUALITY, pool_binding, quality_badges
 from src.data.market_store import MarketStore
 from src.data.prosperity_review import write_review
@@ -363,7 +363,7 @@ def _load_board(snap: Path, as_of: str, code_version: str):
     h = scheme_hash(SCHEMES[POOL_SCHEME_ID])
     with ProsperityStore(snap, read_only=True) as store:
         stored = store.get_board(BoardKey('weekly', as_of, h, code_version))
-        if stored is None or stored.meta.mode != 'live':
+        if not production_week(stored):
             raise ValueError('weekly_board_missing')
         frozen = store.list_boards(scheme_hash=h, code_version=code_version, board_type='quarter_final')
     return stored, (frozen[-1].as_of if frozen else None)
