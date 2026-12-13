@@ -29,7 +29,10 @@ from src.data.prosperity_backup import _quick_check, check_space
 from src.data.prosperity_pool import POOL_SCHEME_ID, _day, load_prosperity_pool
 from src.data.prosperity_storage import BoardKey
 from src.data.prosperity_store import ProsperityStore
-from src.data.prosperity_web import pool_binding
+from src.data.prosperity_web import QUALITY, pool_binding, quality_badges
+from src.data.market_store import MarketStore
+from src.data.prosperity_review import write_review
+from src.data.sec_reconcile import run_reconcile
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,7 +161,7 @@ def web_caption(*, as_of: str, strict: int, full: int, pool_count: Optional[int]
 
 
 def pool_text(*, as_of: str, previous_as_of: Optional[str], added: Sequence[str], removed: Sequence[str],
-              members: int, reason: Optional[str], current: Sequence[str] = ()) -> str:
+              members: int, reason: Optional[str], current: Sequence[str] = (), reconcile=None, stocks=()) -> str:
     """Markdown message; every variable part is escaped. `current` = members in pool-rank order,
     listed on the last line (Boss 2026-11-09)."""
     lines = [f'*景气精选池 {md_escape(as_of)}*']
@@ -174,9 +177,28 @@ def pool_text(*, as_of: str, previous_as_of: Optional[str], added: Sequence[str]
         lines.append(f'对比 {md_escape(previous_as_of)}')
         lines.append(f'新进（{len(added)}）: ' + (', '.join(md_escape(s) for s in added) or '无'))
         lines.append(f'移出（{len(removed)}）: ' + (', '.join(md_escape(s) for s in removed) or '无'))
+    checks = reconcile or {}
+    summary, details = [], []
+    for status, label in (("mismatch", "🔴 SEC偏差"), ("unverified", "SEC待核")):
+        affected = [md_escape(x) for x, r in checks.items() if r["status"] == status]
+        if affected:
+            summary.append(f"{label} {len(affected)}")
+            details.append(label + " · " + ", ".join(affected))
+    names = set(current) | set(checks)
+    for flag, label in QUALITY.items():
+        affected = [md_escape(s["symbol"]) for s in stocks if s["symbol"] in names and flag in s["flags"]]
+        if affected:
+            summary.append(f"{label} {len(affected)}")
+            details.append(label + " · " + ", ".join(affected))
+    if summary:
+        lines.append("核对 · " + "、".join(summary))
+        lines.extend(details)
     if current:
         lines.append(f'当前（{len(current)}，按景气排名）: ' + ', '.join(md_escape(s) for s in current))
-    return '\n'.join(lines)
+    text = '\n'.join(lines)
+    if len(text) > 1850:
+        return '\n'.join([lines[0], lines[1], '核对 · ' + '、'.join(summary), '逐股详情见周榜'])
+    return text
 
 
 def _long_rows(board: dict) -> List[dict]:
@@ -435,6 +457,33 @@ def _claim(delivery_dir: Path) -> None:
     marker.touch()
 
 
+def _reconcile_week(out, as_of, market_db, by_rank, stocks):
+    symbols = set(by_rank)
+    prev = _momentum_file(out.parent.parent, (_day(as_of) - timedelta(days=7)).isoformat())
+    try:
+        previous = json.loads(prev.read_text())
+        symbols.update(p["symbol"] for p in previous["selection"]["selected_picks"])
+    except (OSError, KeyError, ValueError, TypeError):
+        pass  # Momentum CLI owns chain validation.
+    results = {s: {"status": "unverified"} for s in sorted(symbols)}
+    try:
+        market = MarketStore(market_db, read_only=True)
+        try:
+            results.update(run_reconcile(symbols, market, as_of=as_of))
+        finally:
+            market.close()
+    except Exception as exc:
+        for r in results.values():
+            r["reason"] = type(exc).__name__
+    for stock in stocks:
+        if stock["symbol"] in results:
+            results[stock["symbol"]]["quality"] = [QUALITY.get(k, k) for k in quality_badges(stock)]
+    path = out / f"reconcile-{as_of}.json"
+    path.write_text(json.dumps(results, ensure_ascii=False, indent=2))
+    write_review(out, as_of, results, quarantine_dir=Path(market_db).parent / "statement-quarantine")
+    return results, ["--reconcile", path]
+
+
 def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, pool_path: Path,
                  delivery_dir: Path, now: Callable[[], datetime],
                  send_document=None, send_message=None, run=subprocess.run,
@@ -508,11 +557,15 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
             fail('snapshot', exc)
             return DeliveryOutcome('failed', (), '; '.join(errors))
 
+        try:
+            checks, check_args = _reconcile_week(out, as_of, market_db, by_rank, stored.stocks)
+        except Exception:
+            checks, check_args = {s: {"status": "unverified"} for s in by_rank}, []
         if not _sent(items, 'web', code_version):
             try:
                 page = out / f'prosperity-web-{as_of.replace("-", "")}.html'
                 _run_cli(run, 'prosperity_web.py', ['--db', snap, '--pool', pool_path, '--code-version',
-                                                    code_version, '--out', page], WEB_TIMEOUT_SECONDS)
+                                                    code_version, '--out', page, *check_args], WEB_TIMEOUT_SECONDS)
                 size = page.stat().st_size
                 if size > WEB_SEND_LIMIT_BYTES:
                     raise ValueError(f'web_too_large: {size} bytes')
@@ -536,7 +589,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     added, removed = pool_diff(previous['pool_members'] if previous else None, members)
                     text = pool_text(as_of=as_of, previous_as_of=previous['as_of'] if previous else None,
                                      added=added, removed=removed, members=len(members), reason=None,
-                                     current=by_rank)
+                                     current=by_rank, reconcile=checks, stocks=stored.stocks)
                 else:
                     text = pool_text(as_of=as_of, previous_as_of=None, added=[], removed=[], members=0,
                                      reason=pool_reason)

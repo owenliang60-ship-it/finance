@@ -65,6 +65,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument('--db', type=Path, required=True, help='prosperity.db snapshot')
     parser.add_argument('--out', type=Path, required=True, help='HTML file to write')
     parser.add_argument('--pool', type=Path, default=None, help='prosperity_pool.json to mark (optional)')
+    parser.add_argument('--reconcile', type=Path)
     parser.add_argument('--code-version', default=None)
     args = parser.parse_args(argv)
 
@@ -76,7 +77,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if out.is_dir() or not out.parent.is_dir():
         print(f'--out must be a file in an existing directory: {args.out}', file=sys.stderr)
         return 4
-    if _overwrites_input(out, db, pool_path):                  # review P1: never replace an input
+    if _overwrites_input(out, db, pool_path) or (args.reconcile and out == args.reconcile.resolve()):                  # review P1: never replace an input
         print(f'--out would overwrite an input: {args.out}', file=sys.stderr)
         return 4
     if not db.is_file():
@@ -99,7 +100,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             pool, pool_error = None, '池文件无法读取'
 
     with ProsperityStore(db, read_only=True) as store:
-        pages = load_pages(store, code_version=version, pool=pool, pool_error=pool_error)
+        results = json.loads(args.reconcile.read_text()) if args.reconcile else {}
+        pages = load_pages(store, code_version=version, pool=pool, pool_error=pool_error, reconcile=results)
     if not pages:
         print(f'no board for code_version {version}', file=sys.stderr)
         return 3
