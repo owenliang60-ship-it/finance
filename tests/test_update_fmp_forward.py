@@ -1426,3 +1426,28 @@ def test_recent_eligible_split_with_stale_rows_triggers_deep_refresh_and_preserv
     client.calls.clear()
     assert _process_symbol(client, store, "SITM", args, summary, dry_run=False) is True
     assert [kw["limit"] for m, sym, kw in client.calls if m == "earnings" and sym == "SITM"] == [EARNINGS_LIMIT_WEEKLY]
+
+
+def test_deep_refresh_changed_announcement_yields_one_clean_quarter(tmp_path):
+    from src.data.market_store import MarketStore
+    from scripts.update_fmp_forward import _process_symbol
+    from terminal.prosperity.street_eps import announced_eps
+
+    store = MarketStore(tmp_path / "market.db")
+    store.replace_stock_splits("SITM", [{"date": "2026-07-07", "numerator": 3, "denominator": 1,
+                                          "split_type": "stock-split"}])
+    store.upsert_income("SITM", [{"date": "2024-12-31"}])
+    store.replace_fmp_earnings("SITM", [{"announce_date": "2025-02-05", "fiscal_date": "2024-12-31",
+        "eps_actual": .48, "match_method": "estimates_window", "last_updated": "2026-07-01"}])
+    client = FakeClient(earnings={"SITM": [{"date": "2026-05-06", "epsActual": .48},
+        {"date": "2025-02-11", "epsActual": .16}, {"date": "2024-11-06", "epsActual": .1333}]})
+    args = SimpleNamespace(mode="weekly", snapshot_date=SNAP, backfill_start="2021-01-01")
+    summary = ForwardRunSummary(mode="weekly", snapshot_date=SNAP, target_count=1)
+    for _ in range(2):
+        assert _process_symbol(client, store, "SITM", args, summary, dry_run=False)
+    saved = store.get_fmp_earnings("SITM")
+    assert len(saved) == 4
+    quarters = announced_eps(saved, store.get_income("SITM"), store.get_stock_splits("SITM"), SNAP)
+    q, = [q for q in quarters if q.fiscal_date == "2024-12-31"]
+    assert (q.announce_date, q.eps_actual) == ("2025-02-05", .16)
+    assert [kw["limit"] for m, _, kw in client.calls if m == "earnings"] == [100, 8]

@@ -37,6 +37,7 @@ from terminal.prosperity.consensus import split_events
 from terminal.prosperity.config import EPS_QUARTERS
 from terminal.prosperity.street_eps import stale_announcements
 from config.pool_exclusions import excluded_from_pool
+from src.data.prosperity_quality import clean_earnings_rows
 from src.data.fmp_client import FMPResponseError, _sanitize_log_text
 from src.data.fmp_forward_ingestion import (
     ETF_HOLDING_SOURCES,
@@ -233,8 +234,11 @@ def _process_symbol(client, store, symbol, args, summary, dry_run):
             events = split_events(store.get_stock_splits(symbol), args.snapshot_date)
             if events and (date.fromisoformat(args.snapshot_date) - date.fromisoformat(events[-1][0])).days <= 35:
                 existing = store.get_fmp_earnings(symbol)
-                window = [r for r in existing if r["eps_actual"] is not None and r.get("fiscal_date")][-EPS_QUARTERS:]
-                deep = bool(stale_announcements(window, events[-1][0]))
+                statements = statement_fiscal_dates(store, symbol)
+                visible, _ = clean_earnings_rows(existing, statements, as_of=args.snapshot_date)
+                window = [r for r in visible if r["eps_actual"] is not None and r.get("fiscal_date")][-EPS_QUARTERS:]
+                stale = stale_announcements(window, events[-1][0])
+                deep = bool(stale)
                 if deep:
                     earn_limit = EARNINGS_LIMIT_BACKFILL
         earn_raw = client.get_earnings(symbol, limit=earn_limit)
@@ -242,8 +246,14 @@ def _process_symbol(client, store, symbol, args, summary, dry_run):
             summary.earnings_failed.append(symbol)
             return True
         e_rows, e_counters = normalize_earnings(symbol, earn_raw, fiscal_dates)
-        if deep:
-            reconcile_mappings(e_rows, existing, fiscal_dates, statement_fiscal_dates(store, symbol))
+        if deep and e_rows:
+            # A withdrawn stale announcement inside this response no longer reserves
+            # its quarter. Keep the original row on disk for point-in-time C1 resolution.
+            dates = {r["announce_date"] for r in e_rows}
+            first, last = min(dates), max(dates)
+            withdrawn = {d for d in stale - dates if first <= d <= last}
+            reserved = [r for r in existing if r["announce_date"] not in withdrawn]
+            reconcile_mappings(e_rows, reserved, fiscal_dates, statements)
             e_counters["unmatched"] = sum(r["match_method"] == "none" for r in e_rows)
         summary.unmatched_earnings += e_counters["unmatched"]
         if not e_rows:
