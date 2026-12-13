@@ -34,7 +34,8 @@ def write_review(out, as_of, results, *, quarantine_dir=None):
             table = "income" if field in ("revenue", "cost_of_revenue") else "cashflow"
             candidates.append(dict(id=f"{symbol}-{day}-{field}", kind="statement", symbol=symbol,
                 table=table, cik=issue["cik"], currency=issue["currency"], fiscal_date=day,
-                before={field: issue["actual"]}, after={field: issue["expected"]},
+                before=issue.get("before", {field: issue["actual"]}),
+                after=issue.get("after", {field: issue["expected"]}),
                 disclosed_at=issue["disclosed_at"], source=issue["source"], reviewed_at=date.today().isoformat()))
         lines.append("")
     evidence = []

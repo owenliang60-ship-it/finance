@@ -46,7 +46,9 @@ RED_BADGES = {'pe_redflag', 'ntm_loss', 'net_margin_down', 'new_listing_gate', '
 
 
 def quality_badges(stock):
-    flags = stock.get('flags', ())
+    flags = list(stock.get('flags', ()))
+    if any('eps_split_unconfirmed' in q[3] for q in stock.get('archive', {}).get('eps_window', ())):
+        flags.append('eps_split_unconfirmed')
     badges = tuple(k for k in QUALITY if k in flags)
     if 'report_lag' in flags or 'report_review' in flags:
         latest = next((f.split('=',1)[1] for f in flags if f.startswith('latest_actual=')), '?')

@@ -26,3 +26,15 @@ def test_ticket_validates_and_can_be_explicitly_added(tmp_path):
         validate_ledger([dict(candidate, disclosed_at="2025-09-30")])
     with pytest.raises(ValueError):
         validate_ledger([candidate, candidate])
+
+
+def test_confirmed_correction_keeps_accounting_identity(tmp_path):
+    from src.data.sec_reconcile import reconcile_symbol
+    from tests.test_sec_reconcile import fixture, DAY
+    rows, facts = fixture()
+    rows[0].update(cost_of_revenue=80, gross_profit=20)
+    result = reconcile_symbol(rows, facts, as_of=DAY, overrides={})
+    write_review(tmp_path, DAY, {"ABC": result})
+    candidate, = json.loads((tmp_path / f"review-{DAY}.json").read_text())["candidates"]
+    assert candidate["before"] == {"revenue": 100, "cost_of_revenue": 80, "gross_profit": 20}
+    assert candidate["after"] == {"revenue": 100, "cost_of_revenue": 40, "gross_profit": 60}

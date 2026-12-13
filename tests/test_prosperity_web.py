@@ -448,3 +448,10 @@ def test_reconcile_cli_and_badges_preserve_scoring(store, tmp_path):
                     "--code-version", "test-v1", "--out", str(out), "--reconcile", str(path)], check=True)
     assert "SEC偏差" in out.read_text() and "SEC待核" in out.read_text()
     assert all("sec_mismatch" not in r.badges for r in pages[1].rows)
+
+
+def test_split_quarantined_in_archive_appears_as_warning():
+    from src.data.prosperity_web import quality_badges
+    stock = {"flags": [], "archive": {"eps_window": [
+        ["2024-12-31", "2025-02-05", None, ["eps_split_unconfirmed"], "2024-12-31"]]}}
+    assert "eps_split_unconfirmed" in quality_badges(stock)

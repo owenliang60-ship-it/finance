@@ -107,7 +107,7 @@ def reconcile_symbol(db_rows, facts, *, as_of: str, overrides: Mapping) -> dict:
         if currency != head["reported_currency"] or row.get("cik") != cik:
             result["missing"].append(day)
             continue
-        if row in overrides.get("reviewed", ()):
+        if row in overrides.get("reviewed", ()) and all(row.get(k) is not None for k in TAGS):
             continue
         for field, names in TAGS.items():
             if field in overrides.get("exempt", {}).get(symbol, ()):
@@ -128,7 +128,16 @@ def reconcile_symbol(db_rows, facts, *, as_of: str, overrides: Mapping) -> dict:
                 accession = evidence.get("accn", "")
                 url = (f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/"
                        f"{accession.replace('-', '')}/{accession}-index.htm")
+                # A one-field correction must not break gross profit or free cash flow.
+                group = (("revenue", "cost_of_revenue", "gross_profit") if field in ("revenue", "cost_of_revenue")
+                         else ("operating_cash_flow", "capital_expenditure", "free_cash_flow"))
+                before = {k: row[k] for k in group} if all(row.get(k) is not None for k in group) else {field: actual}
+                after = {**before, field: expected}
+                if len(after) == 3:
+                    a, b, total = group
+                    after[total] = after[a] - after[b] if total == "gross_profit" else after[a] + after[b]
                 result["differences"].append(dict(field=field, actual=actual, expected=expected,
+                    before=before, after=after,
                     fiscal_date=day, currency=currency, cik=cik, disclosed_at=evidence["filed"],
                     source=url if accession else None, tag=name))
     if result["differences"]:
@@ -144,6 +153,7 @@ def _rows(market, symbol, as_of):
     income = {r["date"]: r for r in visible.rows["income"]}
     return [dict(symbol=symbol, date=q.fiscal_date, cik=income[q.fiscal_date].get("cik"),
                  reported_currency=q.reported_currency, period=q.period,
+                 gross_profit=q.gross_profit, free_cash_flow=q.free_cash_flow,
                  **{field: getattr(q, field) for field in TAGS})
             for q in build_quarters(visible, as_of).quarters]
 

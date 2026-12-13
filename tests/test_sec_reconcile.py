@@ -98,3 +98,14 @@ def test_exemptions_apply_only_to_revenue():
         assert check(series, facts, overrides) == "verified"
         series[0]["cost_of_revenue"] = 1
         assert check(series, facts, overrides) == "mismatch"
+
+
+def test_review_requires_complete_exact_values_and_prior_year():
+    rows, facts = fixture()
+    rows[0]["operating_cash_flow"] = None
+    assert check(rows, facts, {"reviewed": list(rows)}) == "unverified"
+    rows[0]["operating_cash_flow"] = 50
+    prior = [dict(r) for r in rows]
+    assert check(rows, facts, {"reviewed": prior}) == "verified"
+    rows[0]["operating_cash_flow"] += 1
+    assert check(rows, facts, {"reviewed": prior}) == "mismatch"

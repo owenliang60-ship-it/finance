@@ -185,8 +185,9 @@ def pool_text(*, as_of: str, previous_as_of: Optional[str], added: Sequence[str]
             summary.append(f"{label} {len(affected)}")
             details.append(label + " · " + ", ".join(affected))
     names = set(current) | set(checks)
+    badges = {s["symbol"]: quality_badges(s) for s in stocks if s["symbol"] in names}
     for flag, label in QUALITY.items():
-        affected = [md_escape(s["symbol"]) for s in stocks if s["symbol"] in names and flag in s["flags"]]
+        affected = [md_escape(s) for s, tags in badges.items() if flag in tags]
         if affected:
             summary.append(f"{label} {len(affected)}")
             details.append(label + " · " + ", ".join(affected))
