@@ -75,3 +75,11 @@ def test_rejected_windows_quarantined(store, tmp_path, sym, rows):
     path, = (tmp_path / "statement-quarantine").glob("*.json")
     assert len(path.stem) == 64 and json.loads(path.read_text())["rows"] == rows
     assert store.get_income(sym)[0]["cost_of_revenue"] == 40
+
+
+def test_zero_in_history_does_not_conflict_with_single_positive_cik(store):
+    old = established()
+    old[1]["cik"] = "0000000000"
+    seed(store, "income_quarterly", old, "ASML")
+    assert collect(store, "ASML", window()) == "ok"
+    assert {r["cik"] for r in store.get_income("ASML")} == {"0000937966"}

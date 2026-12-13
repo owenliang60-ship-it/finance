@@ -57,9 +57,9 @@ def guard_window(store, symbol, dataset, rows, observed_at):
             continue
         if _fiscal_key(old) and _fiscal_key(old) != _fiscal_key(current):
             raise ValueError("conflicting fiscal identity at an existing date")
-
-
         for key in ("reported_currency", "cik"):
+            if key == "cik" and not str(old.get(key) or "").strip("0"):
+                continue
             if old.get(key) and old[key] != current.get(key):
                 raise ValueError(f"conflicting statement {key}")
 
@@ -73,13 +73,15 @@ def carry_established_cik(store, symbol, table, rows):
         return rows
     old = store._get_rows(table, symbol, limit=0)
     unknown = {r["date"] for r in old if missing(r.get("cik"))}
-    if len(unknown) == len(old) or all(r.get("date") in unknown for r in rows if missing(r.get("cik"))):
+    if len(unknown) == len(old):
         return rows
     incoming = [store._convert_row(r, table) for r in rows]
     by_key = {_fiscal_key(r): r for r in incoming}
     pairs = [(by_key[k], r) for r in old if (k := _fiscal_key(r)) and k in by_key]
     ids = {prior["cik"] for _, prior in pairs if not missing(prior.get("cik"))}
     currencies = {r.get("reported_currency") for r in incoming + [p for _, p in pairs]}
+    if len(pairs) < 4 and all(r.get("date") in unknown for r in rows if missing(r.get("cik"))):
+        return rows  # Idempotent refresh of rows that never had an identifier.
     if (len({_fiscal_key(r) for r, _ in pairs}) < 4 or len(ids) != 1
             or len(currencies) != 1 or not all(currencies)
             or any(abs((date.fromisoformat(r["date"]) - date.fromisoformat(p["date"])).days) > 20
