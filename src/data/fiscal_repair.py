@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 
+DATE_REMOVING_REPAIRS = ("equivalent_fiscal_alias", "reviewed_fiscal_repair",
+                         "reviewed_monthly_row_removed", "near_date_alias_restated")
+
 STATEMENT_TABLES = frozenset({
     "income_quarterly", "balance_sheet_quarterly", "cash_flow_quarterly",
 })
@@ -28,6 +31,7 @@ _NON_FINANCIAL = frozenset({
 # once dated it at the month end before the 10-Q quarter end (SEC report date
 # 2026-06-30): docs/audit/2026-10-25-pgr-balance-dates.md.
 REVIEWED_STATEMENT_DATES = {
+    ("ASML", "0000937966", "2026-09-30", "2026", "Q3", "EUR"): "2026-09-27",
     ("AEM", "0000002809", "2024-10-30", "2024", "Q3", "USD"): "2024-09-30",
     ("AEM", "0000002809", "2023-01-27", "2022", "Q4", "USD"): "2022-12-31",
     ("TECK", "0000886986", "2024-10-23", "2024", "Q3", "CAD"): "2024-09-30",
@@ -136,12 +140,7 @@ def _recompute_metrics_in_conn(store, conn, symbol, operation_id):
 
 
 def write_statement_in_conn(store, conn, table, rows):
-    """Prevalidate a window, then replace only financially equivalent aliases.
-
-    Incoming dates determine the new representation only when each fiscal key
-    has exactly one date and every displaced row is financially equivalent.
-    Differing-date financial revisions need an explicit reviewed repair.
-    """
+    """Prevalidate the whole window before archiving aliases or nearby restatements."""
     if table not in STATEMENT_TABLES:
         raise ValueError("invalid quarterly statement table: {!r}".format(table))
     by_key, by_date, existing = {}, {}, {}
@@ -165,25 +164,37 @@ def write_statement_in_conn(store, conn, table, rows):
     for (symbol, key), incoming in by_key.items():
         for old in existing[symbol]:
             old_key = _fiscal_key(old)
+            if old_key == key:
+                revenue = old.get("revenue")
+                cost, new = old.get("cost_of_revenue"), incoming.get("cost_of_revenue")
+                if (revenue and revenue > 0 and revenue == incoming.get("revenue")
+                        and cost and cost > 0 and (not new or abs(new - cost) >= .08 * revenue)):
+                    raise ValueError("same-quarter cost change requires review")
             if old["date"] == incoming["date"]:
                 if old_key is not None and old_key != key:
                     raise ValueError("conflicting fiscal identity at an existing date")
                 continue  # Same-date restatement retains the established semantics.
             if old_key != key:
                 continue
+            reason, context = "equivalent_fiscal_alias", {"keep_date": incoming["date"]}
             if not _equivalent_financials(old, incoming):
-                raise ValueError("conflicting fiscal alias requires reviewed repair: {} {} {}".format(
-                    symbol, key, old["date"]))
-            removals.append((old, incoming["date"]))
+                gap = datetime.fromisoformat(incoming["date"]) - datetime.fromisoformat(old["date"])
+                if (abs(gap.days) > 20 or not str(old.get("cik") or "").strip("0")
+                        or not old.get("reported_currency")
+                        or any(old[k] != incoming.get(k) for k in ("cik", "reported_currency"))):
+                    raise ValueError(f"conflicting fiscal alias requires reviewed repair: {symbol} {key}")
+                reason = "near_date_alias_restated"
+                context["changed_columns"] = sorted(k for k in (old.keys() | incoming.keys()) - _NON_FINANCIAL
+                                                    if old.get(k) != incoming.get(k))
+            removals.append((old, reason, context))
 
     operation_id = uuid4().hex
-    for old, keep_date in removals:
-        _archive(conn, table, [old], operation_id, "equivalent_fiscal_alias",
-                 {"keep_date": keep_date})
+    for old, reason, context in removals:
+        _archive(conn, table, [old], operation_id, reason, context)
         conn.execute("DELETE FROM {} WHERE symbol = ? AND date = ?".format(table),
                      (old["symbol"], old["date"]))
     count = store._upsert_rows_in_conn(conn, table, list(by_date.values()))
-    for symbol in sorted({old["symbol"] for old, _ in removals}):
+    for symbol in sorted({old["symbol"] for old, _, _ in removals}):
         _recompute_metrics_in_conn(store, conn, symbol, operation_id)
     return count
 

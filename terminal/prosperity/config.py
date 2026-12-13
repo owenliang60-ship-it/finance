@@ -44,4 +44,4 @@ PIT_RANK = {"approximate": 0, "strict": 1, "live": 2}
 # 7 + 8 income dates, none still current); period-label and source-refresh repairs rewrite in place.
 # reviewed_identity_update is not here: its date change is replayed by reviewed_statement_date on the
 # vintage rows, and a period-only change (CRH) removes nothing (P1-1, 2026-11-25)
-DATE_REMOVING_REPAIRS = ("equivalent_fiscal_alias", "reviewed_fiscal_repair", "reviewed_monthly_row_removed")
+from src.data.fiscal_repair import DATE_REMOVING_REPAIRS as DATE_REMOVING_REPAIRS

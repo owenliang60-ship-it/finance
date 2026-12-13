@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import pandas as pd
 
+from src.data.fiscal_repair import DATE_REMOVING_REPAIRS
 from src.data.fx_validation import validate_usd_per_unit
 from src.data.symbol_aliases import load_symbol_aliases, resolve_alias
 
@@ -3734,11 +3735,7 @@ class MarketStore:
         "cashflow": "cash_flow_quarterly",
     }
 
-    _DATE_REMOVING_REPAIRS = (
-        "equivalent_fiscal_alias",
-        "reviewed_fiscal_repair",
-        "reviewed_monthly_row_removed",
-    )
+    _DATE_REMOVING_REPAIRS = DATE_REMOVING_REPAIRS
     _IDENTITY_UPDATE_REPAIR = "reviewed_identity_update"
 
     def record_vintage_in_conn(self, conn: sqlite3.Connection, symbol: str,

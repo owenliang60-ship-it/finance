@@ -167,8 +167,8 @@ def test_equivalent_alias_replaces_only_covered_quarter(store, table, entry):
 
 
 @pytest.mark.parametrize("entry", ["legacy", "collector"])
-@pytest.mark.parametrize("change", [{"revenue": 101}, {"reportedCurrency": "EUR"},
-                                     {"cik": "0002"}, {"netIncome": 7}])
+@pytest.mark.parametrize("change", [{"date": "2025-10-21", "revenue": 101},
+                                     {"reportedCurrency": "EUR"}, {"cik": "0002"}])
 def test_conflicting_existing_alias_cannot_be_silently_overwritten(store, entry, change):
     seed(store, "income_quarterly", [row(revenue=100)])
     incoming = dict(row("2025-10-03", revenue=100), **change)
@@ -445,8 +445,17 @@ def test_isolated_statement_dates_are_corrected(symbol, cik, raw_date, year, per
 def test_every_reviewed_statement_date_fires():
     # an exact-match key with a typo would silently never correct anything
     from src.data.fiscal_repair import REVIEWED_STATEMENT_DATES, reviewed_statement_date
-    assert len(REVIEWED_STATEMENT_DATES) == 10
+    assert len(REVIEWED_STATEMENT_DATES) == 11
     for (symbol, cik, raw_date, year, period, currency), period_end in REVIEWED_STATEMENT_DATES.items():
         raw = dict(symbol=symbol, cik=cik, date=raw_date, fiscalYear=year,
                    period=period, reportedCurrency=currency)
         assert reviewed_statement_date(raw)["date"] == period_end
+
+
+@pytest.mark.parametrize("cost", [None, 0, 48, 32])
+@pytest.mark.parametrize("day", ["2025-09-30", "2025-10-02"])
+def test_cost_guard_precedes_restatement(store, cost, day):
+    store.upsert_income("TEST", [row(revenue=100, costOfRevenue=40)])
+    with pytest.raises(ValueError, match="cost"):
+        store.upsert_income("TEST", [row(day, revenue=100, costOfRevenue=cost)])
+    assert not store._get_conn().execute("SELECT 1 FROM fundamental_current_archive").fetchall()
