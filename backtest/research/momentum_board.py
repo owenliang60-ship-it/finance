@@ -10,7 +10,7 @@ import bisect
 import math
 import re
 import statistics
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -24,12 +24,36 @@ WINDOWS = {'14w': 70}                    # label → trading days (closes = days
 M2_WINDOWS = (20, 25, 30)                # linear-weight WLS acceleration windows (trading days)
 VOL_FLOOR = 0.10                         # annualized log-return volatility floor
 MAX_HOLDINGS = 10
-EXIT_REASONS = ('dropped_from_pool', 'trend_broken', 'cap_evicted')
+EXIT_REASONS = ('dropped_from_pool', 'data_unavailable', 'trend_broken', 'cap_evicted')
+EXIT_REASON_LABELS = {
+    'dropped_from_pool': '掉出景气池',
+    'data_unavailable': '数据不可用',
+    'trend_broken': '跌破14周趋势',
+    'cap_evicted': '满10只优胜劣汰',
+}
+UNAVAILABLE_REASON_LABELS = {
+    'no_price': '缺价',
+    'price_gap': '价格缺口',
+    'split_unresolved': '拆股未决',
+    'split_suspect': '疑似拆股',
+    'volume_missing': '缺成交额',
+    'ended_early': '行情提前中止',
+    'no_start_price': '缺起始价',
+}
 MAX_LAG_DAYS = 3
 TOP_VOLUME_RANK = LIQUIDITY_TOP          # U70: in each day's dollar-volume top 100 ...
 LONG_DRAWDOWN_LIMIT = 0.30
 _M2_KEYS = frozenset(str(w) for w in M2_WINDOWS)
 _SYMBOL = re.compile(r'[A-Z0-9.-]+')     # no "_": Telegram legacy Markdown (issue 016)
+
+
+def exit_label(reason: str, unavailable_reason: Optional[str] = None) -> str:
+    label = EXIT_REASON_LABELS.get(reason, '原因未知')
+    if reason == 'data_unavailable':
+        if unavailable_reason is not None:
+            label += '·' + UNAVAILABLE_REASON_LABELS.get(unavailable_reason, '原因未知')
+        label += '·非趋势破位'
+    return label
 
 
 def min_top_volume_days(days: int) -> int:
@@ -193,10 +217,13 @@ def select_week(board: Mapping, pool_symbols: Sequence[str], held_prev: Mapping[
            if s in pool_set and (e70_by_sym[s]['udv'] is None or e70_by_sym[s]['udv'] >= 1.0)}
 
     kept_pre = set()
+    unavailable = board['unavailable']
     exited_map: Dict[str, str] = {}
     for s in sorted(held_prev):
         if s not in pool_set:
             exited_map[s] = 'dropped_from_pool'
+        elif s in unavailable and unavailable[s] != 'volume_missing':
+            exited_map[s] = 'data_unavailable'
         elif s not in trend_ok_set:
             exited_map[s] = 'trend_broken'
         else:
@@ -448,7 +475,7 @@ def check_selection(payload) -> dict:
                     or not (p['udv'] is None or p['udv'] >= 1.0)):
                 raise ValueError('momentum new pick violates ignition rule')
         else:
-            if streak < 2 or s not in trend_ok_set:
+            if not 2 <= streak <= chain['weeks'] or s not in trend_ok_set:
                 raise ValueError('momentum locked pick violates dual-lock rule')
         sel_syms.append(s)
         sel_cap_keys.append(_cap_key(s, e70_by_sym))
@@ -478,18 +505,23 @@ def check_selection(payload) -> dict:
         raise ValueError('momentum locked_picks mismatch')
 
     exit_syms: List[str] = []
+    unavailable = board['unavailable']
     for e in exited_picks:
         if (not isinstance(e, dict) or set(e) != {'symbol', 'reason', 'streak_weeks'}
                 or not isinstance(e['symbol'], str) or not _SYMBOL.fullmatch(e['symbol'])
                 or e['reason'] not in EXIT_REASONS
-                or not _is_int(e['streak_weeks']) or e['streak_weeks'] < 1):
+                or not _is_int(e['streak_weeks']) or not 1 <= e['streak_weeks'] < chain['weeks']):
             raise ValueError('momentum exited_pick invalid')
         s, reason = e['symbol'], e['reason']
+        data_unavailable = s in unavailable and unavailable[s] != 'volume_missing'
         if reason == 'dropped_from_pool':
             if s in pool_set:
                 raise ValueError('momentum dropped_from_pool still in pool')
+        elif reason == 'data_unavailable':
+            if s not in pool_set or not data_unavailable:
+                raise ValueError('momentum data_unavailable inconsistent with board')
         elif reason == 'trend_broken':
-            if s not in pool_set or s in trend_ok_set:
+            if s not in pool_set or s in trend_ok_set or data_unavailable:
                 raise ValueError('momentum trend_broken inconsistent with board')
         elif reason == 'cap_evicted':
             if (len(selected) != MAX_HOLDINGS or s not in pool_set or s not in trend_ok_set
@@ -502,6 +534,35 @@ def check_selection(payload) -> dict:
     if chain['weeks'] == 1 and (locked_picks or exited_picks):
         raise ValueError('momentum cold-start week cannot have locked or exited picks')
     return sel
+
+
+def chain_successor(prev_payload: Any, *, as_of: str) -> Tuple[Dict[str, int], dict]:
+    """Continue the previous week's selection across engine versions of the same scheme."""
+    core = {'as_of', 'price_date', 'schema_version', 'scoring', 'universe',
+            'boards', 'pool_binding', 'chain', 'selection'}
+    if not isinstance(prev_payload, dict) or not core <= prev_payload.keys():
+        raise ValueError('momentum_chain_prev_invalid')
+    binding = prev_payload['pool_binding']
+    if (not isinstance(binding, dict)
+            or not all(isinstance(binding.get(k), str) for k in ('scheme_id', 'scheme_hash'))
+            or not isinstance(prev_payload['scoring'], str)):
+        raise ValueError('momentum_chain_prev_invalid')
+    if (binding['scheme_id'] != POOL_SCHEME_ID
+            or binding['scheme_hash'] != scheme_hash(SCHEMES[POOL_SCHEME_ID])
+            or prev_payload['scoring'] != SCORING):
+        raise ValueError('momentum_chain_scheme_changed')
+    try:
+        check_header(prev_payload)
+        check_board(prev_payload)
+        selection = check_selection(prev_payload)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('momentum_chain_prev_invalid') from exc
+    prev_as_of = prev_payload['as_of']
+    if (_day(as_of) - _day(prev_as_of)).days != 7:
+        raise ValueError(f'momentum_chain_gap: {prev_as_of} -> {as_of}')
+    previous_chain = prev_payload['chain']
+    held = {p['symbol']: p['streak_weeks'] for p in selection['selected_picks']}
+    return held, {'weeks': previous_chain['weeks'] + 1, 'first_as_of': previous_chain['first_as_of']}
 
 
 def build_payload(*, book, daily_volumes: Callable[[Sequence[str]], Mapping[str, Mapping[str, float]]],

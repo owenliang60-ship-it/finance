@@ -2,6 +2,8 @@
 import copy
 import json
 import math
+import sqlite3
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -59,7 +61,7 @@ def test_constants_are_the_mom2_frozen_rule():
     assert mb.SCORING == 'mom2' and '_' not in mb.SCORING           # Telegram legacy Markdown: no bare "_"
     assert mb.SCHEMA_VERSION == 2 and mb.WINDOWS == {'14w': 70} and mb.MAX_LAG_DAYS == 3
     assert mb.M2_WINDOWS == (20, 25, 30) and mb.VOL_FLOOR == 0.10 and mb.MAX_HOLDINGS == 10
-    assert mb.EXIT_REASONS == ('dropped_from_pool', 'trend_broken', 'cap_evicted')
+    assert mb.EXIT_REASONS == ('dropped_from_pool', 'data_unavailable', 'trend_broken', 'cap_evicted')
     assert mb.TOP_VOLUME_RANK == 100 and mb.LONG_DRAWDOWN_LIMIT == 0.30
     assert not hasattr(mb, 'UDV_WEIGHTS')
     assert [mb.min_top_volume_days(n) for n in (70, 71, 2)] == [36, 36, 2]     # a strict majority of days
@@ -289,7 +291,7 @@ def test_select_week_all_transitions_and_priorities():
     assert sel['exited_picks'] == [
         {'symbol': 'BRK1', 'reason': 'trend_broken', 'streak_weeks': 5},
         {'symbol': 'DRP1', 'reason': 'dropped_from_pool', 'streak_weeks': 6},
-        {'symbol': 'PGAP', 'reason': 'trend_broken', 'streak_weeks': 7},
+        {'symbol': 'PGAP', 'reason': 'data_unavailable', 'streak_weeks': 7},
     ]
     # Selected order: E70 descending score (IGN1 95, IGN2 90, LK_E 60), then non-E70 alphabetical (LK_U, VMIS).
     assert [p['symbol'] for p in sel['selected_picks']] == ['IGN1', 'IGN2', 'LK_E', 'LK_U', 'VMIS']
@@ -517,6 +519,101 @@ def test_validators_reject_tampering():
         mb.check_selection(bad_drop_one)
 
 
+@pytest.fixture
+def old_first_week():
+    return json.loads((Path(__file__).parent / 'fixtures' / 'momentum-v2-7c539cb8.json').read_text())
+
+
+@pytest.mark.parametrize('version', ['test-v1', 'OLD'])
+def test_chain_successor_accepts_old_first_week(old_first_week, version):
+    old_first_week['pool_binding']['code_version'] = version
+    assert mb.chain_successor(old_first_week, as_of='2026-10-10') == (
+        {f'S{i:04d}': 1 for i in range(16, 20)}, {'weeks': 2, 'first_as_of': '2026-10-03'},
+    )
+
+
+@pytest.mark.parametrize('field,value,reason', [
+    ('pool_binding', [], 'prev_invalid'),
+    ('selection', None, 'prev_invalid'),
+    ('as_of', '2026-10-99', 'prev_invalid'),
+    ('scheme_id', 1, 'prev_invalid'),
+    ('scheme_hash', None, 'prev_invalid'),
+    ('scoring', None, 'prev_invalid'),
+    ('scheme_id', 'F1', 'scheme_changed'),
+    ('scheme_hash', 'changed', 'scheme_changed'),
+    ('scoring', 'udv1', 'scheme_changed'),
+    ('streak_weeks', 2, 'prev_invalid'),
+])
+def test_chain_successor_rejects_invalid_payload(old_first_week, field, value, reason):
+    if field in ('scheme_id', 'scheme_hash'):
+        old_first_week['pool_binding'][field] = value
+    elif field == 'streak_weeks':
+        old_first_week['selection']['selected_picks'][0][field] = value
+    else:
+        old_first_week[field] = value
+    with pytest.raises(ValueError, match=f'^momentum_chain_{reason}$'):
+        mb.chain_successor(old_first_week, as_of='2026-10-10')
+
+
+@pytest.mark.parametrize('status,streak', [('locked', 99), ('exited', 99), ('exited', 2)])
+def test_selection_rejects_streak_beyond_chain(old_first_week, status, streak):
+    payload = _attach_meta(old_first_week, old_first_week['pool_binding']['pool_symbols'],
+                           held_prev={'S0019': 1, 'GONE': 1}, weeks=2, first_as_of='2026-09-26')
+    assert mb.chain_successor(payload, as_of='2026-10-10')[0]['S0019'] == 2
+
+    selection = payload['selection']
+    selection[f'{status}_picks'][0]['streak_weeks'] = streak
+    if status == 'locked':
+        pick = next(p for p in selection['selected_picks'] if p['symbol'] == 'S0019')
+        pick['streak_weeks'] = streak
+
+    with pytest.raises(ValueError, match='locked pick|exited_pick'):
+        mb.check_selection(payload)
+    with pytest.raises(ValueError, match='^momentum_chain_prev_invalid$'):
+        mb.chain_successor(payload, as_of='2026-10-10')
+
+
+def test_chain_successor_checks_structure_before_scheme_and_requires_consecutive_week(old_first_week):
+    with pytest.raises(ValueError, match='^momentum_chain_prev_invalid$'):
+        mb.chain_successor([], as_of='2026-10-10')
+    with pytest.raises(ValueError, match='^momentum_chain_gap: 2026-10-03 -> 2026-10-17$'):
+        mb.chain_successor(old_first_week, as_of='2026-10-17')
+    del old_first_week['selection']
+    old_first_week['pool_binding']['scheme_hash'] = 'changed'
+    with pytest.raises(ValueError, match='^momentum_chain_prev_invalid$'):
+        mb.chain_successor(old_first_week, as_of='2026-10-10')
+
+
+def test_selection_validates_distinct_data_and_trend_exits(old_first_week):
+    old_first_week['boards']['14w'] = _fake_board(
+        [{'symbol': 'S0002', 'trend_ok': False}],
+        unavailable={'S0000': 'split_suspect', 'S0001': 'volume_missing'},
+    )
+    payload = _attach_meta(
+        old_first_week, ['S0000', 'S0001', 'S0002'],
+        {f'S{i:04d}': 1 for i in range(4)}, weeks=2, first_as_of='2026-09-26',
+    )
+    exits = mb.check_selection(payload)['exited_picks']
+    assert [p['reason'] for p in exits] == [
+        'data_unavailable', 'trend_broken', 'trend_broken', 'dropped_from_pool',
+    ]
+    for i, new_reason in enumerate(['trend_broken', 'data_unavailable', 'data_unavailable', 'data_unavailable']):
+        bad = copy.deepcopy(payload)
+        bad['selection']['exited_picks'][i]['reason'] = new_reason
+        with pytest.raises(ValueError, match=new_reason):
+            mb.check_selection(bad)
+
+
+def test_exit_labels_cover_known_and_unknown_reasons():
+    assert mb.exit_label('data_unavailable', 'split_suspect') == '数据不可用·疑似拆股·非趋势破位'
+    assert mb.exit_label('data_unavailable') == '数据不可用·非趋势破位'
+    assert mb.exit_label('data_unavailable', 'future_code') == '数据不可用·原因未知·非趋势破位'
+    assert mb.exit_label('future_exit') == '原因未知'
+    assert set(mb.EXIT_REASON_LABELS) == set(mb.EXIT_REASONS)
+    assert all('_' not in label for label in mb.UNAVAILABLE_REASON_LABELS.values())
+    assert all('_' not in mb.exit_label(reason) for reason in mb.EXIT_REASONS)
+
+
 def test_load_daily_dollar_volumes_reads_close_times_volume_per_day(tmp_path):
     from src.data.market_store import MarketStore
     days = CAL[-3:]
@@ -537,7 +634,6 @@ def test_load_daily_dollar_volumes_reads_close_times_volume_per_day(tmp_path):
 
 import subprocess
 import sys
-from pathlib import Path
 
 from src.data.prosperity_store import ProsperityStore
 
@@ -555,10 +651,12 @@ def dbs(tmp_path):
     return db, seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120), members
 
 
-def _cli(db, market, out, as_of=WEEK):
+def _cli(db, market, out, as_of=WEEK, *, code_version='test-v1', chain_args=None):
+    if chain_args is None:
+        chain_args = ('--chain-start', as_of)
     return subprocess.run([sys.executable, str(ROOT / 'scripts' / 'momentum_board.py'), '--db', str(db),
-                           '--market-db', str(market), '--code-version', 'test-v1', '--as-of', as_of,
-                           '--out', str(out)], capture_output=True, text=True, timeout=120)
+                           '--market-db', str(market), '--code-version', code_version, '--as-of', as_of,
+                           '--out', str(out), *map(str, chain_args)], capture_output=True, text=True, timeout=120)
 
 
 def test_cli_writes_the_payload_for_the_board_members(dbs, tmp_path):
@@ -581,54 +679,88 @@ def test_cli_writes_the_payload_for_the_board_members(dbs, tmp_path):
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.momentum')] == []     # no temp left
 
 
-def test_cli_ignores_replay_boards_and_rejects_chain_gap(tmp_path):
-    from dataclasses import replace as dc_replace
-    db = tmp_path / 'prosperity.db'
-    b1 = storage_batch(as_of='2026-09-26', count=20)
-    b2 = storage_batch(as_of='2026-10-03', count=20)
-    replay_old = tuple(dc_replace(b, meta=dc_replace(b.meta, mode='replay'))
-                       for b in storage_batch(as_of='2026-09-12', count=20))
-    with ProsperityStore(db, read_only=False) as store:
-        store.save_batch(replay_old)
-        store.save_batch(b1)
-        store.save_batch(b2)
-    members = sorted(b2[0].meta.members)
-    market = seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120)
+@pytest.mark.parametrize('chain_args,code', [
+    ((), 2),
+    (('--prev', 'previous.json', '--chain-start', WEEK), 2),
+    (('--chain-start', '2026-09-26'), 4),
+])
+def test_cli_requires_one_valid_chain_argument(dbs, tmp_path, chain_args, code):
+    db, market, _ = dbs
     out = tmp_path / 'momentum.json'
-    done = _cli(db, market, out, as_of='2026-10-03')
+    done = _cli(db, market, out, chain_args=chain_args)
+    assert done.returncode == code and not out.exists()
+    if code == 4:
+        assert 'chain_start_must_equal_as_of' in done.stderr
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('missing', 'momentum_chain_prev_missing'),
+    ('json', 'momentum_chain_prev_invalid'),
+    ('utf8', 'momentum_chain_prev_invalid'),
+    ('nonfinite', 'momentum_chain_prev_invalid'),
+    ('gap', 'momentum_chain_gap'),
+    ('scheme', 'momentum_chain_scheme_changed'),
+])
+def test_cli_rejects_broken_chain(dbs, old_first_week, tmp_path, case, reason):
+    db, market, _ = dbs
+    out = tmp_path / 'momentum.json'
+    prev = tmp_path / 'prev.json'
+    if case == 'gap':
+        old_first_week['as_of'] = old_first_week['pool_binding']['as_of'] = '2026-09-19'
+        old_first_week['chain']['first_as_of'] = '2026-09-19'
+        old_first_week['price_date'] = old_first_week['boards']['14w']['window'][1] = '2026-09-18'
+    if case == 'scheme':
+        old_first_week['pool_binding']['scheme_hash'] = 'changed'
+    if case in ('json', 'utf8', 'nonfinite'):
+        prev.write_bytes({'json': b'{', 'utf8': bytes([255]), 'nonfinite': b'{"bad": Infinity}'}[case])
+    elif case != 'missing':
+        prev.write_text(json.dumps(old_first_week), encoding='utf-8')
+    done = _cli(db, market, out, chain_args=('--prev', prev))
+    assert done.returncode == 6 and reason in done.stderr and not out.exists()
+
+
+def test_cli_rejects_replay_board_for_current_week(tmp_path):
+    from dataclasses import replace
+    db = tmp_path / 'prosperity.db'
+    batch = tuple(replace(b, meta=replace(b.meta, mode='replay'))
+                  for b in storage_batch(as_of=WEEK, count=20))
+    with ProsperityStore(db, read_only=False) as store:
+        store.save_batch(batch)
+    market = seed_market(tmp_path / 'market.db', batch[0].meta.members, '2026-10-02', days=120)
+    out = tmp_path / 'momentum.json'
+    done = _cli(db, market, out)
+    assert done.returncode == 6 and 'weekly_board_missing' in done.stderr and not out.exists()
+
+
+def test_cli_continues_old_fixture_after_price_rewrite_and_version_change(tmp_path):
+    week = '2026-10-10'
+    db = tmp_path / 'prosperity.db'
+    batch = storage_batch(as_of=week, count=20, code_version='vB')
+    with ProsperityStore(db, read_only=False) as store:
+        store.save_batch(batch)
+    market_path = seed_market(tmp_path / 'market.db', batch[0].meta.members, '2026-10-09', days=120)
+    with sqlite3.connect(market_path) as conn:
+        conn.execute("UPDATE daily_price SET close = close * 10 WHERE symbol = ? AND date = ?",
+                     ('S0019', weekdays('2026-10-09', 120)[44]))
+    prev = Path(__file__).parent / 'fixtures' / 'momentum-v2-7c539cb8.json'
+    original = prev.read_bytes()
+    out = tmp_path / 'momentum.json'
+    done = _cli(db, market_path, out, week, code_version='vB', chain_args=('--prev', prev))
     assert done.returncode == 0, done.stderr
-    payload = json.loads(out.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
-    assert payload['chain'] == {'weeks': 2, 'first_as_of': '2026-09-26'}
-
-    # Now create a DB with a 14-day gap between live weekly boards -> must fail closed with rc=6.
-    gap_db = tmp_path / 'gap.db'
-    with ProsperityStore(gap_db, read_only=False) as store:
-        store.save_batch(storage_batch(as_of='2026-09-19', count=20))
-        store.save_batch(b2)
-    gap_out = tmp_path / 'gap.json'
-    bad = _cli(gap_db, market, gap_out, as_of='2026-10-03')
-    assert bad.returncode == 6 and 'momentum_chain_gap' in bad.stderr and not gap_out.exists()
+    payload = json.loads(out.read_text())
+    assert payload['chain'] == {'weeks': 2, 'first_as_of': WEEK}
+    assert payload['pool_binding']['code_version'] == 'vB'
+    consumed = {p['symbol'] for key in ('locked_picks', 'exited_picks') for p in payload['selection'][key]}
+    assert consumed == {'S0016', 'S0017', 'S0018', 'S0019'}
+    assert prev.read_bytes() == original
 
 
-def test_cli_fails_closed_on_unreplayable_historical_pool(tmp_path):
-    db = tmp_path / 'prosperity.db'
-    bad_w1 = storage_batch(as_of='2026-09-26', count=12)           # 10/12 ranked = 0.833 < 0.90 coverage floor
-    ok_w2 = storage_batch(as_of='2026-10-03', count=20)
-    with ProsperityStore(db, read_only=False) as store:
-        store.save_batch(bad_w1)
-        store.save_batch(ok_w2)
-    members = sorted(ok_w2[0].meta.members)
-    market = seed_market(tmp_path / 'market.db', members, '2026-10-02', days=120)
-    out = tmp_path / 'momentum.json'
-    done = _cli(db, market, out, as_of='2026-10-03')
-    assert done.returncode == 6 and 'momentum_pool_unreplayable' in done.stderr and not out.exists()
-
-
-def test_cli_three_week_chain_folds_streaks_and_exits(tmp_path):
+@pytest.mark.parametrize('split', [False, True])
+def test_cli_three_week_chain_continues_frozen_streaks(tmp_path, split):
     w1, w2, w3 = '2026-09-19', '2026-09-26', '2026-10-03'
     b1 = storage_batch(as_of=w1, count=20)
     b2 = storage_batch(as_of=w2, count=20)
-    b3 = storage_batch(as_of=w3, count=20)
+    b3 = storage_batch(as_of=w3, count=20, code_version='vB')
     db = tmp_path / 'prosperity.db'
     with ProsperityStore(db, read_only=False) as store:
         store.save_batch(b1)
@@ -656,15 +788,27 @@ def test_cli_three_week_chain_folds_streaks_and_exits(tmp_path):
         for k, d in enumerate(cal):
             px = 100.0 * math.exp(rate * k)
             if sym == crash_sym and d > '2026-09-26':
-                px = 100.0 * math.exp(rate * (k - 5)) * 0.55        # > 30% drawdown in W3 -> trend_broken
+                if split:
+                    px *= 0.5
+                else:
+                    px = 100.0 * math.exp(rate * (k - 5)) * 0.55
             pts.append((d, px, 10**7))
         rows[sym] = pts
     market = seed_prices(seed_db(tmp_path / 'market.db'), rows)
 
     out1, out2, out3 = tmp_path / 'm1.json', tmp_path / 'm2.json', tmp_path / 'm3.json'
-    for w, out in ((w1, out1), (w2, out2), (w3, out3)):
-        done = _cli(db, market, out, as_of=w)
-        assert done.returncode == 0, done.stderr
+    done = _cli(db, market, out1, w1)
+    assert done.returncode == 0, done.stderr
+    done = _cli(db, market, out2, w2, chain_args=('--prev', out1))
+    assert done.returncode == 0, done.stderr
+    frozen = out2.read_bytes()
+    # This is W2's first close, outside W3's scoring window.
+    with sqlite3.connect(market) as conn:
+        conn.execute("UPDATE daily_price SET close = close * 10 WHERE symbol = ? AND date = ?",
+                     (keep_sym, cal[-76]))
+    done = _cli(db, market, out3, w3, code_version='vB', chain_args=('--prev', out2))
+    assert done.returncode == 0, done.stderr
+    assert out2.read_bytes() == frozen
 
     p1 = json.loads(out1.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
     p2 = json.loads(out2.read_text(encoding='utf-8'), parse_constant=mb.reject_non_finite)
@@ -685,7 +829,23 @@ def test_cli_three_week_chain_folds_streaks_and_exits(tmp_path):
     assert p3['chain'] == {'weeks': 3, 'first_as_of': w1}
     locked3 = {x['symbol']: x['streak_weeks'] for x in p3['selection']['locked_picks']}
     assert locked3[keep_sym] == 3 and crash_sym not in locked3
-    assert {'symbol': crash_sym, 'reason': 'trend_broken', 'streak_weeks': 2} in p3['selection']['exited_picks']
+    reason = 'data_unavailable' if split else 'trend_broken'
+    assert {'symbol': crash_sym, 'reason': reason, 'streak_weeks': 2} in p3['selection']['exited_picks']
+    if split:
+        from src.data.market_store import MarketStore
+
+        assert p3['boards']['14w']['unavailable'][crash_sym] == 'split_suspect'
+        ms = MarketStore(db_path=market)
+        try:
+            ms.replace_stock_splits(crash_sym, [{'date': '2026-09-28', 'numerator': 2, 'denominator': 1,
+                                                 'split_type': 'forward'}])
+        finally:
+            ms.close()
+        done = _cli(db, market, out3, w3, code_version='vB', chain_args=('--prev', out2))
+        assert done.returncode == 0, done.stderr
+        fixed = json.loads(out3.read_text())
+        assert {'symbol': crash_sym, 'streak_weeks': 3} in fixed['selection']['locked_picks']
+        assert out2.read_bytes() == frozen
 
 
 def test_cli_fails_closed(dbs, tmp_path):
@@ -727,6 +887,15 @@ def test_cli_refuses_an_out_path_that_is_an_input(dbs, tmp_path, target):
     done = _cli(db, market, out)
     assert done.returncode == 4 and 'would overwrite an input' in done.stderr
     assert _is_sqlite(db) and _is_sqlite(market)
+
+
+def test_cli_refuses_to_overwrite_previous_file(dbs, tmp_path):
+    db, market, _ = dbs
+    prev = tmp_path / 'prev.json'
+    prev.write_bytes(b'keep previous input')
+    done = _cli(db, market, prev, chain_args=('--prev', prev))
+    assert done.returncode == 4 and 'would overwrite an input' in done.stderr
+    assert prev.read_bytes() == b'keep previous input'
 
 
 def test_cli_refuses_a_directory_or_missing_parent_as_out(dbs, tmp_path):

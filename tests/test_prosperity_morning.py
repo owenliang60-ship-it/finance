@@ -269,6 +269,22 @@ def test_picks_read_authoritative_selection_including_locked_non_e70_and_exited(
     assert out['unscored'] == [{'symbol': 'U40', 'reason': 'volume_missing'}]
 
 
+def test_picks_attach_data_reason_only_to_unavailable_exits(tmp_path):
+    pool = ('U03', 'U39')
+    write_board(tmp_path, momentum_payload(
+        pool_symbols=pool, held_prev={'U03': 1, 'U39': 1, 'U40': 1}, weeks=2,
+        unavailable={'U39': 'split_suspect', 'U40': 'price_gap'},
+    ))
+    out = picks(tmp_path, momentum_pool(pool))
+    assert out['available'] is True
+    assert out['exited'] == [
+        {'symbol': 'U03', 'reason': 'trend_broken', 'streak_weeks': 1},
+        {'symbol': 'U39', 'reason': 'data_unavailable', 'streak_weeks': 1,
+         'unavailable_reason': 'split_suspect'},
+        {'symbol': 'U40', 'reason': 'dropped_from_pool', 'streak_weeks': 1},
+    ]
+
+
 def test_rank_8_is_in_and_rank_9_is_out(tmp_path):
     write_board(tmp_path, momentum_payload(pool_symbols=('U11', 'U09')))
     out = picks(tmp_path, momentum_pool(('U11', 'U09')))
@@ -544,10 +560,11 @@ def test_constants_and_validators_match_the_saturday_producer():
         pm.PROSPERITY_DELIVERY_DIR.relative_to(DATA_DIR).as_posix()) in script
     assert pm.MOMENTUM_WINDOW_DAYS == mb.WINDOWS[MOMENTUM_WINDOW]
     # Single validator SSOT shared across momentum_board, prosperity_delivery and prosperity_morning.
-    assert pm.check_header is d.check_header is mb.check_header
-    assert pm.check_board is d.check_board is mb.check_board
-    assert pm.check_selection is d.check_selection is mb.check_selection
-    assert pm.check_pool_binding is d.check_pool_binding is mb.check_pool_binding
+    from scripts import momentum_board as cli
+    assert pm.check_header is d.check_header is cli.check_header is mb.check_header
+    assert pm.check_board is d.check_board is cli.check_board is mb.check_board
+    assert pm.check_selection is d.check_selection is cli.check_selection is mb.check_selection
+    assert pm.check_pool_binding is d.check_pool_binding is cli.check_pool_binding is mb.check_pool_binding
 
 
 def test_board_file_is_not_modified(tmp_path):

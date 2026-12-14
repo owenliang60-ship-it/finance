@@ -155,6 +155,8 @@ class FakeRun:
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw))
+        if cmd[1].endswith('refresh_stock_splits.py'):
+            return subprocess.CompletedProcess(cmd, 0, '', '')
         out = Path(cmd[cmd.index('--out') + 1])
         if cmd[1].endswith('momentum_board.py'):
             if self.momentum_rc == 0:
@@ -199,10 +201,10 @@ class FakeSend:
         return ok
 
 
-def deliver(env, run, send, as_of=WEEK, now=NOW, version=VERSION):
+def deliver(env, run, send, as_of=WEEK, now=NOW, version=VERSION, **kw):
     return d.deliver_week(as_of=as_of, code_version=version, db=env['db'], market_db=env['market'],
                           pool_path=env['pool'], delivery_dir=env['dir'], now=lambda: now,
-                          send_document=send.document, send_message=send.message, run=run)
+                          send_document=send.document, send_message=send.message, run=run, **kw)
 
 
 def seed_previous(env, *, freeze_as_of='2026-09-26', members=None, version=VERSION):
@@ -314,7 +316,7 @@ def test_unavailable_pool_sends_reason_without_members(env):
     env['pool'].unlink()
     send = FakeSend()
     out = deliver(env, FakeRun(), send)
-    assert out.status == 'delivered'
+    assert out.status == 'failed' and 'pool_unavailable: prosperity_pool_missing' in out.error
     assert '池文件不可用（prosperity\\_pool\\_missing）' in send.msgs[0]
     assert 'pool_members' not in d.read_ledger(env['dir'], WEEK)
 
@@ -376,7 +378,7 @@ def test_last_health_freeze_rules(tmp_path):
 
 def test_real_web_cli_integration(env):
     send = FakeSend()
-    out = deliver(env, subprocess.run, send)
+    out = deliver(env, subprocess.run, send, chain_start=WEEK)
     assert out.status == 'delivered', out.error
     page = env['dir'] / 'out' / WEEK / 'prosperity-web-20261003.html'
     assert page.is_file() and '<section id=' in page.read_text(encoding='utf-8')
@@ -491,15 +493,43 @@ def test_inputs_inside_delivery_dir_are_refused_untouched(env, which, where):
     assert target.is_file() and not run.calls and not send.docs and not send.msgs
 
 
-def test_same_week_engine_upgrade_delivers_the_new_board(env):
-    """review P2: a week delivered under one code_version is not 'already delivered' for another."""
-    seed_previous(env)
-    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+def _save_upgraded_week(env):
     with ProsperityStore(env['db'], read_only=False) as s:
         s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
                                    code_version='test-v2'))
-        stored = s.get_board(next(k for k in s.list_boards(scheme_hash=F1, code_version='test-v2',
-                                                            board_type='weekly') if k.as_of == WEEK))
+        return s.get_board(next(k for k in s.list_boards(scheme_hash=F1, code_version='test-v2',
+                                                        board_type='weekly') if k.as_of == WEEK))
+
+
+@pytest.mark.parametrize('failed_send,receipt', [(4, 'combo_text'), (5, 'momentum_text')])
+@pytest.mark.parametrize('chain_start', [None, WEEK])
+def test_same_week_engine_upgrade_preserves_formally_sent_momentum(env, failed_send, receipt, chain_start):
+    seed_previous(env)
+    first = deliver(env, FakeRun(), FakeSend(fail_on={failed_send}))
+    assert first.status == 'failed' and set(first.sent) & set(M16) == {receipt}
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    before = path.read_bytes()
+    ledger = d.read_ledger(env['dir'], WEEK)
+    stored = _save_upgraded_week(env)
+    publish_prosperity_pool(build_pool(stored, _liquidity(stored), generated_at=WEEK + 'T09:20:00Z'),
+                            env['pool'], now=NOW)
+
+    run, send = FakeRun(), FakeSend()
+    outcome = deliver(env, run, send, version='test-v2', chain_start=chain_start, refresh_splits=True)
+    error = ('chain_start_rejected' if chain_start is not None
+             else 'momentum_frozen_version_conflict: test-v1 != test-v2')
+    assert outcome.status == 'failed' and error in outcome.error
+    assert not run.calls and not send.msgs and not send.docs and not outcome.sent
+    assert path.read_bytes() == before and d.read_ledger(env['dir'], WEEK) == ledger
+
+
+def test_same_week_engine_upgrade_can_replace_unsent_momentum(env):
+    seed_previous(env)
+    first = deliver(env, FakeRun(), FakeSend(fail_on={4, 5}))
+    assert first.status == 'failed' and not (set(first.sent) & set(M16))
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    assert json.loads(path.read_text())['pool_binding']['code_version'] == VERSION
+    stored = _save_upgraded_week(env)
     publish_prosperity_pool(build_pool(stored, _liquidity(stored), generated_at=WEEK + 'T09:20:00Z'),
                             env['pool'], now=NOW)
     run, send = FakeRun(), FakeSend()
@@ -509,17 +539,17 @@ def test_same_week_engine_upgrade_delivers_the_new_board(env):
     assert send.docs[0][1].endswith(f'入池 {len(env["members"])}')
     items = d.read_ledger(env['dir'], WEEK)['items']
     assert {items[k]['code_version'] for k in ('web', 'pool_text', 'health', *M16)} == {'test-v2'}
+    assert json.loads(path.read_text())['pool_binding']['code_version'] == 'test-v2'
     assert deliver(env, FakeRun(), FakeSend(), version='test-v2').status == 'already_delivered'
 
 
 def test_same_week_engine_upgrade_with_invalid_pool_clears_stale_pool_members(env):
     """Codex P2: same-week upgrade with an unbound pool must clear old version's ledger pool_members."""
     seed_previous(env, members=['OLD'])
-    assert deliver(env, FakeRun(), FakeSend()).status == 'delivered'
+    first = deliver(env, FakeRun(), FakeSend(fail_on={4, 5}))
+    assert first.status == 'failed' and not (set(first.sent) & set(M16))
     assert d.read_ledger(env['dir'], WEEK)['pool_members'] == env['members']
-    with ProsperityStore(env['db'], read_only=False) as s:
-        s.save_batch(storage_batch(as_of=WEEK, count=20, freeze=True, quarter_label='2026Q3',
-                                   code_version='test-v2'))
+    _save_upgraded_week(env)
     # env['pool'] still belongs to test-v1, so under test-v2 binding fails (members is None)
     send = FakeSend()
     out = deliver(env, FakeRun(), send, version='test-v2')
@@ -707,7 +737,7 @@ def test_combo_text_cold_start_and_zero_bare_underscores():
     text = d.combo_text(payload, pool, None, code_version=VERSION)
     lines = text.splitlines()
     assert lines[0] == '*景气动量精选 2026-11-07*'
-    assert '首周冷启动' in text
+    assert '⚠️ *冷启动*：自 2026-11-07 重新起链，此前锁仓不续持' in text
     assert '*新进点火*（2）: S02 #2 +12% · S15 #15 +25%' in text
     assert '*锁仓续持*（0）: 无' in text
     assert '*本周退出*（0）: 无' in text
@@ -730,7 +760,7 @@ def test_combo_text_renders_new_locked_non_e70_and_all_three_exit_reasons():
         unavailable={'VM01': 'volume_missing', 'U0': 'price_gap'},
     )
     text = d.combo_text(payload, pool, None, code_version=VERSION)
-    assert '首周冷启动' not in text
+    assert '⚠️ *冷启动*' not in text
     assert '*新进点火*（7）:' in text
     assert '*锁仓续持*（3）:' in text
     assert 'S16（连3周 #16 +26%）' in text
@@ -746,6 +776,7 @@ def test_combo_text_renders_new_locked_non_e70_and_all_three_exit_reasons():
 def test_combo_text_empty_and_untrusted_pool_and_binding_mismatch():
     payload = _payload(pool_symbols=['S16', 'S40'], weeks=1)
     text = d.combo_text(payload, ['S16', 'S40'], None, code_version=VERSION)
+    assert '⚠️ *冷启动*：自 2026-11-07 重新起链，此前锁仓不续持' in text
     assert '*新进点火*（0）: 无' in text and '*锁仓续持*（0）: 无' in text
     degraded = d.combo_text(payload, None, 'prosperity_pool_stale')
     assert '池文件不可用（prosperity\\_pool\\_stale）' in degraded and '新进点火' not in degraded
@@ -781,6 +812,7 @@ def test_deliver_sends_momentum_and_combo_last(env):
     assert not _has_bare_underscore(send.msgs[-2]) and not _has_bare_underscore(send.msgs[-1])
     cmd, kw = next(c for c in run.calls if c[0][1].endswith('momentum_board.py'))
     assert cmd[cmd.index('--market-db') + 1] == str(env['market'])
+    assert cmd[cmd.index('--prev') + 1] == str(env['dir'] / 'out' / '2026-09-26' / 'momentum-20260926.json')
     assert Path(cmd[cmd.index('--db') + 1]) != env['db'] and cmd[cmd.index('--as-of') + 1] == WEEK
     assert cmd[cmd.index('--code-version') + 1] == VERSION and kw['timeout'] == d.MOMENTUM_TIMEOUT_SECONDS
     items = d.read_ledger(env['dir'], WEEK)['items']
@@ -809,7 +841,7 @@ def test_deliver_wrong_f1_pool_fails_combo_without_recording_then_recovers(env):
     run2, send2 = FakeRun(), FakeSend()
     out2 = deliver(env, run2, send2)
     assert out2.status == 'delivered' and out2.sent == ('combo_text',)
-    assert run2.scripts() == ['momentum_board.py'] and len(send2.msgs) == 1
+    assert not run2.calls and len(send2.msgs) == 1
     assert send2.msgs[0].startswith('*景气动量精选 2026-10-03*')
 
 
@@ -857,7 +889,8 @@ def test_untrusted_pool_still_sends_board_and_says_why(env):
     env['pool'].unlink()
     send = FakeSend()
     out = deliver(env, FakeRun(), send)
-    assert out.sent[-2:] == ('momentum_text', 'combo_text')
+    assert out.status == 'failed' and out.sent[-2:] == ('momentum_text', 'combo_degraded')
+    assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
     assert '★' not in send.msgs[-2] and '池文件不可用（prosperity\\_pool\\_missing）' in send.msgs[-1]
 
 
@@ -874,7 +907,7 @@ def test_momentum_items_of_another_scoring_are_resent_as_a_pair(env, old):
     run, send = FakeRun(), FakeSend()
     out = deliver(env, run, send)
     assert out.status == 'delivered' and out.sent == ('momentum_text', 'combo_text')
-    assert run.scripts() == ['momentum_board.py'] and not send.docs and len(send.msgs) == 2
+    assert not run.calls and not send.docs and len(send.msgs) == 2
     items = d.read_ledger(env['dir'], WEEK)['items']
     assert items['momentum_text']['scoring'] == items['combo_text']['scoring'] == 'mom2'
     assert deliver(env, FakeRun(), FakeSend()).status == 'already_delivered'
@@ -897,7 +930,11 @@ def test_combo_send_failure_is_retried_alone(env):
     out = deliver(env, FakeRun(), send)
     assert out.status == 'failed' and 'combo_text' in out.error and out.sent[-1] == 'momentum_text'
     assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
-    assert deliver(env, FakeRun(), FakeSend()).sent == ('combo_text',)
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    frozen = path.read_bytes()
+    run = FakeRun()
+    assert deliver(env, run, FakeSend(), refresh_splits=True).sent == ('combo_text',)
+    assert not run.calls and path.read_bytes() == frozen
 
 
 @pytest.mark.parametrize('scoring', ['v4', 'udv1', None])
@@ -966,3 +1003,135 @@ def test_payload_with_other_boards_is_refused(env):
 
 def test_delivery_window_is_the_board_modules_window():
     assert mb.WINDOWS == {d.MOMENTUM_WINDOW: 70} and d.MOMENTUM_LABEL == '14周'
+
+
+
+@pytest.mark.parametrize('pool_problem', ['missing', 'stale'])
+def test_degraded_combo_retries_with_frozen_board_after_pool_recovery(env, pool_problem):
+    pool_bytes = env['pool'].read_bytes()
+    if pool_problem == 'missing':
+        env['pool'].unlink()
+    else:
+        stale = json.loads(pool_bytes)
+        stale['generated_at'] = '2026-09-01T09:10:00Z'
+        env['pool'].write_text(json.dumps(stale))
+    first = deliver(env, FakeRun(), FakeSend())
+    assert first.status == 'failed' and first.sent[-2:] == ('momentum_text', 'combo_degraded')
+    assert f'pool_unavailable: prosperity_pool_{pool_problem}' in first.error
+    assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
+
+    frozen = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    before = frozen.read_bytes()
+    env['pool'].write_bytes(pool_bytes)
+    run, send = FakeRun(), FakeSend()
+    again = deliver(env, run, send, now=NOW + timedelta(hours=4), refresh_splits=True)
+    assert again.status == 'delivered' and again.sent == ('combo_text',)
+    assert not run.calls and len(send.msgs) == 1 and frozen.read_bytes() == before
+    assert 'combo_text' in d.read_ledger(env['dir'], WEEK)['items']
+
+
+@pytest.mark.parametrize('complete', [False, True])
+def test_chain_start_is_rejected_after_current_file_is_frozen(env, complete):
+    run = FakeRun()
+    first = deliver(env, run, FakeSend(fail_on=() if complete else (4, 5)),
+                    chain_start=WEEK, refresh_splits=True)
+    assert first.status == ('delivered' if complete else 'failed')
+    cmd = run.calls[-1][0]
+    assert cmd[cmd.index('--chain-start') + 1] == WEEK and '--prev' not in cmd
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    before = path.read_bytes()
+    run, send = FakeRun(), FakeSend()
+    retry = deliver(env, run, send, chain_start=WEEK)
+    assert retry.status == 'failed' and 'chain_start_rejected' in retry.error
+    assert not run.calls and not send.msgs and path.read_bytes() == before
+
+
+@pytest.mark.parametrize('damage', ['missing', 'invalid'])
+def test_receipts_prevent_regeneration_of_missing_or_invalid_frozen_state(env, damage):
+    deliver(env, FakeRun(), FakeSend())
+    path = env['dir'] / 'out' / WEEK / 'momentum-20261003.json'
+    if damage == 'missing':
+        path.unlink()
+    else:
+        path.write_text('{bad json')
+    run, send = FakeRun(), FakeSend()
+    retry = deliver(env, run, send)
+    assert retry.status == 'failed' and 'momentum_frozen_file_missing' in retry.error
+    assert not run.calls and not send.msgs
+    explicit = deliver(env, run, send, chain_start=WEEK)
+    assert explicit.status == 'failed' and 'chain_start_rejected' in explicit.error
+    assert not run.calls and not send.msgs
+
+
+def test_prune_keeps_the_last_momentum_file_when_newer_weeks_have_none(tmp_path):
+    weeks = ['2026-09-12', '2026-09-19', '2026-09-26', WEEK]
+    for week in weeks:
+        (tmp_path / week).mkdir()
+    for week in weeks[:2]:
+        (tmp_path / week / f'momentum-{week.replace("-", "")}.json').touch()
+    d._prune_outputs(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == weeks[1:]
+
+
+@pytest.mark.parametrize('case', ['valid', 'failed', 'invalid_prev', 'missing_prev'])
+def test_split_refresh_runs_only_for_valid_previous_state_before_momentum(env, case):
+    prev = env['dir'] / 'out' / '2026-09-26' / 'momentum-20260926.json'
+    prev.parent.mkdir(parents=True)
+    if case == 'invalid_prev':
+        prev.write_text('{}')
+    elif case != 'missing_prev':
+        prev.write_text(json.dumps(_payload(
+            as_of='2026-09-26', code_version='OLD',
+            pool_symbols=['S01', 'S02', 'S03'],
+            unavailable={'X': 'split_suspect', 'Y': 'split_unresolved', 'Z': 'volume_missing'},
+        )))
+
+    class SplitRun(FakeRun):
+        def __call__(self, cmd, **kw):
+            done = super().__call__(cmd, **kw)
+            if cmd[1].endswith('refresh_stock_splits.py') and case == 'failed':
+                return subprocess.CompletedProcess(cmd, 1, '', 'split stderr')
+            return done
+
+    broken_chain = case in {'invalid_prev', 'missing_prev'}
+    run, send = SplitRun(momentum_rc=6 if broken_chain else 0), FakeSend()
+    outcome = deliver(env, run, send, refresh_splits=True)
+    if broken_chain:
+        assert outcome.status == 'failed' and 'momentum_board.py rc=6' in outcome.error
+        assert not set(M16) & (set(outcome.sent) | d.read_ledger(env['dir'], WEEK)['items'].keys())
+        assert not any(msg.startswith(('*动量2号榜单', '*景气动量精选')) for msg in send.msgs)
+        assert run.scripts()[-1] == 'momentum_board.py' and 'refresh_stock_splits.py' not in run.scripts()
+        assert not (env['dir'] / 'out' / WEEK / 'momentum-20261003.json').exists()
+        return
+
+    assert outcome.sent[-2:] == M16
+    if case == 'failed':
+        assert outcome.status == 'failed' and 'split_refresh' in outcome.error
+    else:
+        assert outcome.status == 'delivered'
+    assert run.scripts()[-2:] == ['refresh_stock_splits.py', 'momentum_board.py']
+    cmd, kw = run.calls[-2]
+    assert cmd[cmd.index('--symbols') + 1] == 'S01,S02,S03,X,Y'
+    assert cmd[cmd.index('--market-db') + 1] == str(env['market'])
+    assert kw['timeout'] == 300
+
+
+def test_split_targets_are_deduped_and_capped_with_held_first(capsys):
+    payload = _payload(
+        pool_symbols=['S01', 'S02', 'S03'],
+        unavailable={f'X{i:02d}': 'split_suspect' for i in range(65)},
+    )
+    # The overlap exercises target construction independently of the board validator.
+    payload['boards']['14w']['unavailable']['S01'] = 'split_unresolved'
+    targets = d._split_targets(payload)
+    assert targets == ['S01', 'S02', 'S03'] + [f'X{i:02d}' for i in range(47)]
+    assert '50' in capsys.readouterr().err
+
+
+def test_combo_text_calls_an_unavailable_exit_by_its_data_reason():
+    pool = ['S01', 'S02', 'X']
+    payload = _payload(pool_symbols=pool, held_prev={'X': 1}, weeks=2,
+                       unavailable={'X': 'split_suspect'})
+    text = d.combo_text(payload, pool, None)
+    assert 'X（数据不可用·疑似拆股·非趋势破位，原连1周）' in text
+    assert not _has_bare_underscore(text)

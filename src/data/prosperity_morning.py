@@ -156,8 +156,10 @@ def load_prosperity_momentum_picks(pool: dict, delivery_dir=PROSPERITY_DELIVERY_
         'momentum_return': p['return'],
         'udv': p['udv'],
     } for p in selection['selected_picks']]
-    exited = [{'symbol': e['symbol'], 'reason': e['reason'], 'streak_weeks': e['streak_weeks']}
-              for e in selection['exited_picks']]
+    exited = [e.copy() for e in selection['exited_picks']]
+    for e in exited:
+        if e['reason'] == 'data_unavailable':
+            e['unavailable_reason'] = board['unavailable'].get(e['symbol'])
     unscored = [{'symbol': s, 'reason': board['unavailable'][s]} for s in sorted(board['unavailable']) if s in members]
     return {'available': True, 'reason': None, 'as_of': as_of, 'price_date': payload['price_date'],
             'window': MOMENTUM_WINDOW, 'days': MOMENTUM_WINDOW_DAYS, 'top_n': selection['cut'],

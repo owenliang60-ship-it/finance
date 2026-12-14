@@ -4,7 +4,8 @@ M9 已部署（2026-10-26 装周六 16:30 / 20:30 两条 cron）。M10 精选池
 
 ## 入口与所有权
 
-`market.db` 只读；云端 `data/prosperity.db` 是生产结果库。
+景气计算只读 `market.db`。云端 `data/prosperity.db` 是生产结果库。
+定向拆股刷新在云端持有 `market_db_writer` 锁时更新 `market.db` 的拆股表。
 本地验收使用独立的 `prosperity_research*.db`。每个结果库旁的
 `<db_path>.state/` 保存候选证据和运行记录，不能与其他库混用。
 
@@ -237,20 +238,24 @@ replay 模式（`--as-of`、`--rebuild-chain`）也接受这个参数，但不�
    包括回放出来的较早冻结和连续失败后的补发。`code_version` 变了就把最新冻结当新的发一次。
 4. 动量2号榜单文本（M16，2026-12-08 升级为「动量2号」，`scoring='mom2'`，`schema_version=2`）：14 周（70 交易日）`E70` 按 20/25/30D WLS 加速分 `m2_ens` 排名前 `board_top_cut` 名（`min(ceil(|U70|/5), ceil(|E70|/2))`），行内展示 `#名次 代码 得分 14周涨幅 UDV`，精选池成员标 ★。
    标题行写有效、不可用、上涨合格及 70 日过半 Top100（含不可用成员）的只数。池不可信时不标 ★。
-5. 景气动量精选文本（M16）：直读 `momentum-<YYYYMMDD>.json` 的权威 `selection` 段（新进点火 / 锁仓续持 / 本周退出，最多 10 只；首周冷启动明示提示），强校验 `pool_binding` 绑定本周 F2 精选池与 `code_version`。池文件缺失或过期时降级发送"池文件不可用"；若为错池（`criteria_mismatch` / `board_mismatch` / `as_of_mismatch` 或 `pool_binding` 不符），`combo_text` 拒发且不记台账，待换回正确池后 20:30 补发。
+5. 景气动量精选文本（M16）：直读 `momentum-<YYYYMMDD>.json` 的权威 `selection` 段（新进点火 / 锁仓续持 / 本周退出，最多 10 只；首周冷启动明示提示），强校验 `pool_binding` 绑定本周 F2 精选池与 `code_version`。池文件缺失或过期时发降级提示，记录 `combo_degraded` 并返回 rc 7。错池或 `pool_binding` 不符时拒发。两种情况都不登记正式 `combo_text` 回执，池恢复后复用冻结文件补发。
    精选池成员无法评分时，单列 `未评分（n）: 代码（中文原因）`，不代表没涨。
 
-台账每一项记 `code_version`（两条动量文本另记 `scoring: 'mom2'`）。同一周升级引擎或升级动量打分口径后，对应项按新版本成对重发一次。
+台账每一项记 `code_version`（两条动量文本另记 `scoring: 'mom2'`）。
+本周已有任一正式 M16 回执时，保留原版动量文件，用原版补发，下周再切新版。
+本周尚无正式 M16 回执时，新版可以接手重算。
 `--db`、`--market-db`、`--pool-path` 不能放在投递目录里（结束时会删 `tmp/` 和旧的 `out/`），否则 rc 4。
 
-投递只读：先给 `prosperity.db`（发体检报告时加 `market.db`）拍 `.backup` 快照，再用子进程调用 M11/M12/M16 三个 CLI。
-M16 的动量 CLI 读 `prosperity.db` 快照，对 `market.db` 只读直连、不拍快照（任务持有 `market_db_writer` 锁，没有并发写）。
+投递用 `prosperity.db` 的 `.backup` 快照生成报告。体检报告另拍 `market.db` 快照。
+动量 CLI 直接只读 `market.db`。首次生成本周动量文件前，锁脚本启用定向拆股刷新。
+上周文件通过校验后，先刷持仓，再刷疑似拆股或拆股未决的股票，合计最多 50 只，整批限时 300 秒。
+刷新失败记 `split_refresh` 并继续计算和投递，当次返回 rc 7。
 快照放 `data/prosperity-delivery/tmp/`，用完就删；拍之前跑 `check_space`。
 
 ```
 data/prosperity-delivery/
   ledger/YYYY-MM-DD.json   每周一份，一直保留：items.web / items.pool_text / items.health / items.momentum_text / items.combo_text、pool_members
-  out/YYYY-MM-DD/          生成的网页、体检报告与 momentum-YYYYMMDD.json，只留最近 2 周；
+  out/YYYY-MM-DD/          保留最近 2 个周目录，外加最新含 momentum-*.json 的周目录；
                            晨报 0d 读本周的 momentum-YYYYMMDD.json（只读）
 ```
 
@@ -267,36 +272,49 @@ data/prosperity-delivery/
 
 ### 动量榜（M16）排查
 
-两条 M16 文本共用一次 CLI 运行。CLI 失败时两条都不发、不记台账，`delivery.error` 以 `momentum:` 开头，其余三项不受影响。
+**`out/<W>/momentum-<YYYYMMDD>.json` 是周 `W` 唯一的持仓状态记录。禁止直接删除或覆写。**
+文件通过本周校验并匹配 `code_version` 与 `scoring` 后即冻结。16:30 已落盘的文件由 20:30 复用，只补发缺项。
+台账只记发送回执。动量 CLI 失败时两条 M16 文本均不发，网页、池文本和体检报告仍按各自阶段处理。
 
 | `delivery.error` 里的原因 | 含义 | 处理 |
 |---|---|---|
-| `momentum_prices_stale` | SPY 最后交易日早于榜单日 3 天以上（正常是周五，差 1 天；周四、周五连休差 3 天）。比精选池的 7 天严：周三起价格断更就不出榜 | 先查 06:30 价格任务；价格补齐后 20:30 或手动重跑会补发 |
-| `momentum_window_short` | SPY 日历不足 71 个交易日 | 行情库异常，查 `daily_price` |
-| `momentum_coverage_below_floor` | 有效股票不足主池 90% | 多为价格缺口；补齐价格后重跑。不要改门槛 |
-| `weekly_board_missing` | 快照里没有本周 F2 live 周榜 | 不应出现（投递前已取到周榜）；查 `code_version` |
-| `momentum_chain_gap: <a> -> <b>` | 同 `code_version` 的 F2 `live` 周榜链存在间隔 `!= 7` 天的缺周 | 绝不自动空仓冷启动；先核对缺周原因，若因某周停发需按 Boss 确认决定是否升 `code_version` 或补录后再重跑 |
-| `momentum_pool_unreplayable: <as_of>` | 链上某历史周的 F2 池覆盖率 `< 90%` 或流动性窗口不足 | 补齐该周行情后重跑；不降级跳过历史周 |
-| `momentum_chain_week_failed: <as_of>` | 链上某历史周动量行情过期/窗短/覆盖率不足 | 补齐对应交易日行情后重跑 |
-| `momentum_payload_invalid` | JSON 不是本周的或结构/自洽校验失败 | 删 `out/<周六>/momentum-*.json` 后重跑。删后到重跑写出前，晨报 0d 显示"动量榜尚未生成" |
-| `prosperity_pool_criteria_mismatch` / `pool_board_mismatch` / `pool_as_of_mismatch` / `momentum pool_binding` | 池文件与本周 F2 榜或动量 JSON 绑定不符 | `momentum_text` 无星标照发，`combo_text` 拒发不记台账；修好池文件后 20:30 或手动重跑仅补发 `combo_text` |
-| `message_too_long` | 消息超过 4096 字符 | 当前主池规模下不会出现；若未来主池大幅扩容触发超长，回北极星讨论 |
+| `momentum_prices_stale` / `momentum_window_short` | SPY 价格滞后超过 3 天或日历不足 71 个交易日 | 查 06:30 价格任务。补齐行情后重试 |
+| `momentum_coverage_below_floor` | 本周有效股票不足主池 90% | 补齐缺失行情后重试 |
+| `weekly_board_missing` | 缺本周 F2 live 周榜 | 核对日期和 `code_version` |
+| `momentum_chain_prev_missing` | 上周状态文件缺失 | 从备份恢复原件。若上周从未生成，按下方步骤补算 |
+| `momentum_chain_prev_invalid` | 上周 JSON 损坏或未通过校验 | 找到同周通过校验的原件并恢复 |
+| `momentum_chain_gap: <a> -> <b>` | 上周文件日期和目标周相差超过或不足 7 天 | 核对日期，按周顺序补缺 |
+| `momentum_chain_scheme_changed` | 上周的方案或打分指纹与本周不同 | 核对是否拿错文件。方案确实变更时，经 Boss 确认后显式冷启动 |
+| `momentum_pool_unreplayable: <as_of>` / `momentum_chain_week_failed: <as_of>` | 指定周的 F2 池或动量无法计算 | 读后续错误详情。修复指定周所需的行情后重试 |
+| `momentum_frozen_file_missing` | 已有本周正式回执，但当前文件缺失、校验失败或版本不符 | 从备份恢复与该回执对应的原件。台账无法重建持仓 |
+| `momentum_frozen_version_conflict: <旧版> != <新版>` | 本周正式回执属于另一个版本 | 用回执对应的版本补发，下周再切新版 |
+| `momentum_payload_invalid` | 动量 CLI 输出的日期、版本或内容未通过校验 | 保留文件排查。若已发正式回执，恢复原件。仍无正式回执时由投递入口按上周状态生成 |
+| `chain_start_rejected` | 本周已有有效冻结文件或正式回执 | 去掉 `--chain-start` 重试。文件丢失时先恢复原件 |
+| `pool_unavailable` | 池缺失或过期，已发降级消息 | 恢复正确池后补发正式 `combo_text` |
+| `prosperity_pool_criteria_mismatch` / `pool_board_mismatch` / `pool_as_of_mismatch` / `momentum pool_binding` | 池文件与本周榜单或动量绑定不符 | 恢复正确 F2 池并重试正式 `combo_text` |
+| `split_refresh` | 定向拆股刷新失败或超时 | 查失败股票和 FMP 日志。已生成的本周文件继续冻结 |
+| `message_too_long` | 消息超过 4096 字符 | 查不合常理的长字段或池规模 |
 
-**冷启动与缺周说明**：不维护外部 `state.json`，每次由 `scripts/momentum_board.py` 从当前 `code_version` 下最早一张 F2 `mode='live'` 周榜开始流式确定性重放（自动忽略 `mode='replay'` 季末榜）。首次升级 `code_version` 时该版本只有本周 1 张 `live` 榜（`chain.weeks == 1`），属于正常首周冷启动（无上周锁仓续持），周六精选消息与晨报 0d 副标题均会明示「首周冷启动」。
-
-消息里"不可用"的股票不参与打分。原因在 JSON 的 `boards.14w.unavailable` 里逐票列出：`price_gap`（窗口内缺收盘价）、
-`split_unresolved` / `split_suspect`（拆股三态未决）、`volume_missing`（单日缺成交额，但 71 日收盘价有效时保留在 `trend_ok` 中，老仓可继续锁仓）、`no_price`。
-
-单独运行（本地，两库只读）：
+补算缺周前，先找回最后一份可靠的状态文件。逐周向前算，每次取紧邻的上周文件和目标周原存的 F2 live 周榜。
+两周的 `F2 scheme_hash` 与 `scoring` 须相同。目标周 `--code-version` 取该周 live 周榜的版本。
+先在临时目录生成并校验，再把经过核对的产物加入缺失周。正式回执对应的文件须恢复原件。
+遇到缺周的 live 榜已经不存在，或上一份状态无可靠备份时，交给 Boss 决定是否冷启动。
 
 ```bash
+# 在固定的本地只读输入上补算一周，输出到临时路径
 python scripts/momentum_board.py --db data/prosperity.db --market-db data/market.db \
-  --code-version <当前> --as-of <周六> --out /tmp/momentum.json
+  --code-version "$target_version" --as-of "$target_saturday" \
+  --prev "$previous_momentum_file" --out "$scratch_momentum_file"
 ```
 
-（注：`mom2` 结构、打分、绑定与选择不变量由共享函数 `momentum_board.check_header` / `check_board` / `check_pool_binding` / `check_selection` 校验；5 周真库只读验收脚本见 `reports/prosperity/mom2-acceptance-20261209/replay_check.py`。）
+确认需要冷启动后，在本周六走锁脚本。本周从空仓开始，周六私聊和晨报都标明冷启动。
 
-CLI 退出码：0 已写出；4 `--out` 无效（是目录、父目录不存在，或与 `--db` / `--market-db` 及其 `-wal` / `-shm` / `.state` 是同一个文件）；6 其他失败，什么都不写。
+```bash
+scripts/run_prosperity.sh --live --chain-start "$current_saturday"
+```
+
+池内老仓因缺价、价格缺口或拆股疑点无法判断趋势时，退出记为 `data_unavailable`。
+私聊与晨报会展示具体数据原因。仅缺成交额时仍按收盘价判断趋势，趋势完好的老仓继续锁仓。
 
 ## 晨报试运行段（M14）
 
@@ -327,15 +345,8 @@ CLI 退出码：0 已写出；4 `--out` 无效（是目录、父目录不存在�
 | EMA30 价格覆盖不足 / 当前市值数据不足 | 同名 | P2-16 起 0d 不再触发这两个门（只对入选行计算、按行显示）；仍出现说明晨报跑的是旧代码或读了旧 JSON，先查部署版本 |
 | 计算异常 / 显示异常 | `prosperity_compass_error` / 显示层 | 晨报日志 `prosperity compass unavailable` / `display failed` |
 
-三个动量原因需要补跑时，按上节把 JSON 写到本周位置（两库只读）：
-
-```bash
-mkdir -p data/prosperity-delivery/out/<周六>      # CLI 不建目录，父目录不存在时退出码 4
-python scripts/momentum_board.py --db data/prosperity.db --market-db data/market.db \
-  --code-version <池文件 source.code_version> --as-of <周六> \
-  --out data/prosperity-delivery/out/<周六>/momentum-<YYYYMMDD>.json
-```
-
-只写 JSON，不补发私聊；私聊要补发时按上节重跑投递。
+晨报 0d 只读本周冻结文件。文件缺失或损坏时，按 M16 排查表处理。
+有正式回执时恢复匹配的原件。首次生成或补发私聊走周更锁脚本的投递入口。
+缺周按顺序补算并核对，严禁直接删除或覆写生产动量 JSON。
 
 精选池 0 只（池合格为零，或当周 `selection.selected_picks` 无新进点火且无锁仓续持）照常显示空表，不算不可用。本地没有池文件，本地跑晨报会显示"景气池尚未生成"。

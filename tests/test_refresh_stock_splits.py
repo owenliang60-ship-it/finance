@@ -199,3 +199,50 @@ def test_main_logs_skipped_and_exits_on_failed_only(monkeypatch, tmp_path, caplo
     with caplog.at_level("WARNING"):
         assert mod.main([]) == expected
     assert any("OLD" in r.getMessage() and r.levelname == "WARNING" for r in caplog.records)
+
+
+
+def test_targeted_refresh_preserves_history_and_bypasses_calendar_and_checked(tmp_path, monkeypatch, capsys):
+    from importlib import import_module
+    import json
+
+    import config.settings
+    import src.data.universe_resolver
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('targeted refresh touched the base universe or checked state')
+
+    market = tmp_path / 'target.db'
+    store = MarketStore(db_path=market)
+    try:
+        store.replace_stock_splits('A', [_split('A', '2024-09-19')])
+    finally:
+        store.close()
+
+    client = Client([_split('C', '2026-10-20')], {'B': [_split('B', '2026-10-20')]})
+    monkeypatch.setattr(config.settings, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(import_module('src.data.fmp_client'), 'fmp_client', client)
+    monkeypatch.setattr(src.data.universe_resolver, 'current_base_universe', unexpected)
+    monkeypatch.setattr(mod, 'load_checked', unexpected)
+    monkeypatch.setattr(mod, 'save_checked', unexpected)
+    assert mod.main(['--symbols', 'A,B', '--market-db', str(market)]) == 1
+    assert client.fetched == ['A', 'B'] and client.windows == []
+    assert not (tmp_path / 'stock_splits_checked.json').exists()
+    result = json.loads(capsys.readouterr().out)
+    assert result['refreshed'] == {'B': 1} and result['skipped'] == []
+    assert set(result['failed']) == {'A'} and '2024-09-19' in result['failed']['A']
+
+    store = MarketStore(db_path=market)
+    try:
+        assert [r['date'] for r in store.get_stock_splits('A')] == ['2024-09-19']
+        assert [r['date'] for r in store.get_stock_splits('B')] == ['2026-10-20']
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('argv', [['--symbols', 'A'], ['--market-db', 'market.db']])
+def test_targeted_refresh_requires_both_arguments(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        mod.main(argv)
+    assert exc.value.code == 2
+    assert '--symbols and --market-db must be used together' in capsys.readouterr().err

@@ -57,8 +57,14 @@ def parse_args(argv, now):
                    help='publish the M10 pool file here after a live week; omitted = no publication')
     p.add_argument('--delivery-dir', type=Path,
                    help='M13: send the web page to Telegram after a published live week; ledger and outputs here')
+    p.add_argument('--chain-start', help='explicitly start the momentum chain this Saturday')
+    p.add_argument('--refresh-held-splits', action='store_true',
+                   help='refresh split histories for held and suspect symbols before live momentum generation')
     args = p.parse_args(argv)
     current = this_saturday(now())
+    if args.chain_start is not None and (
+            not args.live or args.delivery_dir is None or args.chain_start != current.isoformat()):
+        raise ValueError('--chain-start requires --live, --delivery-dir, and this Saturday')
     if args.db.resolve() == args.market_db.resolve():
         raise ValueError('result_database_must_differ_from_market')
     if args.pool_path is not None:
@@ -170,7 +176,8 @@ def _deliver(args, now) -> dict:
         from src.data.prosperity_delivery import deliver_week
         result = deliver_week(as_of=this_saturday(now()).isoformat(), code_version=code_version(),
                               db=args.db, market_db=args.market_db, pool_path=args.pool_path,
-                              delivery_dir=args.delivery_dir, now=now)
+                              delivery_dir=args.delivery_dir, now=now, chain_start=args.chain_start,
+                              refresh_splits=args.refresh_held_splits)
         return asdict(result)
     except Exception as exc:
         return {'status': 'failed', 'sent': [], 'error': f'{type(exc).__name__}: {exc}', 'baseline': None}

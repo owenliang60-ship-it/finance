@@ -166,7 +166,7 @@ def test_cli_replay_modes_accept_delivery_dir_without_delivering(tmp_path, monke
     cli_, market, calls = _wire(tmp_path, monkeypatch, RunOutcome(0, ()))
     monkeypatch.setattr(cli, 'rebuild_freeze_chain', lambda **kw: RunOutcome(0, ()))
     base = ['--db', str(tmp_path / 'r.db'), '--market-db', str(market), '--delivery-dir', str(tmp_path / 'd')]
-    assert cli.main(['--as-of', '2026-10-17', *base], now=lambda: NOW) == 0
+    assert cli.main(['--as-of', '2026-10-17', '--refresh-held-splits', *base], now=lambda: NOW) == 0
     assert cli.main(['--rebuild-chain', *base], now=lambda: NOW) == 0
     assert calls == []
 
@@ -277,3 +277,30 @@ def test_cli_pre_run_backup_failure_still_aborts(tmp_path, monkeypatch, capsys):
                         '--backup-dir', str(tmp_path / 'b')), now=lambda: NOW)
     assert rc == 6 and len(backups) == 1 and weeks == [] and calls == []
     assert capsys.readouterr().out == ''
+
+
+
+@pytest.mark.parametrize('mode,start,delivery', [
+    (['--as-of', '2026-10-17'], '2026-10-24', True),
+    (['--live'], '2026-10-24', False),
+    (['--live'], '2026-10-17', True),
+])
+def test_cli_chain_start_requires_current_live_delivery(tmp_path, mode, start, delivery):
+    from scripts import prosperity_weekly as cli
+
+    args = [*mode, '--chain-start', start, '--db', str(tmp_path / 'r.db'),
+            '--pool-path', str(tmp_path / 'pool.json')]
+    if delivery:
+        args.extend(['--delivery-dir', str(tmp_path / 'd')])
+    assert cli.main(args, now=lambda: NOW) == 4
+    assert not (tmp_path / 'r.db').exists()
+
+
+def test_cli_passes_explicit_chain_start_and_refresh_to_delivery(tmp_path, monkeypatch):
+    from src.data.prosperity_run import RunOutcome
+
+    cli, market, calls = _wire(tmp_path, monkeypatch, RunOutcome(0, (), detail={'publication': 'published'}))
+    args = _live(tmp_path, market, '--delivery-dir', str(tmp_path / 'd'),
+                 '--chain-start', '2026-10-24', '--refresh-held-splits')
+    assert cli.main(args, now=lambda: NOW) == 0
+    assert calls[0]['chain_start'] == '2026-10-24' and calls[0]['refresh_splits'] is True
