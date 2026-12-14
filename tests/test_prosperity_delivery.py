@@ -1135,3 +1135,47 @@ def test_combo_text_calls_an_unavailable_exit_by_its_data_reason():
     text = d.combo_text(payload, pool, None)
     assert 'X（数据不可用·疑似拆股·非趋势破位，原连1周）' in text
     assert not _has_bare_underscore(text)
+
+
+def test_reconciliation_failure_is_advisory_and_includes_previous_holdings(env, monkeypatch):
+    calls = []
+    def offline(symbols, market, *, as_of):
+        calls.append(set(symbols))
+        raise TimeoutError
+    monkeypatch.setattr(d, "run_reconcile", offline)
+    prior = d._momentum_file(env["dir"], "2026-09-26")
+    prior.parent.mkdir(parents=True)
+    prior.write_text(json.dumps({"selection": {"selected_picks": [{"symbol": "OUT"}]}}))
+    run, send = FakeRun(), FakeSend()
+    assert deliver(env, run, send).status == "delivered"
+    assert calls == [set(env["members"]) | {"OUT"}]
+    folder = env["dir"] / "out" / WEEK
+    assert "--reconcile" in run.calls[0][0]
+    assert (folder / f"review-{WEEK}.md").exists() and (folder / f"review-{WEEK}.json").exists()
+    result = json.loads((folder / f"reconcile-{WEEK}.json").read_text())
+    assert set(result) == calls[0] and all(r["status"] == "unverified" for r in result.values())
+    assert "SEC待核" in send.msgs[0]
+
+
+def test_red_flags_keep_summary_under_budget():
+    checks = {f"X{i}": {"status": "mismatch"} for i in range(300)}
+    text = d.pool_text(as_of=WEEK, previous_as_of=None, added=[], removed=[], members=300,
+                       reason=None, current=list(checks), reconcile=checks,
+                       stocks=[{"symbol": "X0", "flags": ["report_lag"]}])
+    assert "SEC偏差 300" in text and "公告领先报表" in text and len(text) <= 1850
+
+
+def test_review_write_failure_keeps_sec_mismatch_in_web_and_message(env, monkeypatch):
+    symbol = env["members"][0]
+    monkeypatch.setattr(d, "run_reconcile", lambda *a, **kw: {symbol: {"status": "mismatch"}})
+
+    def broken(*args, **kwargs):
+        raise OSError("review output unavailable")
+
+    monkeypatch.setattr(d, "write_review", broken)
+    run, send = FakeRun(), FakeSend()
+    assert deliver(env, run, send).status == "delivered"
+    cmd = run.calls[0][0]
+    path = Path(cmd[cmd.index("--reconcile") + 1])
+    assert json.loads(path.read_text())[symbol]["status"] == "mismatch"
+    assert f"SEC偏差 · {symbol}" in send.msgs[0]

@@ -23,9 +23,10 @@ from dataclasses import replace
 from datetime import date
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from src.data.prosperity_quality import (SAME_QUARTER_DAYS, resolve_eps_quarters, split_basis_audit,
-                                        split_unrestated_audit)
+from src.data.prosperity_quality import (SAME_QUARTER_DAYS, clean_earnings_rows, resolve_eps_quarters,
+                                        split_basis_audit, split_unrestated_audit)
 from terminal.prosperity.config import EPS_QUARTERS, EPS_STATEMENT_MATCH_DAYS, EPS_STATEMENT_PAIR_DAYS
+from terminal.prosperity.consensus import split_events
 from terminal.prosperity.types import EpsQuarter
 
 CLUSTER_GAP = 2   # boundaries this close with the same ratio are one break seen by overlapping windows
@@ -110,21 +111,35 @@ def _rescale(quarters: List[dict], breaks) -> Tuple[List[float], List[bool], Lis
     return divisor, blank, labels
 
 
+def stale_announcements(rows, split_date):
+    return {r["announce_date"] for r in rows if r.get("eps_actual") is not None
+            and r.get("fiscal_date") and r["announce_date"] < split_date
+            and "" < (r.get("last_updated") or "")[:10] < split_date}
+
+
 def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], splits: Sequence[Mapping],
-                  as_of: str, last_close_date: Optional[str] = None) -> Tuple[EpsQuarter, ...]:
-    rows = [r for r in earnings if r.get("match_method") != "none"]
+                  as_of: str, last_close_date: Optional[str] = None,
+                  statement_dates: Optional[Sequence[str]] = None) -> Tuple[EpsQuarter, ...]:
+    rows = list(earnings)
+    full_stmt_dates = [r["date"] for r in income_rows if r.get("date")]
+    vis_stmt_dates = list(statement_dates) if statement_dates is not None else full_stmt_dates
+    stored_rows, _ = clean_earnings_rows(rows, full_stmt_dates, as_of=FULL_HISTORY)
+    vis_rows, _ = clean_earnings_rows(rows, vis_stmt_dates, as_of=as_of)
+    # Unmapped announcements still establish the extent of a refresh.
+    stored_rows = [r for r in stored_rows if r.get("match_method") != "none"]
+    vis_rows = [r for r in vis_rows if r.get("match_method") != "none"]
 
     def breaks_in(series):
         return _breaks([q["fiscal_date"] for q in series],
                        split_basis_audit(series, list(income_rows), list(splits))["issues"])
 
-    stored = sorted(resolve_eps_quarters(rows, FULL_HISTORY)["quarters"], key=lambda q: q["fiscal_date"])
+    stored = sorted(resolve_eps_quarters(stored_rows, FULL_HISTORY)["quarters"], key=lambda q: q["fiscal_date"])
     # review fix 4: a split after the last stored close (or, without prices, after every stored
     # release) has moved nothing yet and must not become evidence (SITM 2026-12-07, PARA 2026-11-23)
     bound = (last_close_date[:10] if last_close_date else
              max([as_of[:10]] + [q["announce_date"][:10] for q in stored if q.get("announce_date")]))
     splits = [s for s in splits if (s.get("date") or "")[:10] <= bound]
-    quarters = sorted(resolve_eps_quarters(rows, as_of)["quarters"], key=lambda q: q["fiscal_date"])
+    quarters = sorted(resolve_eps_quarters(vis_rows, as_of)["quarters"], key=lambda q: q["fiscal_date"])
     # Later rows can also hide a break (a conflicting duplicate blanks a pre-break quarter), so a
     # break the as_of series shows on its own still counts (code review 2026-09-29)
     full = breaks_in(stored)
@@ -134,7 +149,7 @@ def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], s
     s_div, s_blank, _ = _rescale(stored, full)
     stored_scaled = [{"fiscal_date": q["fiscal_date"], "announce_date": q["announce_date"],
                       "eps_actual": _scaled(q["eps_actual"], s_div[k], s_blank[k]),
-                      "eps_estimated": _scaled(_attach_estimated(q, rows), s_div[k], s_blank[k])}
+                      "eps_estimated": _scaled(_attach_estimated(q, stored_rows), s_div[k], s_blank[k])}
                      for k, q in enumerate(stored)]
     unrestated = split_unrestated_audit(stored_scaled, list(income_rows), list(splits))["flagged"]
     last_visible = quarters[-1]["fiscal_date"] if quarters else None
@@ -148,11 +163,17 @@ def announced_eps(earnings: Sequence[Mapping], income_rows: Sequence[Mapping], s
         if last_visible is None or (_d(max(ends)) - _d(last_visible)).days > SAME_QUARTER_DAYS:
             labels[k].append("eps_split_retrospective")
 
+    latest_refresh = max(((r.get("last_updated") or "")[:10] for r in rows), default="")
+    events = split_events(splits, latest_refresh)
+    stale = stale_announcements(vis_rows, events[-1][0]) if events else set()
     out = []
     for k, (q, tags) in enumerate(zip(quarters, labels)):
+        if q["announce_date"] in stale and "eps_split_rescaled" not in tags:
+            blank[k] = True
+            tags.append("eps_split_unconfirmed")
         out.append(EpsQuarter(q["fiscal_date"], q["announce_date"][:10],
                               _scaled(q["eps_actual"], divisor[k], blank[k]),
-                              _scaled(_attach_estimated(q, rows), divisor[k], blank[k]), tuple(dict.fromkeys(tags))))
+                              _scaled(_attach_estimated(q, vis_rows), divisor[k], blank[k]), tuple(dict.fromkeys(tags))))
     return tuple(out)
 
 

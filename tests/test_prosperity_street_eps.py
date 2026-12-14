@@ -278,3 +278,81 @@ def test_packet_passes_its_last_close_to_the_street_eps_split_filter():
     p = build_packet(replace(h, earnings=rows, income=income, splits=split), "2026-03-07", mode="replay",
                      membership_basis="approximate_mcap", benchmark_closes=[], cutoff=replay_cutoff("2026-03-07"))
     assert len(p.eps) == 4 and all(q.eps_actual is not None and not q.labels for q in p.eps)
+
+
+def test_split_stale_pre_split_quarters_are_blanked_sitm_and_rescaled_untouched(tmp_path):
+    from terminal.prosperity.factors import eps_factors
+    from tests.test_prosperity_quality import APH_EARN, APH_GAAP, APH_SPLITS, earn_rows, gaap
+
+    # SITM real 18-row pattern: 3:1 split on 2026-12-07; newest 8 rows refreshed 2026-12-12, older 10 stale
+    sitm_rows = [
+        ("2022-09-29", "2022-11-02", 0.97, 0.85, "2026-07-13T11:00:00+00:00"),
+        ("2022-12-29", "2023-02-01", 0.64, 0.55, "2026-07-13T11:00:00+00:00"),
+        ("2023-03-29", "2023-05-03", 0.09, -0.66, "2026-07-13T11:00:00+00:00"),
+        ("2023-06-29", "2023-08-02", -0.22, -0.29, "2026-07-13T11:00:00+00:00"),
+        ("2023-09-29", "2023-11-01", 0.06, -0.72, "2026-07-13T11:00:00+00:00"),
+        ("2023-12-30", "2024-02-13", 0.24, 0.20, "2026-07-13T11:00:00+00:00"),
+        ("2024-03-31", "2024-05-08", -0.08, -0.14, "2026-07-13T11:00:00+00:00"),
+        ("2024-06-30", "2024-08-07", 0.12, 0.03883, "2026-07-13T11:00:00+00:00"),
+        ("2024-09-30", "2024-11-06", 0.40, 0.2606, "2026-08-01T04:00:00+00:00"),
+        ("2024-12-31", "2025-02-05", 0.48, 0.42, "2026-10-31T04:00:00+00:00"),
+        ("2025-03-31", "2025-05-07", 0.26, 0.03667, "2026-12-12T04:01:28+00:00"),
+        ("2025-06-30", "2025-08-06", 0.1567, 0.09667, "2026-12-12T04:01:28+00:00"),
+        ("2025-09-30", "2025-11-05", 0.29, 0.2367, "2026-12-12T04:01:28+00:00"),
+        ("2025-12-31", "2026-02-04", 0.51, 0.40, "2026-12-12T04:01:28+00:00"),
+        ("2026-03-31", "2026-05-06", 0.48, 0.3867, "2026-12-12T04:01:28+00:00"),
+        ("2026-06-30", "2026-08-05", 0.78, 0.65, "2026-12-12T04:01:28+00:00"),
+        ("2026-09-30", "2026-11-04", 1.34, 1.21, "2026-12-12T04:01:28+00:00"),
+        ("2026-12-31", "2027-02-03", None, 1.40, "2026-12-12T04:01:28+00:00"),
+    ]
+    earnings = [{"fiscal_date": f, "announce_date": a, "eps_actual": e, "eps_estimated": est,
+                 "match_method": "estimates_window", "last_updated": lu}
+                for f, a, e, est, lu in sitm_rows]
+    stmt_dates = ["2022-09-30", "2022-12-31", "2023-03-31", "2023-06-30", "2023-09-30", "2023-12-31",
+                  "2024-03-31", "2024-06-30", "2024-09-30", "2024-12-31", "2025-03-31", "2025-06-30",
+                  "2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+    income = [{"date": d, "eps_diluted": -0.5} for d in stmt_dates]
+    splits = [SPLIT("2026-12-07", 3.0)]
+
+    series = pair_statement_dates(
+        announced_eps(earnings, income, splits, "2026-12-12", last_close_date="2026-12-11"),
+        stmt_dates,
+    )
+    window, reason = aligned_eps_window(series, "2026-09-30")
+    assert reason is None and len(window) == 16
+    stale = [q for q in window if q.fiscal_date <= "2024-12-31"]
+    fresh = [q for q in window if q.fiscal_date >= "2025-03-31"]
+    assert len(stale) == 9 and all(q.eps_actual is None and "eps_split_unconfirmed" in q.labels for q in stale)
+    assert len(fresh) == 7 and all(q.eps_actual is not None and not q.labels for q in fresh)
+    ef = eps_factors(window)
+    assert ef.values["eps_sue"] is None and ef.missing["eps_sue"] == "eps_split_unconfirmed"
+
+    # Once deep-refreshed (all rows updated >= split_date), none are blanked
+    refreshed = [dict(r, last_updated="2026-12-12T04:01:28+00:00") for r in earnings]
+    series2 = announced_eps(refreshed, income, splits, "2026-12-12", last_close_date="2026-12-11")
+    assert all(q.eps_actual is not None and "eps_split_unconfirmed" not in q.labels for q in series2)
+
+    # A partial deep refresh still leaves the 2024 Q4 actual on the old basis.
+    from src.data.market_store import MarketStore
+    store = MarketStore(tmp_path / "market.db")
+    store.replace_fmp_earnings("SITM", earnings)
+    partial = [dict(r, eps_actual=None if r["fiscal_date"] == "2024-12-31" else r["eps_actual"] / 3)
+               if r["fiscal_date"] <= "2024-12-31" else r for r in refreshed]
+    store.replace_fmp_earnings("SITM", partial)
+    saved = store.get_fmp_earnings("SITM")
+    store.close()
+    series = pair_statement_dates(announced_eps(saved, income, splits, "2026-12-12"), stmt_dates)
+    window, _ = aligned_eps_window(series, "2026-09-30")
+    result = eps_factors(window)
+    assert result.values["eps_sue"] is None
+    assert result.missing["eps_sue"] == "eps_split_unconfirmed"
+    assert [q.fiscal_date for q in window if q.eps_actual is None] == ["2024-12-31"]
+
+    # APH: stale rows already rescaled by ratio check must keep eps_split_rescaled and exact values
+    aph_e = [dict(r, last_updated="2026-07-13T10:00:00+00:00" if r["fiscal_date"] <= "2024-12-31"
+                  else "2026-12-12T03:06:29+00:00")
+             for r in earn_rows(APH_EARN)]
+    aph_got = {x.fiscal_date: x for x in announced_eps(aph_e, gaap(APH_GAAP), APH_SPLITS, "2026-11-21")}
+    assert abs(aph_got["2024-12-31"].eps_actual - 0.275) < 1e-9
+    assert "eps_split_rescaled" in aph_got["2024-12-31"].labels
+    assert "eps_split_unconfirmed" not in aph_got["2024-12-31"].labels

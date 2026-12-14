@@ -367,3 +367,26 @@ def test_post_split_snapshots_past_verify_window_are_not_permanently_dropped():
     past_win_mixed = _mnst("2026-09-12", 0.40, 0.43, 0.90)
     _, _, dropped_mixed = on_latest_basis(ref + past_win_mixed, (("2026-08-11", 2.0),))
     assert dropped_mixed == ("2026-09-12",)
+
+
+def test_split_keeps_quarters_despite_2030_fy_ratio_of_10_71():
+    rows = sndk_estimates([
+        ("2026-09-12", 46, 52.19506, 53.72097, 58.17969, 61.36122),
+        ("2026-11-14", 46.67, 56.97028, 57.4384, 63.61374, 69.27911),
+        ("2026-12-12", 5.83, 7.1143, 7.15121, 7.91337, 8.60144)])
+    rows += [est(day, "2030-07-03", v, period="FY") for day, v in
+             [("2026-11-14", 297.835), ("2026-12-12", 27.80625)]]
+    c = _sndk_consensus(rows, "2026-12-12", splits=SNDK_SPLIT, last_close_date="2026-12-11")
+    assert c.ntm.basis == "quarter_sum" and abs(c.ntm.value - 30.78032) < 1e-5
+    assert abs(c.revision.delta_eps - 2.5982) < 1e-4
+
+
+def test_no_split_thin_quarters_preserve_fy_jump_reason():
+    # ARXS and BMRN: quarterly analyst counts below the threshold force annual blending.
+    for before, after in [((.47859, .99521), (.97217, 1.30432)), ((3., 6.33556), (.69738, 4.52018))]:
+        rows = [est(day, year + "-12-31", value, period="FY")
+                for day, vals in [("2026-12-05", before), ("2026-12-12", after)]
+                for year, value in zip(("2026", "2027"), vals)]
+        rows.append(est("2026-12-12", "2026-12-31", .25, n=1))
+        c = _sndk_consensus(rows, "2026-12-12")
+        assert c.ntm.value is None and c.ntm.missing_reason == "e2_consensus_jump"

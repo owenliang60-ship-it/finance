@@ -128,6 +128,8 @@ def visible_statements(history: SymbolHistory, as_of: str, mode: str,
 
 def _known(row: dict, visible: VisibleStatements) -> Tuple[Optional[str], Optional[str], Tuple[str, ...]]:
     """(known_on, basis, labels) for one statement row."""
+    if row.get("_disclosed_at"):
+        return row["_disclosed_at"], "reviewed_disclosure", ()
     if visible.pit == "approximate":
         avail = statement_availability(row, earnings_rows=list(visible.earnings_rows))
         known = statement_known_on(row, earnings_rows=list(visible.earnings_rows))
@@ -232,7 +234,8 @@ def build_quarters(visible: VisibleStatements, as_of: str) -> QuarterBuild:
         present = [p for p in parts.values() if p]
         latest = max(present, key=lambda p: p[1])
         if visible.pit == "strict":
-            observed_on = max(_utc(p[0]["_observed_at"]) for p in present).date().isoformat()
+            observed_on = max((_utc(p[0]["_observed_at"]).date().isoformat()
+                               for p in present if not p[0].get("_disclosed_at")), default=None)
         else:
             observed_on = visible.observed_at
         merged.append(row)

@@ -15,7 +15,8 @@ from typing import Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 CODE_VERSION_SOURCES = (
-    "terminal/prosperity",
+    "terminal/prosperity",  # includes terminal/prosperity/calibration.py
+    "config/prosperity_calibrations.json",
     "src/data/prosperity_quality.py",
     "src/data/prosperity_history.py",
     "src/data/fundamental_value_checks.py",

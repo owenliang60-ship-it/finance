@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from config.settings import DATA_DIR
 from src.data.prosperity_gates import CST, instant
 from src.data.prosperity_storage import content_hash
+from src.data.prosperity_store import production_week
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
 POOL_NAME = '景气精选池'
@@ -175,7 +176,7 @@ def _finite(value) -> bool:
 
 def build_pool(stored, liquidity: LiquidityResult, *, generated_at: str) -> dict:
     board, meta = stored.board, stored.meta
-    if (board.scheme_id != POOL_SCHEME_ID or meta.board_type != 'weekly' or meta.mode != 'live'
+    if (board.scheme_id != POOL_SCHEME_ID or not production_week(stored)
             or board.scheme_hash != scheme_hash(SCHEMES[POOL_SCHEME_ID])):
         raise ValueError('pool_source_invalid')
     window = tuple(liquidity.window)

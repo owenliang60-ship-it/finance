@@ -10,6 +10,8 @@ import statistics
 from datetime import date
 
 SAME_QUARTER_DAYS = 20
+RETRACTED_ANNOUNCE_GAP_DAYS = 45
+MISASSIGNED_STATEMENT_MAX_LAG_DAYS = 120
 
 
 def _date(value):
@@ -123,6 +125,133 @@ def resolve_eps_quarters(rows: list[dict], as_of: str) -> dict:
                          'announce_date': min(r['announce_date'] for r in group),
                          'issues': reasons, 'sources': sources})
     return {'quarters': quarters, 'issues': issues, 'dup_fiscal': sorted(duplicates)}
+
+
+def clean_earnings_rows(rows: list[dict], statement_dates: list[str], *, as_of: str) -> tuple[list[dict], list[dict]]:
+    """Deterministic pre-resolution cleaning for same-quarter vendor EPS conflicts.
+
+    1) Filter to rows announced on or before `as_of` so later releases never leak into earlier replays.
+    2) Build refresh-batch announce-date intervals from ALL visible rows (including eps_actual=None).
+       A row whose announce_date falls inside a strictly newer batch's interval was retracted by vendor.
+    3) C1: Inside a conflicting fiscal-quarter group, merge retracted rows within 45d of an alive row
+       (keeping the alive row's values and the earliest announce_date).
+    4) C2: Inside a remaining conflicting group, reassign rows announced > 45d after the earliest row
+       to the latest unoccupied statement date strictly before announce_date (within 120d).
+    Never mutates caller-owned dicts.
+    """
+    bound = _date(as_of)
+    if bound is None:
+        raise ValueError('invalid as_of')
+    visible = [dict(r) for r in rows
+               if _date(r.get('announce_date')) is not None and _date(r['announce_date']) <= bound]
+
+    # Batch coverage intervals over ALL visible rows (including eps_actual is None)
+    batch_spans: dict[str, list[date]] = {}
+    for row in visible:
+        ts = row.get('last_updated')
+        ann = _date(row.get('announce_date'))
+        if isinstance(ts, str) and ts and ann is not None:
+            span = batch_spans.get(ts)
+            if span is None:
+                batch_spans[ts] = [ann, ann]
+            else:
+                if ann < span[0]:
+                    span[0] = ann
+                if ann > span[1]:
+                    span[1] = ann
+
+    def _is_retracted(row: dict) -> bool:
+        ts = row.get('last_updated')
+        ann = _date(row.get('announce_date'))
+        if not (isinstance(ts, str) and ts and ann is not None):
+            return False
+        covering = [t for t, (lo, hi) in batch_spans.items() if lo <= ann <= hi]
+        return bool(covering and max(covering) > ts)
+
+    eligible_idx = [i for i, r in enumerate(visible)
+                    if r.get('match_method') != 'none'
+                    and r.get('eps_actual') is not None
+                    and _date(r.get('fiscal_date')) is not None]
+    eligible_idx.sort(key=lambda i: (visible[i]['fiscal_date'][:10], visible[i]['announce_date']), reverse=True)
+    groups: list[list[int]] = []
+    for idx in eligible_idx:
+        if groups and (_date(visible[groups[-1][0]]['fiscal_date']) - _date(visible[idx]['fiscal_date'])).days <= SAME_QUARTER_DAYS:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+
+    def _is_conflicting(indices: list[int]) -> bool:
+        if len(indices) < 2:
+            return False
+        vals = [visible[i]['eps_actual'] for i in indices]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals):
+            return False
+        return not all(math.isclose(v, vals[0], rel_tol=1e-9, abs_tol=1e-12) for v in vals)
+
+    dropped: set[int] = set()
+    events: list[dict] = []
+
+    # C1: merge retracted old-batch rows within 45 days of a surviving row in the same fiscal group
+    for group in groups:
+        if not _is_conflicting(group):
+            continue
+        alive = [i for i in group if not _is_retracted(visible[i])]
+        retracted = [i for i in group if _is_retracted(visible[i])]
+        if not alive or not retracted:
+            continue
+        for ri in retracted:
+            r_ann = _date(visible[ri]['announce_date'])
+            near = [(abs((_date(visible[ai]['announce_date']) - r_ann).days), ai)
+                    for ai in alive
+                    if abs((_date(visible[ai]['announce_date']) - r_ann).days) <= RETRACTED_ANNOUNCE_GAP_DAYS]
+            if not near:
+                continue
+            _, target = min(near)
+            dropped.add(ri)
+            prev_ann = visible[target]['announce_date']
+            if visible[ri]['announce_date'] < prev_ann:
+                visible[target]['announce_date'] = visible[ri]['announce_date']
+            events.append({
+                'rule': 'C1',
+                'fiscal_date': visible[target]['fiscal_date'][:10],
+                'dropped_announce_date': visible[ri]['announce_date'][:10],
+                'kept_announce_date': visible[target]['announce_date'][:10],
+                'dropped_eps': visible[ri]['eps_actual'],
+                'kept_eps': visible[target]['eps_actual'],
+            })
+
+    # C2: reassign later rows (> 45d apart) to an unoccupied statement quarter-end strictly before announce_date
+    occupied = [_date(visible[i]['fiscal_date']) for i in eligible_idx if i not in dropped]
+    stmt_dates = sorted({d for s in statement_dates for d in [_date(s)] if d is not None and d <= bound})
+    for group in groups:
+        remaining = [i for i in group if i not in dropped]
+        if not _is_conflicting(remaining):
+            continue
+        remaining.sort(key=lambda i: visible[i]['announce_date'])
+        base_ann = _date(visible[remaining[0]]['announce_date'])
+        for idx in remaining[1:]:
+            ann = _date(visible[idx]['announce_date'])
+            if (ann - base_ann).days <= RETRACTED_ANNOUNCE_GAP_DAYS:
+                continue
+            candidates = [sd for sd in stmt_dates if 0 < (ann - sd).days <= MISASSIGNED_STATEMENT_MAX_LAG_DAYS]
+            if not candidates:
+                continue
+            target_sd = candidates[-1]
+            if any(abs((target_sd - occ).days) <= SAME_QUARTER_DAYS for occ in occupied):
+                continue
+            old_fiscal = visible[idx]['fiscal_date'][:10]
+            visible[idx]['fiscal_date'] = target_sd.isoformat()
+            occupied.append(target_sd)
+            events.append({
+                'rule': 'C2',
+                'announce_date': visible[idx]['announce_date'][:10],
+                'old_fiscal_date': old_fiscal,
+                'new_fiscal_date': target_sd.isoformat(),
+                'eps_actual': visible[idx]['eps_actual'],
+            })
+
+    cleaned = [row for idx, row in enumerate(visible) if idx not in dropped]
+    return cleaned, events
 
 
 def split_ratio_eligible(num, den) -> bool:

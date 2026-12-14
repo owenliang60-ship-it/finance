@@ -430,3 +430,28 @@ def test_pool_list_says_why_when_the_pool_is_not_bound(pool_store):
 def test_no_pool_list_without_an_f1_live_weekly_board(pages):
     html = render_page([p for p in pages if p.board_type != 'weekly'], generated_at='x', source={})
     assert '<aside' not in html
+
+
+def test_reconcile_cli_and_badges_preserve_scoring(store, tmp_path):
+    import json
+    import subprocess
+    import sys
+    plain = load_pages(store, code_version='test-v1')[0]
+    results = {'S0000': {'status': 'mismatch'}, 'S0001': {'status': 'unverified'}}
+    pages = load_pages(store, code_version='test-v1', reconcile=results)
+    def scoring(page):
+        return [(r.symbol, r.score, r.rank, r.grade, r.status) for r in page.rows]
+    assert scoring(plain) == scoring(pages[0])
+    path, out = tmp_path / "check.json", tmp_path / "index.html"
+    path.write_text(json.dumps(results))
+    subprocess.run([sys.executable, "scripts/prosperity_web.py", "--db", str(tmp_path/"prosperity.db"),
+                    "--code-version", "test-v1", "--out", str(out), "--reconcile", str(path)], check=True)
+    assert "SEC偏差" in out.read_text() and "SEC待核" in out.read_text()
+    assert all("sec_mismatch" not in r.badges for r in pages[1].rows)
+
+
+def test_split_quarantined_in_archive_appears_as_warning():
+    from src.data.prosperity_web import quality_badges
+    stock = {"flags": [], "archive": {"eps_window": [
+        ["2024-12-31", "2025-02-05", None, ["eps_split_unconfirmed"], "2024-12-31"]]}}
+    assert "eps_split_unconfirmed" in quality_badges(stock)

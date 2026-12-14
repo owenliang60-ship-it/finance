@@ -55,6 +55,8 @@ from src.data.market_store import (
     _is_pure_date,
 )
 
+from src.data.statement_review import KEYS, carry_established_cik, guard_window, quarantine
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -186,8 +188,12 @@ def _collect_one_dataset(symbol: str, dataset: str, *, client: Any,
     try:
         with store.transaction() as conn:
             if write_status == "ok":
+                batch = rows
+                if dataset in KEYS:
+                    batch = carry_established_cik(store, symbol, table, rows)
+                    guard_window(store, symbol, dataset, batch, observed_at)
                 written = store.write_symbol_dataset_in_conn(
-                    conn, symbol, dataset, rows,
+                    conn, symbol, dataset, batch,
                     observed_at=observed_at, quality=VINTAGE_QUALITY,
                     updated_at=observed_at)
                 if written["rows"] == 0:
@@ -206,6 +212,11 @@ def _collect_one_dataset(symbol: str, dataset: str, *, client: Any,
             if job_writer is not None:
                 job_writer(conn, dataset, write_status, detail=None)
     except Exception as exc:
+        if dataset in KEYS and isinstance(exc, ValueError):
+            try:
+                quarantine(store, symbol, dataset, rows, observed_at, _safe_detail(exc))
+            except (OSError, ValueError, TypeError):
+                logger.error("could not quarantine %s/%s", symbol, dataset)
         logger.warning("write rolled back for %s/%s: %s", symbol, dataset,
                        _safe_detail(exc))
         _record_failure(store, symbol, dataset, table, _safe_detail(exc), job_writer)

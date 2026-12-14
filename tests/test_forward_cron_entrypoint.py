@@ -72,7 +72,7 @@ def test_yfinance_runs_before_fmp_with_original_args(env_project):
     assert result.returncode == 0, result.stderr
     lines = log.read_text().splitlines()
     assert lines[0].startswith("yfinance args=--forward-estimates --scope=all")
-    assert lines[1].startswith("fmp args=--mode weekly")
+    assert lines[2].startswith("fmp args=--mode weekly")
 
 
 def test_yfinance_failure_blocks_fmp_and_propagates(env_project):
@@ -129,12 +129,12 @@ def test_weekly_pipeline_runs_yfinance_fmp_then_verifier(env_project):
     lines = log.read_text().splitlines()
     assert [line.split()[0] for line in lines] == [
         "yfinance",
+        "splits",
         "fmp",
         "verify_pit",
-        "splits",
     ]
-    assert "--stage data" in lines[-2]
-    assert "--days 35" in lines[-1]
+    assert "--stage data" in lines[-1]
+    assert "--days 35" in lines[1]
     wrapper = (SCRIPT.parent / "cron_wrapper.sh").read_text()
     assert "market_db_writer" in wrapper
 

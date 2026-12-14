@@ -32,6 +32,15 @@ with sqlite3.connect(':memory:') as _reference:
 _reference.close()
 
 
+class PublishedBaseline(StoredBoard):
+    """Read-time marker only. Publication is separate from the immutable board hash."""
+
+
+def production_week(stored):
+    return (stored is not None and stored.meta.board_type == "weekly"
+            and (stored.meta.mode == "live" or isinstance(stored, PublishedBaseline)))
+
+
 class ProsperityStore:
     def __init__(self, db_path: Path, *, read_only: bool = True):
         self.read_only = read_only
@@ -120,7 +129,18 @@ class ProsperityStore:
     def get_board(self, key):
         check_key(key)
         with self._transaction():
-            return self._read(key)
+            board = self._read(key)
+            if (board and key.board_type == "weekly" and board.meta.mode == "replay"
+                    and self._receipt(self._board_id(key), board.meta.computed_at)):
+                return PublishedBaseline(**vars(board))
+            return board
+
+    def production_weeks(self, scheme_hash, code_version):
+        rows = self._conn.execute(
+            "SELECT as_of FROM board LEFT JOIN publication USING(board_id) "
+            "WHERE board_type='weekly' AND scheme_hash=? AND code_version=? "
+            "AND (mode='live' OR published_at IS NOT NULL) ORDER BY as_of", (scheme_hash, code_version))
+        return [BoardKey("weekly", r[0], scheme_hash, code_version) for r in rows]
 
     def list_boards(self, *, scheme_hash, code_version, board_type, through=None, mode=None):
         require(bool(scheme_hash) and bool(code_version), 'empty_version')

@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import pandas as pd
 
+from src.data.fiscal_repair import DATE_REMOVING_REPAIRS
 from src.data.fx_validation import validate_usd_per_unit
 from src.data.symbol_aliases import load_symbol_aliases, resolve_alias
 
@@ -2159,7 +2160,7 @@ class MarketStore:
                 if (data.get("fiscal_date") is None or data.get("eps_actual") is None
                         or data.get("revenue_actual") is None):
                     existing = conn.execute(
-                        "SELECT fiscal_date, match_method, eps_actual, revenue_actual "
+                        "SELECT fiscal_date, match_method, eps_actual, revenue_actual, last_updated "
                         "FROM fmp_earnings "
                         "WHERE symbol = ? AND announce_date = ?",
                         [sym, data["announce_date"]],
@@ -2168,6 +2169,9 @@ class MarketStore:
                         if data.get("fiscal_date") is None and existing["fiscal_date"] is not None:
                             data["fiscal_date"] = existing["fiscal_date"]
                             data["match_method"] = existing["match_method"]
+                        # An inherited EPS has not been refreshed onto a newer split basis.
+                        if data.get("eps_actual") is None and existing["eps_actual"] is not None:
+                            data["last_updated"] = existing["last_updated"]
                         for field in ("eps_actual", "revenue_actual"):
                             if data.get(field) is None and existing[field] is not None:
                                 data[field] = existing[field]
@@ -3734,11 +3738,7 @@ class MarketStore:
         "cashflow": "cash_flow_quarterly",
     }
 
-    _DATE_REMOVING_REPAIRS = (
-        "equivalent_fiscal_alias",
-        "reviewed_fiscal_repair",
-        "reviewed_monthly_row_removed",
-    )
+    _DATE_REMOVING_REPAIRS = DATE_REMOVING_REPAIRS
     _IDENTITY_UPDATE_REPAIR = "reviewed_identity_update"
 
     def record_vintage_in_conn(self, conn: sqlite3.Connection, symbol: str,

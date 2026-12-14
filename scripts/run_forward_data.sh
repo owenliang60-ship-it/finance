@@ -23,10 +23,10 @@ fi
 
 # 旧 yfinance 稳定基线先跑；失败则不进入 FMP 步骤，退出码原样上抛
 "$RUN_UPDATE_DATA" --forward-estimates --scope=all
+# Split history for prosperity/financial charts (was a side effect of index PE).
+"$PYTHON" scripts/refresh_stock_splits.py --days 35
 SNAPSHOT_DATE="$(date +%F)"
 "$PYTHON" scripts/update_fmp_forward.py --mode weekly --snapshot-date "$SNAPSHOT_DATE"
 # Preserve per-stock EPS/earnings and holdings snapshots used by other desks.
 "$PYTHON" scripts/verify_fmp_forward.py --stage data --run-kind weekly \
   --snapshot-date "$SNAPSHOT_DATE"
-# Split history for prosperity/financial charts (was a side effect of index PE).
-"$PYTHON" scripts/refresh_stock_splits.py --days 35

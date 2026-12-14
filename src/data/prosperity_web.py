@@ -13,7 +13,8 @@ from typing import List, Mapping, Optional, Sequence, Tuple
 
 from src.data.prosperity_pool import (LIQUIDITY_DAYS, LIQUIDITY_MIN_TOP_DAYS, LIQUIDITY_TOP, POOL_GRADES,
                                       POOL_SCHEME_ID, board_mismatch, criteria_payload, validate_prosperity_pool)
-from src.data.prosperity_storage import BoardKey, content_hash
+from src.data.prosperity_storage import content_hash
+from src.data.prosperity_store import production_week
 from terminal.prosperity.schemes import SCHEMES, scheme_hash
 
 WEB_SCHEMES = ('F2', 'F1', 'F1-rank', 'F1-exfin')   # table-of-contents column order (F0 omitted to stay under 12 MB)
@@ -31,7 +32,30 @@ REASON_TEXT = {
     'identity_unverified': '身份未核实', 'low_coverage': '因子覆盖不足', 'insufficient_quarters': '季数不足',
     'no_scorable_factor': '无可打分因子', 'universe_excluded': '方案排除',
 }
-RED_BADGES = {'pe_redflag', 'ntm_loss', 'net_margin_down', 'new_listing_gate', 'ntm_not_above_ttm'}
+QUALITY = {
+    'report_lag': '公告领先报表', 'report_review': '半年报待核', 'report_unknown': '公告待核',
+    'statement_unready': '采集未就绪', 'statement_alignment_conflict': '三表冲突',
+    'expense_shift': '费用分类待核', 'expense_unknown': '费用不可比',
+    'cost_zero': '本季成本为零',
+    'review_changed': '校准依据变化', 'calibrated': '已按披露校准', 'eps_split_unconfirmed': '拆股待核',
+}
+BADGE_TEXT.update(QUALITY)
+BADGE_TEXT.update(sec_mismatch='SEC偏差', sec_unverified='SEC待核')
+RED_BADGES = {'pe_redflag', 'ntm_loss', 'net_margin_down', 'new_listing_gate', 'ntm_not_above_ttm',
+              'report_lag', 'statement_unready', 'statement_alignment_conflict', 'expense_shift', 'review_changed', 'cost_zero', 'sec_mismatch'}
+
+
+def quality_badges(stock):
+    flags = list(stock.get('flags', ()))
+    if any('eps_split_unconfirmed' in q[3] for q in stock.get('archive', {}).get('eps_window', ())):
+        flags.append('eps_split_unconfirmed')
+    badges = tuple(k for k in QUALITY if k in flags)
+    if 'report_lag' in flags or 'report_review' in flags:
+        latest = next((f.split('=',1)[1] for f in flags if f.startswith('latest_actual=')), '?')
+        badges += (f"采用 {stock.get('current_fiscal') or '?'} · 公告季 {latest}",)
+    return badges
+
+
 _STATUS_ORDER = {'ranked': 0, 'observe': 1, 'excluded': 2}
 FRESHNESS_NOTE = '✓ 仅表示该期池文件与本榜匹配，未验证当前新鲜度。'
 
@@ -83,11 +107,18 @@ def _badges(row, labels, pit_basis) -> Tuple[str, ...]:
 
 
 def board_page(stored, *, pool_days: Optional[Mapping[str, int]] = None,
-               pool_note: Optional[str] = None) -> BoardPage:
+               pool_note: Optional[str] = None, reconcile=None) -> BoardPage:
     board, meta = stored.board, stored.meta
     pool_days = pool_days or {}
     stocks = {p['symbol']: p for p in stored.stocks}
     labels = {f.symbol: set(f.labels) for f in stored.factors}
+    def warnings(symbol):
+        if meta.board_type != "weekly":
+            return ()
+        status = (reconcile or {}).get(symbol, {}).get("status")
+        sec = ("sec_" + status,) if status in ("mismatch", "unverified") else ()
+        return quality_badges(stocks[symbol]) + sec
+
     ordered = sorted(board.rows, key=lambda r: (_STATUS_ORDER[r.status], r.rank or 0, r.symbol))
     # A replay board is approximate on every row: one header line instead of 70k badges (Boss 2026-11-03).
     # A mixed board keeps the per-row badge, so a single approximate row is never hidden.
@@ -96,7 +127,7 @@ def board_page(stored, *, pool_days: Optional[Mapping[str, int]] = None,
                         status=r.status, rank=r.rank, grade=r.grade, score=r.score,
                         observe_reason=r.observe_reason, family_scores=dict(r.family_scores),
                         badges=_badges(r, labels.get(r.symbol, set()),
-                                       None if everyone else stocks[r.symbol].get('pit_basis')),
+                                       None if everyone else stocks[r.symbol].get('pit_basis')) + warnings(r.symbol),
                         pool_days=pool_days.get(r.symbol))
                  for r in ordered)
     counts = {k: sum(r.status == k for r in rows) for k in _STATUS_ORDER}
@@ -124,7 +155,7 @@ def pool_binding(pool: Optional[dict], stored) -> Tuple[Mapping[str, int], str]:
     board, meta = stored.board, stored.meta
     checks = (
         ('board', board.scheme_id == POOL_SCHEME_ID and board.scheme_hash == scheme_hash(SCHEMES[POOL_SCHEME_ID])
-         and meta.board_type == 'weekly' and meta.mode == 'live'),
+         and production_week(stored)),
         ('as_of', pool['as_of'] == board.as_of),
         ('criteria', pool['criteria'] == criteria_payload()),
         ('code_version', pool['source']['code_version'] == board.code_version),
@@ -146,28 +177,20 @@ def pool_binding(pool: Optional[dict], stored) -> Tuple[Mapping[str, int], str]:
 
 
 def load_pages(store, *, code_version: str, pool: Optional[dict] = None,
-               pool_error: Optional[str] = None) -> List[BoardPage]:
-    """Per scheme: the latest live weekly board, then every quarter-end board, newest first.
-
-    A rebuilt chain also stores replay weekly boards; none of them is "latest" (review 2026-11-03),
-    so before the first live Saturday a scheme has no latest weekly section. Boards are read one at
-    a time and dropped once converted. A scheme with no board is skipped.
-    """
+               pool_error: Optional[str] = None, reconcile=None) -> List[BoardPage]:
+    """Latest live or published replay week and all quarter-end boards per scheme."""
     pages = []
     for sid in WEB_SCHEMES:
         h = scheme_hash(SCHEMES[sid])
-        # list_boards has no mode filter; same header-only query as scripts/prosperity_health.py
-        live = store._conn.execute("SELECT MAX(as_of) FROM board WHERE board_type='weekly' AND mode='live' "
-                                   'AND scheme_hash=? AND code_version=?', (h, code_version)).fetchone()[0]
-        weekly = [BoardKey('weekly', live, h, code_version)] if live else []
+        weekly = store.production_weeks(h, code_version)[-1:]
         finals = store.list_boards(scheme_hash=h, code_version=code_version, board_type='quarter_final')
         for key in weekly + list(finals[::-1]):
             stored = store.get_board(key)
             if sid == POOL_SCHEME_ID and key.board_type == 'weekly':
                 days, note = ({}, '未标入池：' + pool_error) if pool_error else pool_binding(pool, stored)
-                pages.append(board_page(stored, pool_days=days, pool_note=note))
+                pages.append(board_page(stored, pool_days=days, pool_note=note, reconcile=reconcile))
             else:
-                pages.append(board_page(stored))
+                pages.append(board_page(stored, reconcile=reconcile))
     return pages
 
 

@@ -405,7 +405,12 @@ def build_consensus(*, estimates: Sequence[Mapping], announced: Sequence[EpsQuar
     estimates = _eligible_estimates(estimates, cutoff) if forward_runs_available else []
     # One unit for every snapshot: the post-split basis of the latest stored split (P0-1)
     events = split_events(splits, last_close_date)
-    estimates, _, _ = on_latest_basis(estimates, events)
+    if events:
+        # A mixed annual snapshot must not discard independently usable quarters.
+        estimates = [row for period in ("Q", "FY")
+                     for row in on_latest_basis([r for r in estimates if r["period_type"] == period], events)[0]]
+    else:
+        estimates, _, _ = on_latest_basis(estimates, events)
     snap, reason = _current_snapshot(_weekly(estimates), as_of)
     stale = bool(snap and reason is None
                  and (_d(as_of) - _d(snap)).days >= SNAPSHOT_MAX_STALENESS_DAYS)

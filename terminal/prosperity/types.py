@@ -103,6 +103,7 @@ class SymbolHistory:
     # [(provider date, reviewed date, archived_at)] from reviewed_identity_update; strict replay renames
     # a vintage row of any statement only from archived_at on (review fix 1)
     renamed: List[Tuple[str, str, str]] = field(default_factory=list)
+    statement_failures: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

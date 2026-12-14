@@ -31,7 +31,6 @@ from backtest.research.prosperity_health import (PriceBook, apply_bh, board_view
 from backtest.research.prosperity_health_html import render  # noqa: E402
 from src.data.prosperity_backup import _sha, wal_bytes as _wal_bytes  # noqa: E402
 from src.data.market_store import MarketStore  # noqa: E402
-from src.data.prosperity_storage import BoardKey  # noqa: E402
 from src.data.prosperity_store import ProsperityStore  # noqa: E402
 from terminal.prosperity.schemes import SCHEMES, scheme_hash  # noqa: E402
 from terminal.prosperity.version import code_version  # noqa: E402
@@ -86,10 +85,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f'{sid}: no quarter_final board for code_version {version}', file=sys.stderr)
                 return 3
             boards[sid] = [board_view(store.get_board(k)) for k in keys]
-            live = store._conn.execute(                                  # header only: skip replay boards
-                "SELECT as_of FROM board WHERE board_type='weekly' AND mode='live' AND scheme_hash=? "
-                'AND code_version=? ORDER BY as_of', (h, version)).fetchall()
-            weekly[sid] = [board_view(store.get_board(BoardKey('weekly', r[0], h, version))) for r in live]
+            weekly[sid] = [board_view(store.get_board(k)) for k in store.production_weeks(h, version)]
 
     ref_sid = computed[0]
     ref_periods = [(v.quarter_label, v.as_of) for v in boards[ref_sid]]

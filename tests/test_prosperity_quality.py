@@ -459,3 +459,117 @@ def test_split_before_the_last_pre_boundary_release_cannot_explain_the_boundary(
     assert [i['boundary_fiscal'] for i in split_basis_audit(quarters, income, late)['issues']] == ['2024-12-31']
     old, income = _ratio_block(announce=False)                                    # legacy rows: no announce date
     assert [i['boundary_fiscal'] for i in split_basis_audit(old, income, early)['issues']] == ['2024-12-31']
+
+
+def test_clean_earnings_c1_merges_sndk_retracted_row_and_keeps_earliest_announce():
+    from src.data.prosperity_quality import clean_earnings_rows, resolve_eps_quarters
+    raw = [
+        {'fiscal_date': '2026-10-02', 'announce_date': '2026-10-29', 'eps_actual': 6.19,
+         'eps_estimated': 5.83, 'match_method': 'estimates_window', 'last_updated': '2026-12-12T04:02:26+00:00'},
+        {'fiscal_date': '2026-07-03', 'announce_date': '2026-08-13', 'eps_actual': 4.91,
+         'eps_estimated': 4.37, 'match_method': 'estimates_window', 'last_updated': '2026-12-12T04:02:26+00:00'},
+        {'fiscal_date': '2026-07-03', 'announce_date': '2026-08-05', 'eps_actual': 39.25,
+         'eps_estimated': 34.96, 'match_method': 'estimates_window', 'last_updated': '2026-11-14T04:03:34+00:00'},
+        {'fiscal_date': '2026-04-03', 'announce_date': '2026-04-30', 'eps_actual': 2.93,
+         'eps_estimated': 1.8279, 'match_method': 'estimates_window', 'last_updated': '2026-12-12T04:02:26+00:00'},
+    ]
+    snapshot = [dict(r) for r in raw]
+    cleaned, events = clean_earnings_rows(raw, ['2026-04-03', '2026-07-03', '2026-10-02'], as_of='2026-12-12')
+    assert raw == snapshot
+    assert len(events) == 1 and events[0]['rule'] == 'C1'
+    q = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned, '2026-12-12')['quarters']}['2026-07-03']
+    assert q['eps_actual'] == 4.91
+    assert q['announce_date'] == '2026-08-05'
+    assert q['issues'] == []
+    surviving = [r for r in cleaned if r['fiscal_date'] == '2026-07-03']
+    assert len(surviving) == 1 and surviving[0]['eps_estimated'] == 4.37
+
+
+def test_clean_earnings_c1_uses_null_actual_rows_for_batch_span_fer():
+    from src.data.prosperity_quality import clean_earnings_rows, resolve_eps_quarters
+    raw = [
+        {'fiscal_date': '2026-09-30', 'announce_date': '2026-10-27', 'eps_actual': 0.28,
+         'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:28:59+00:00'},
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-29', 'eps_actual': 0.883,
+         'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:28:59+00:00'},
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-28', 'eps_actual': 0.4415,
+         'match_method': 'estimates_window', 'last_updated': '2026-08-01T03:35:01+00:00'},
+        {'fiscal_date': None, 'announce_date': '2025-05-13', 'eps_actual': None,
+         'match_method': 'none', 'last_updated': '2026-12-12T03:28:59+00:00'},
+    ]
+    cleaned, events = clean_earnings_rows(raw, ['2025-03-31', '2025-06-30', '2026-09-30'], as_of='2026-12-12')
+    assert len(events) == 1 and events[0]['rule'] == 'C1'
+    q = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned, '2026-12-12')['quarters']}['2025-06-30']
+    assert q['eps_actual'] == 0.883 and q['announce_date'] == '2025-07-28' and q['issues'] == []
+    from terminal.prosperity.street_eps import announced_eps
+    assert announced_eps(raw, [], [], '2026-12-12')[0].eps_actual == 0.883
+
+
+def test_clean_earnings_c2_reassigns_bny_and_skips_occupied_target():
+    from src.data.prosperity_quality import clean_earnings_rows, resolve_eps_quarters
+    ts = '2026-12-12T03:13:11+00:00'
+    raw = [
+        {'fiscal_date': '2026-06-30', 'announce_date': '2026-07-15', 'eps_actual': 2.46, 'match_method': 'estimates_window', 'last_updated': ts},
+        {'fiscal_date': '2025-12-31', 'announce_date': '2026-04-16', 'eps_actual': 2.25, 'match_method': 'estimates_window', 'last_updated': ts},
+        {'fiscal_date': '2025-12-31', 'announce_date': '2026-01-13', 'eps_actual': 2.02, 'match_method': 'estimates_window', 'last_updated': ts},
+    ]
+    cleaned, events = clean_earnings_rows(raw, ['2025-12-31', '2026-03-31', '2026-06-30'], as_of='2026-12-12')
+    assert len(events) == 1 and events[0]['rule'] == 'C2' and events[0]['new_fiscal_date'] == '2026-03-31'
+    by_f = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned, '2026-12-12')['quarters']}
+    assert by_f['2025-12-31']['eps_actual'] == 2.02 and by_f['2026-03-31']['eps_actual'] == 2.25
+
+    # If 2026-03-31 is already occupied, C2 must NOT overwrite it
+    occupied_raw = raw + [{'fiscal_date': '2026-03-31', 'announce_date': '2026-04-10', 'eps_actual': 2.10,
+                           'match_method': 'estimates_window', 'last_updated': ts}]
+    cleaned2, events2 = clean_earnings_rows(occupied_raw, ['2025-12-31', '2026-03-31', '2026-06-30'], as_of='2026-12-12')
+    assert events2 == []
+    by_f2 = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned2, '2026-12-12')['quarters']}
+    assert 'eps_conflicting_quarter' in by_f2['2025-12-31']['issues']
+
+
+def test_clean_earnings_pit_blocks_mufg_future_leak():
+    from src.data.prosperity_quality import clean_earnings_rows, resolve_eps_quarters
+    raw = [
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-08-04', 'eps_actual': 0.32,
+         'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:47:32+00:00'},
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-07', 'eps_actual': 0.06784,
+         'match_method': 'estimates_window', 'last_updated': '2026-07-25T03:53:57+00:00'},
+        {'fiscal_date': '2025-03-31', 'announce_date': '2025-05-15', 'eps_actual': 0.06968,
+         'match_method': 'estimates_window', 'last_updated': '2026-12-12T03:47:32+00:00'},
+    ]
+    cleaned_early, events_early = clean_earnings_rows(raw, ['2025-03-31', '2025-06-30'], as_of='2025-07-15')
+    assert events_early == []
+    q_early = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned_early, '2025-07-15')['quarters']}['2025-06-30']
+    assert q_early['eps_actual'] == 0.06784
+
+    cleaned_late, events_late = clean_earnings_rows(raw, ['2025-03-31', '2025-06-30'], as_of='2026-12-12')
+    assert len(events_late) == 1
+    q_late = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned_late, '2026-12-12')['quarters']}['2025-06-30']
+    assert q_late['eps_actual'] == 0.32 and q_late['announce_date'] == '2025-07-07'
+
+
+def test_clean_earnings_deep_refresh_survives_next_week_normal_refresh_and_infy_keeps_conflict():
+    from src.data.prosperity_quality import clean_earnings_rows, resolve_eps_quarters
+    # Deep refresh on 12-12 covered 2024..2026; normal 8-row refresh on 12-19 only covers 2025-06..2026-11
+    raw = [
+        {'fiscal_date': '2026-09-30', 'announce_date': '2026-11-01', 'eps_actual': 2.0, 'match_method': 'estimates_window', 'last_updated': '2026-12-19T04:00:00+00:00'},
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-08-01', 'eps_actual': 1.5, 'match_method': 'estimates_window', 'last_updated': '2026-12-19T04:00:00+00:00'},
+        {'fiscal_date': '2024-09-30', 'announce_date': '2024-11-05', 'eps_actual': 1.2, 'match_method': 'estimates_window', 'last_updated': '2026-12-12T04:00:00+00:00'},
+        {'fiscal_date': '2024-09-30', 'announce_date': '2024-11-01', 'eps_actual': 9.9, 'match_method': 'estimates_window', 'last_updated': '2026-07-01T04:00:00+00:00'},
+        {'fiscal_date': '2024-03-31', 'announce_date': '2024-05-01', 'eps_actual': 1.0, 'match_method': 'estimates_window', 'last_updated': '2026-12-12T04:00:00+00:00'},
+    ]
+    cleaned, events = clean_earnings_rows(raw, ['2024-03-31', '2024-09-30', '2025-06-30', '2026-09-30'], as_of='2026-12-19')
+    assert len(events) == 1 and events[0]['rule'] == 'C1'
+    q = {x['fiscal_date']: x for x in resolve_eps_quarters(cleaned, '2026-12-19')['quarters']}['2024-09-30']
+    assert q['eps_actual'] == 1.2 and q['announce_date'] == '2024-11-01'
+
+    # INFY: both rows returned in the exact same refresh batch -> must stay conflicting
+    infy_ts = '2026-12-12T03:37:10+00:00'
+    infy = [
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-23', 'eps_actual': 0.19, 'match_method': 'estimates_window', 'last_updated': infy_ts},
+        {'fiscal_date': '2025-06-30', 'announce_date': '2025-07-01', 'eps_actual': 0.20, 'match_method': 'estimates_window', 'last_updated': infy_ts},
+    ]
+    cleaned_i, events_i = clean_earnings_rows(infy, ['2025-06-30'], as_of='2026-12-12')
+    assert events_i == []
+    qi = resolve_eps_quarters(cleaned_i, '2026-12-12')['quarters'][0]
+    assert 'eps_conflicting_quarter' in qi['issues'] and qi['eps_actual'] is None

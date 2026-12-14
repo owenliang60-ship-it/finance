@@ -30,7 +30,7 @@ from src.data.market_store import MarketStore  # noqa: E402
 from src.data.prosperity_pool import (POOL_SCHEME_ID, _day, build_pool,  # noqa: E402
                                       liquidity_top_days, validate_prosperity_pool)
 from src.data.prosperity_storage import BoardKey  # noqa: E402
-from src.data.prosperity_store import ProsperityStore  # noqa: E402
+from src.data.prosperity_store import ProsperityStore, production_week  # noqa: E402
 from terminal.prosperity.schemes import SCHEMES, scheme_hash  # noqa: E402
 
 
@@ -140,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stored = store.get_board(BoardKey(
                 'weekly', args.as_of, scheme_hash(SCHEMES[POOL_SCHEME_ID]), args.code_version,
             ))
-            if stored is None or stored.meta.mode != 'live':
+            if not production_week(stored):
                 raise ValueError('weekly_board_missing')
             market = MarketStore(db_path=args.market_db, read_only=True)
             try:

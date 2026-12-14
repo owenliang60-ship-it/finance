@@ -11,6 +11,7 @@ import pandas as pd
 
 from src.data.prosperity_quality import split_ratio_eligible
 from src.indicators.beta import compute_beta
+from terminal.prosperity.calibration import calibrate, quality_flags
 from terminal.prosperity.config import MCAP_MAX_STALENESS_DAYS, PIT_RANK, PRICE_MAX_STALENESS_DAYS
 from terminal.prosperity.consensus import build_consensus, unit_verified
 from terminal.prosperity.statements import build_quarters, visible_statements
@@ -98,10 +99,12 @@ def build_packet(history: SymbolHistory, as_of: str, *, mode: str, cutoff, membe
     # street EPS rescale, so a replay before a split sees estimates on the stored price unit (P0-1)
     last_close_date = history.closes[-1][0] if history.closes else None
     visible = visible_statements(history, as_of, mode, observed_at)
+    visible, changes = calibrate(history.symbol, visible, as_of)
     qb = build_quarters(visible, as_of)
+    stmt_fiscals = [q.fiscal_date for q in qb.quarters]
     announced = pair_statement_dates(announced_eps(history.earnings, history.income, history.splits, as_of,
-                                                   last_close_date),
-                                     [q.fiscal_date for q in qb.quarters])
+                                                   last_close_date, statement_dates=stmt_fiscals),
+                                     stmt_fiscals)
     window, eps_reason = aligned_eps_window(announced, qb.current_fiscal)
     estimates = [r for r in history.estimates if r["snapshot_date"][:10] <= as_of[:10]]
     currency = qb.quarters[-1].reported_currency if qb.quarters else None
@@ -122,7 +125,7 @@ def build_packet(history: SymbolHistory, as_of: str, *, mode: str, cutoff, membe
            # strict only when the pre-announcement consensus came from our own weekly snapshots
            "consensus": "live" if live else ("strict" if consensus.pre_announce.source == "local_snapshot"
                                              else "approximate")}
-    flags = list(qb.flags)
+    flags = list(qb.flags) + changes + quality_flags(history, visible, qb, as_of, cutoff)
     if consensus.forward_stale:
         flags.append("forward_stale")
     for flag, on in ((eps_reason, eps_reason is not None), ("unit_unverified", not unit_ok),
