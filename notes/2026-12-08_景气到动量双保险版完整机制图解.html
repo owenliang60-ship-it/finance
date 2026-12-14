@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>从景气到动量：双保险锁仓版完整运转机制图解</title>
+<style>
+  :root {
+    --bg: #FAF9F6;
+    --surface: #FFFFFF;
+    --surface-alt: #F3F1EC;
+    --ink: #1C1F24;
+    --ink-muted: #5C6470;
+    --border: #E6E2DA;
+    --border-strong: #C9C3B8;
+    --accent: #1D4ED8;
+    --accent-soft: #EFF6FF;
+    --ok: #15803D;
+    --ok-soft: #F0FDF4;
+    --warn: #B45309;
+    --warn-soft: #FFFBEB;
+    --risk: #B91C1C;
+    --risk-soft: #FEF2F2;
+    --r-sm: 6px;
+    --r-md: 12px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    line-height: 1.65;
+    padding: 28px 20px 64px;
+  }
+  .page { max-width: 1060px; margin: 0 auto; }
+  header { margin-bottom: 24px; }
+  .tag-line {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: var(--r-sm);
+    margin-bottom: 10px;
+  }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.01em; margin-bottom: 8px; }
+  .subtitle { font-size: 15px; color: var(--ink-muted); max-width: 72ch; }
+  .subtitle strong { color: var(--ink); }
+
+  figure.blueprint {
+    background: var(--surface);
+    background-image: radial-gradient(#DCD7CC 1px, transparent 1px);
+    background-size: 24px 24px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    padding: 20px 18px 14px;
+    margin-bottom: 28px;
+  }
+  figure.blueprint svg { width: 100%; height: auto; display: block; }
+  figcaption {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--ink-muted);
+    background: rgba(255,255,255,0.9);
+  }
+  figcaption strong { color: var(--ink); }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--surface);
+    margin-bottom: 32px;
+    overflow: hidden;
+  }
+  .kpi-cell {
+    padding: 16px 16px;
+    border-right: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-cell:last-child { border-right: none; }
+  .kpi-num { font-size: 21px; font-weight: 700; color: var(--ink); margin-bottom: 2px; }
+  .kpi-num.accent { color: var(--accent); }
+  .kpi-num.ok { color: var(--ok); }
+  .kpi-lbl { font-size: 12px; color: var(--ink-muted); }
+
+  h2 {
+    font-size: 19px;
+    font-weight: 700;
+    margin: 32px 0 12px;
+    color: var(--ink);
+  }
+  .section-lead { font-size: 14px; color: var(--ink-muted); margin-bottom: 14px; max-width: 70ch; }
+
+  .stepper-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .step-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    padding: 7px 13px;
+    border-radius: var(--r-sm);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .step-btn:hover { border-color: var(--accent); }
+  .step-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #FFFFFF;
+  }
+  .step-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    padding: 22px 24px;
+  }
+  .step-title { font-size: 17px; font-weight: 700; margin-bottom: 8px; color: var(--ink); }
+  .step-meta {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--surface-alt);
+    color: var(--ink-muted);
+    padding: 2px 8px;
+    border-radius: var(--r-sm);
+    margin-bottom: 14px;
+  }
+  .rule-list { padding-left: 20px; font-size: 14px; }
+  .rule-list li { margin-bottom: 8px; }
+  .formula-band {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: var(--surface-alt);
+    border-radius: var(--r-sm);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--ink);
+    overflow-x: auto;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    overflow: hidden;
+    font-size: 13.5px;
+  }
+  th, td {
+    padding: 10px 13px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+  }
+  th { background: var(--surface-alt); font-weight: 600; color: var(--ink-muted); font-size: 12.5px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  .replay-frame {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    padding: 20px 22px;
+  }
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .slider-row input[type=range] { flex: 1; accent-color: var(--accent); }
+  .date-pill {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    background: var(--accent-soft);
+    color: var(--accent);
+    padding: 4px 12px;
+    border-radius: var(--r-sm);
+    min-width: 118px;
+    text-align: center;
+  }
+  .lanes {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+  }
+  .lane {
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 12px 14px;
+  }
+  .lane-h { font-size: 12.5px; font-weight: 700; margin-bottom: 8px; }
+  .lane-h.new { color: var(--ok); }
+  .lane-h.lock { color: var(--accent); }
+  .lane-h.exit { color: var(--risk); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 28px; align-items: center; }
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+  }
+  .chip.new { background: var(--ok-soft); color: var(--ok); border: 1px solid #BBF7D0; }
+  .chip.lock { background: var(--accent-soft); color: var(--accent); border: 1px solid #BFDBFE; }
+  .chip.exit { background: var(--risk-soft); color: var(--risk); border: 1px solid #FECACA; text-decoration: line-through; }
+  .empty-note { font-size: 12.5px; color: var(--ink-muted); }
+
+  footer { margin-top: 36px; font-size: 12px; color: var(--ink-muted); text-align: center; }
+  @media (max-width: 820px) {
+    .kpi-strip { grid-template-columns: 1fr 1fr; }
+    .lanes { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="tag-line">PROSPERITY F2 → M16 DUAL-LATCH PIPELINE</div>
+    <h1>从景气到动量：双保险锁仓版完整运转机制</h1>
+    <p class="subtitle">
+      核心设计哲学只有一句话：<strong>用基本面景气筛出好公司，用“近 1 个月加速 + 季度涨日放量”抓起爆点进场，进场后只要“景气没掉池”且“14 周大趋势没跌破”就一直锁仓拿着（最多 10 只）。</strong>
+    </p>
+  </header>
+
+  <figure class="blueprint">
+    <svg viewBox="0 0 1000 470" role="img" aria-label="从景气打分到动量双保险锁仓的六步完整流程图">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+        </marker>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#1D4ED8"/>
+        </marker>
+        <marker id="arr-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#B91C1C"/>
+        </marker>
+      </defs>
+
+      <!-- Layer 1 Frame: Fundamental Prosperity -->
+      <rect x="16" y="16" width="968" height="148" rx="10" fill="#FFFFFF" fill-opacity="0.88" stroke="#94A3B8" stroke-dasharray="6 4"/>
+      <text x="32" y="38" font-family="monospace" font-size="12" font-weight="700" fill="#475569">第一层：基本面景气侧（每周六收盘后算分 · 季度财报尺子固定 + 每周分析师预期实时更新）</text>
+
+      <!-- Node 1 -->
+      <rect x="32" y="54" width="240" height="92" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+      <text x="46" y="76" font-size="13.5" font-weight="700" fill="#1C1F24">① 扩展美股底座（约 800 只）</text>
+      <text x="46" y="97" font-size="12" fill="#5C6470">· 至少 6 季财报、未超 175 天过期</text>
+      <text x="46" y="115" font-size="12" fill="#5C6470">· 身份已核验、指标权重覆盖 ≥ 50%</text>
+      <text x="46" y="133" font-size="11.5" font-family="monospace" fill="#1D4ED8">输出：可排名公司 N ≈ 800</text>
+
+      <line x1="272" y1="100" x2="348" y2="100" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+      <text x="310" y="91" text-anchor="middle" font-size="11.5" fill="#475569">10 因子排位</text>
+
+      <!-- Node 2 -->
+      <rect x="350" y="54" width="286" height="92" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+      <text x="364" y="76" font-size="13.5" font-weight="700" fill="#1C1F24">② 新版景气打分（F2：80/20）</text>
+      <text x="364" y="97" font-size="12" fill="#5C6470">· 80% 财报：加速 31% + 增长 27% + 质量 22%</text>
+      <text x="364" y="115" font-size="12" fill="#5C6470">· 20% 预期：预期上调 15% + 财报超预期 5%</text>
+      <text x="364" y="133" font-size="11.5" font-family="monospace" fill="#1D4ED8">排名标准化 → 0–100 分 ± 毛利趋势 10 分</text>
+
+      <line x1="636" y1="100" x2="712" y2="100" stroke="#1D4ED8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+      <text x="674" y="91" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1D4ED8">过 3 道硬门槛</text>
+
+      <!-- Node 3 -->
+      <rect x="714" y="54" width="252" height="92" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.8"/>
+      <text x="728" y="76" font-size="13.5" font-weight="700" fill="#1D4ED8">③ 景气精选池（平均 ~27 只）</text>
+      <text x="728" y="96" font-size="12" fill="#1C1F24">1. 总分排全市场前 20% 且 ≥ 50 分</text>
+      <text x="728" y="114" font-size="12" fill="#1C1F24">2. 净利率不降 / 未来预期>过去 / 新股达标</text>
+      <text x="728" y="132" font-size="12" fill="#1C1F24">3. 近 90 交易日 ≥ 31 天成交额进前 100</text>
+
+      <!-- Layer 2 Frame: Momentum Ignition & Dual Latch -->
+      <rect x="16" y="184" width="968" height="270" rx="10" fill="#FFFFFF" fill-opacity="0.92" stroke="#94A3B8" stroke-dasharray="6 4"/>
+      <text x="32" y="206" font-family="monospace" font-size="12" font-weight="700" fill="#475569">第二层：量价动量点火 + 双保险锁仓状态机（严进宽留 · 治好单窗口过拟合与频繁洗盘被甩下车）</text>
+
+      <!-- Node 4: 14w Trend Base -->
+      <rect x="32" y="224" width="250" height="110" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+      <text x="46" y="246" font-size="13.5" font-weight="700" fill="#1C1F24">④ 14 周活跃与大趋势台子</text>
+      <text x="46" y="267" font-size="12" fill="#5C6470">· 活跃度：近 70 交易日 ≥ 36 天成交额前百</text>
+      <text x="46" y="285" font-size="12" fill="#5C6470">· 大趋势：70 天涨幅>0、斜率>0、回撤≤30%</text>
+      <text x="46" y="303" font-size="12" fill="#5C6470">· 标准前排名额 = min(活跃/5, 趋势池/2)</text>
+      <text x="46" y="322" font-size="11.5" font-family="monospace" fill="#5C6470">每周前排名额通常 13–20 只</text>
+
+      <line x1="282" y1="279" x2="348" y2="279" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+      <text x="315" y="270" text-anchor="middle" font-size="11.5" fill="#475569">打分筛选</text>
+
+      <!-- Connector from Prosperity Pool down to Ignition & Latch -->
+      <path d="M 840 146 L 840 172 L 485 172 L 485 222" fill="none" stroke="#1D4ED8" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+      <text x="655" y="167" font-size="11.5" font-weight="600" fill="#1D4ED8">必须在当周景气精选池内</text>
+
+      <!-- Node 5: New Ignition -->
+      <rect x="350" y="224" width="272" height="110" rx="8" fill="#F0FDF4" stroke="#15803D" stroke-width="1.8"/>
+      <text x="364" y="246" font-size="13.5" font-weight="700" fill="#15803D">⑤ 新进点火（平均每周 0–2 只）</text>
+      <text x="364" y="267" font-size="12" fill="#1C1F24">同时满足 4 条才准新买：</text>
+      <text x="364" y="285" font-size="12" fill="#1C1F24">· 在③景气精选池 ∩ ④14 周大趋势池内</text>
+      <text x="364" y="303" font-size="12" fill="#1C1F24">· 70 天上涨日成交额中位数 ≥ 下跌日</text>
+      <text x="364" y="321" font-size="12" fill="#1C1F24">· 20/25/30 天三窗加速均分进当周前排名额</text>
+
+      <line x1="622" y1="279" x2="688" y2="279" stroke="#15803D" stroke-width="1.8" marker-end="url(#arr)"/>
+      <text x="655" y="270" text-anchor="middle" font-size="11.5" font-weight="600" fill="#15803D">并入持仓</text>
+
+      <!-- Node 6: Locked Holdings + Cap 10 -->
+      <rect x="690" y="224" width="276" height="122" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="2"/>
+      <text x="704" y="246" font-size="13.5" font-weight="700" fill="#1D4ED8">⑥ 双保险锁仓池（最多 10 只）</text>
+      <text x="704" y="267" font-size="12" fill="#1C1F24">· 老仓横盘掉出前排、成交滑出前百：继续拿</text>
+      <text x="704" y="285" font-size="12" fill="#1C1F24">· 合并「本周新进 ∪ 存活老仓」（均 6.7 只）</text>
+      <text x="704" y="303" font-size="12" fill="#1C1F24">· 若超 10 只：按当周加速分高低留前 10 只</text>
+      <text x="704" y="323" font-size="11.5" font-family="monospace" fill="#1D4ED8">周六定榜 → 周一晨报 0d 直接读取</text>
+
+      <!-- Self-loop for holding -->
+      <path d="M 740 346 L 740 384 L 656 384 L 656 310 L 688 310" fill="none" stroke="#1D4ED8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+      <text x="698" y="401" text-anchor="middle" font-size="11.5" fill="#1D4ED8">景气仍在 &amp; 14周趋势未破 → 下周继续锁仓</text>
+
+      <!-- Exit Branch: Dual Insurance Stop -->
+      <line x1="860" y1="346" x2="860" y2="390" stroke="#B91C1C" stroke-width="1.8" marker-end="url(#arr-red)"/>
+      <rect x="762" y="392" width="204" height="50" rx="6" fill="#FEF2F2" stroke="#B91C1C" stroke-width="1.4"/>
+      <text x="772" y="412" font-size="12" font-weight="700" fill="#B91C1C">双保险退出（触发任一立刻撤）</text>
+      <text x="772" y="430" font-size="11.5" fill="#7F1D1D">A. 掉出③景气池  或  B. 70天趋势破位</text>
+    </svg>
+    <figcaption>
+      <strong>图 1 · 全链路漏斗与锁仓状态机：</strong>每周从约 800 只美股筛出 ~27 只景气精选池，再用“短期加速 + 涨日放量”严选 0–2 只新进点火；进榜后交给“景气在池 + 14 周趋势完好”双保险锁仓护航，把真实单边周换手压到 17.4%。
+    </figcaption>
+  </figure>
+
+  <div class="kpi-strip">
+    <div class="kpi-cell">
+      <div class="kpi-num">~800 → ~27 只</div>
+      <div class="kpi-lbl">景气侧精选漏斗（前 20% + 排雷 + 流动性）</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-num ok">0–2 只 / 周</div>
+      <div class="kpi-lbl">每周新点火进场数量（严卡加速与放量）</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-num accent">6.7 只（封顶 10）</div>
+      <div class="kpi-lbl">平均每周总持仓（平均连拿约 9 周）</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-num">≤ 30.0%</div>
+      <div class="kpi-lbl">单股 70 天高点回撤硬上限（破位必撤）</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-num ok">+33.18% / 年</div>
+      <div class="kpi-lbl">Codex 纠偏后千一净年化（夏普 1.06）</div>
+    </div>
+  </div>
+
+  <h2>逐步拆解：点击查看每一关的精确门槛与计算公式</h2>
+  <p class="section-lead">没有任何黑箱机器学习或凑出来的魔法权重，每一步都是清晰可查的确定性规则。</p>
+
+  <div class="stepper-bar" id="stepBtns">
+    <button class="step-btn active" data-step="0">第 1 步：景气 F2 打分</button>
+    <button class="step-btn" data-step="1">第 2 步：景气精选池 3 门槛</button>
+    <button class="step-btn" data-step="2">第 3 步：14 周趋势台子与切点</button>
+    <button class="step-btn" data-step="3">第 4 步：新进点火 4 条件</button>
+    <button class="step-btn" data-step="4">第 5 步：双保险锁仓与 10 只封顶</button>
+    <button class="step-btn" data-step="5">第 6 步：周六出榜与周一晨报交付</button>
+  </div>
+
+  <div class="step-panel" id="stepPanel"></div>
+
+  <h2>真实历史周回放：看“新进点火”与“锁仓持有”每周怎么轮转</h2>
+  <p class="section-lead">拖动滑块查看最近 12 周（2026-09-19 至 2026-12-05）真实跑出来的名单变化。注意看：很多周新进为 0 只，系统安静锁仓持有老龙头，完全不瞎折腾。</p>
+
+  <div class="replay-frame">
+    <div class="slider-row">
+      <span style="font-size:13px;color:var(--ink-muted);">周六出榜日：</span>
+      <input type="range" id="wkSlider" min="0" max="11" value="11">
+      <span class="date-pill" id="wkDate">2026-12-05</span>
+    </div>
+    <div class="lanes">
+      <div class="lane">
+        <div class="lane-h new">本周新进点火（刚突破 + 涨日放量）</div>
+        <div class="chips" id="laneNew"></div>
+      </div>
+      <div class="lane">
+        <div class="lane-h lock">趋势锁仓续持（景气仍在 &amp; 14 周趋势完好）</div>
+        <div class="chips" id="laneLock"></div>
+      </div>
+      <div class="lane">
+        <div class="lane-h exit">本周退出（景气掉池 / 14 周破位 / 超 10 只腾位）</div>
+        <div class="chips" id="laneExit"></div>
+      </div>
+    </div>
+  </div>
+
+  <h2>退出归因账本：过去 270 周老仓都是因为什么原因卖出的？</h2>
+  <p class="section-lead">270 周共发生 201 次老仓退出，三条退出通道分工非常清楚：</p>
+  <table>
+    <thead>
+      <tr>
+        <th>退出通道</th>
+        <th>具体触发条件</th>
+        <th class="num">270 周触发次数</th>
+        <th class="num">占比</th>
+        <th>解决了什么实战问题</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>保险一：基本面掉出景气池</strong></td>
+        <td>最新财报减速、净利率同比转跌、华尔街下调预期、或排跌出前 20%</td>
+        <td class="num">79 次</td>
+        <td class="num">39.3%</td>
+        <td>业绩逻辑变坏时果断离场，不等股价跌透</td>
+      </tr>
+      <tr>
+        <td><strong>保险二：14 周价格趋势破位</strong></td>
+        <td>过去 70 交易日累计转跌（≤0）、对数斜率≤0、或距 70 天高点跌超 30%</td>
+        <td class="num">67 次</td>
+        <td class="num">33.3%</td>
+        <td>季报滞后两三个月时，替基本面兜底止损，绝不死扛腰斩股</td>
+      </tr>
+      <tr>
+        <td><strong>容量栓：超 10 只上限优胜劣汰</strong></td>
+        <td>当周「新进 + 老仓」超过 10 只，按当周加速分淘汰排第 11 名及以后的票</td>
+        <td class="num">55 次（33 周）</td>
+        <td class="num">27.4%</td>
+        <td>牛市全面开花时把资金集中给最强的 10 只，腾出仓位给新起爆龙头</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <footer>Finance 未来资本 · 景气 M16 动量双保险锁仓机制说明书 · 2026-12-08</footer>
+</div>
+
+<script>
+const STEPS = [
+  {
+    title: "第 1 步：景气度 F2 打分（80% 硬财报 + 20% 华尔街最新预期）",
+    meta: "范围：约 800 只财报合格美股 · 频率：季度末锁尺子 + 每周六重算预期",
+    bullets: [
+      "<strong>业绩加速族（31.1%）</strong>：营收同比加速（19.56%）、每股收益同比加速（11.56%）——抓基本面拐点。",
+      "<strong>增长强度族（26.7%）</strong>：盈利超历史波动幅度 SUE（13.33%）、当季营收同比增速（8.89%）、连续 4 季增长（4.44%）。",
+      "<strong>盈利质量族（22.2%）</strong>：毛利率同比变化（10.67%）、自由现金流利润率同比变化（8.89%）、毛利率绝对水平（2.67%）。银行、保险、房产信托与公用事业自动豁免毛利类指标，按其余指标自动重算权重。",
+      "<strong>分析师预期族（20.0%，每周实时更新）</strong>：近 4 周与 13 周华尔街一致盈利预期上调幅度（<strong>15.0%</strong>）+ 最新季报超预期幅度（5.0%），解决纯看季报慢半拍的问题。",
+      "<strong>打分合成</strong>：每个指标按全市场名次转成标准分（不怕单家极端暴增扭曲尺度），加权映射到 0–100 分，再按毛利率斜率分位加减 -10 至 +10 分。"
+    ],
+    formula: "景气总分 = 基础排名合成得分(0~100) + 毛利率斜率奖惩(-10 ~ +10)"
+  },
+  {
+    title: "第 2 步：三道硬门槛筛出「景气精选池」（~800 只 → 平均 27 只）",
+    meta: "输出文件：prosperity_pool.json · 三关必须同时通过",
+    bullets: [
+      "<strong>门槛 1（前五分之一优等生）</strong>：当周景气排名必须进入全市场前 20%（例如 800 只里排前 160 名），且景气总分 ≥ 50 分。",
+      "<strong>门槛 2（三道基本面排雷红线，撞任一条直接出局）</strong>：① 成熟公司当季净利率同比不能下滑；② 分析师预测的未来 12 个月每股收益必须高于过去 12 个月（无预期数据时仅标提示不误杀）；③ 上市未满 2 年的新股必须同时满足「营收增速≥75% + 毛利率≥40% + 总分≥70」。",
+      "<strong>门槛 3（大资金真流动性）</strong>：过去 90 个美股交易日里，至少有 <strong>31 天</strong>单日成交额（收盘价 × 成交量）排进全底座前 100 名。"
+    ],
+    formula: "景气精选池 = 景气前 20% ∩ 零排雷降级(STRICT/FULL) ∩ (90天内进成交额前百天数 ≥ 31)"
+  },
+  {
+    title: "第 3 步：在全底座上搭好「14 周大趋势台子」并算出前排名额",
+    meta: "窗口：过去 70 个交易日（14 周）· 价格严格按截止当周已登记拆股复权",
+    bullets: [
+      "<strong>先筛 14 周活跃大票（U70）</strong>：过去 70 个交易日里，超过一半天数（<strong>≥ 36 天</strong>）单日成交额排进全底座前 100 名（每周约 95–105 只）。",
+      "<strong>再筛 14 周大趋势向上（E70）</strong>：在活跃大票里，必须同时满足：① 70 天累计涨幅 > 0；② 70 天对数收盘价线性回归斜率 > 0；③ 当前收盘价距过去 70 天最高收盘价的回撤 ≤ 30%（且 70 天无缺失成交额或未决拆股跳空）。",
+      "<strong>算出当周标准前排名额（切点）</strong>：取「活跃大票数的 1/5（向上取整）」和「大趋势向上票数的 1/2（向上取整）」中的较小值——牛市约 18–20 个名额，熊市大趋势票少时自动收紧到几个名额甚至 0 个。"
+    ],
+    formula: "当周标准前排名额 cut = min( ceil(|U70| / 5), ceil(|E70| / 2) )"
+  },
+  {
+    title: "第 4 步：新进点火（同时卡「近 1 月加速」与「季度涨日放量」）",
+    meta: "角色：进攻选买点 · 平均每周只新进 0–2 只",
+    bullets: [
+      "<strong>条件 1 &amp; 2</strong>：股票当周既在「景气精选池」里，也在「14 周活跃大趋势池（E70）」里。",
+      "<strong>条件 3（吸收旧版 UDV 精华：涨日真放量）</strong>：过去 70 个交易日里，所有上涨日成交额的中位数 <strong>≥</strong> 所有下跌日成交额的中位数（即 <code>UDV ≥ 1.0</code>，确保主力资金是涨时抢筹、跌时惜售）。",
+      "<strong>条件 4（吸收路线 B 精华：三窗短期加速进前排）</strong>：对最近 <strong>20、25、30 个交易日</strong>分别算加权加速分（越近权重越高，从 1.0 线性升到 2.0；用年化斜率除以波动率开方再乘拟合优度 R²，波动率最低按 10% 保底）。把三个窗口各自在 E70 池内的百分位排名取算术平均，<strong>排进第 3 步算出的当周标准前排名额（cut）以内</strong>。"
+    ],
+    formula: "单窗加速分 M2(w) = [ 252 × 加权对数斜率(w) / sqrt(max(年化波动率, 0.10)) ] × 加权R²(w) ；三窗均分 = mean(RankPct_20, RankPct_25, RankPct_30)"
+  },
+  {
+    title: "第 5 步：老仓双保险锁仓 + 最多 10 只封顶优胜劣汰",
+    meta: "角色：持仓护航与风控 · 换手从 30%~44% 降到 17.4%",
+    bullets: [
+      "<strong>为什么能拿住主升浪</strong>：上周已持有的股票，只要本周<strong>仍在景气精选池内</strong>，且<strong>过去 70 天价格趋势仍满足「涨幅>0、斜率>0、回撤≤30%」</strong>，就算短期横盘掉出了 20/25/30 天加速前排，或者某几天成交额掉到第 105 名，<strong>一律继续锁仓持有</strong>！",
+      "<strong>双保险退出（撞任一红线立刻清出）</strong>：① 基本面或流动性掉出当周景气精选池；② 70 天价格累计转跌、斜率转负、从 70 天高点跌超 30% 或出现未决异常价格。",
+      "<strong>最多 10 只封顶</strong>：把「本周新进点火」与「本周留存老仓」取并集。如果超过 10 只，优先保留仍在 E70 活跃趋势池内且当周三窗加速均分更高的前 10 只（已滑出前百活跃池的老仓排在后面优先腾位）。"
+    ],
+    formula: "本周最终持仓 = Top10_by_M2Ens( 本周新进点火 ∪ { 上周老仓 | 仍在景气精选池 且 70天价格趋势未破 } )"
+  },
+  {
+    title: "第 6 步：周六出榜与周一至周五晨报联动（防丢仓工程契约）",
+    meta: "零外部脆弱状态表 · 严格可重放与故障显式拦截",
+    bullets: [
+      "<strong>周六统一产出唯一真名单</strong>：周六跑完新版景气池后，动量模块从固定历史空仓起点（或已校验同版本的上周产物）按截止当周的行情与拆股记录重放出最终名单，分成<code>本周新进</code>与<code>锁仓续持</code>两栏写入周六交付文件。",
+      "<strong>晨报 0d 直接读取</strong>：周一至周五晨报直接读取周六那份最终名单并校验它绑定的确实是当周 F2 景气池成员（不再由晨报自己拿“本周前排 ∩ 景气池”现算，避免漏掉锁仓老仓）。",
+      "<strong>缺数据宁停勿猜</strong>：如果某周价格延迟超 3 天、覆盖率不足 90% 或中间缺周无法重建锁仓链，直接显式标记“本周动量榜不可用”，绝不静默清空老仓或退回旧数据。"
+    ],
+    formula: "周六交付 JSON（含 new_picks + locked_picks + 绑定 F2 池指纹） ──只读校验──▶ 周一至周五晨报 0d 原样展示"
+  }
+];
+
+const LOG12 = [
+  { d: "2026-09-19", n: ["HOOD", "SNOW"], l: ["AAPL", "CVX", "JPM", "PLTR", "WFC"], prev: ["AAPL", "CVX", "JPM", "PLTR", "WFC"] },
+  { d: "2026-09-26", n: ["NVDA"], l: ["AAPL", "CVX", "HOOD", "JPM", "PLTR", "SNOW"], prev: ["AAPL", "CVX", "HOOD", "JPM", "PLTR", "SNOW", "WFC"] },
+  { d: "2026-10-03", n: ["MU"], l: ["AAPL", "CVX", "HOOD", "NVDA", "PLTR", "SNOW"], prev: ["AAPL", "CVX", "HOOD", "JPM", "NVDA", "PLTR", "SNOW"] },
+  { d: "2026-10-10", n: ["MRVL"], l: ["AAPL", "CVX", "HOOD", "NVDA", "PLTR"], prev: ["AAPL", "CVX", "HOOD", "MU", "NVDA", "PLTR", "SNOW"] },
+  { d: "2026-10-17", n: [], l: ["AAPL", "CVX", "NVDA", "PLTR"], prev: ["AAPL", "CVX", "HOOD", "MRVL", "NVDA", "PLTR"] },
+  { d: "2026-10-24", n: ["AMGN"], l: ["AAPL", "CVX", "NVDA", "PLTR"], prev: ["AAPL", "CVX", "NVDA", "PLTR"] },
+  { d: "2026-10-31", n: [], l: ["AAPL", "AMGN", "CVX", "PLTR"], prev: ["AAPL", "AMGN", "CVX", "NVDA", "PLTR"] },
+  { d: "2026-11-07", n: ["ABBV", "MRNA"], l: ["AMGN", "CVX", "PLTR"], prev: ["AAPL", "AMGN", "CVX", "PLTR"] },
+  { d: "2026-11-14", n: [], l: ["ABBV", "AMGN", "CVX", "MRNA", "PLTR"], prev: ["ABBV", "AMGN", "CVX", "MRNA", "PLTR"] },
+  { d: "2026-11-21", n: ["APP"], l: ["ABBV", "AMGN", "CVX", "MRNA"], prev: ["ABBV", "AMGN", "CVX", "MRNA", "PLTR"] },
+  { d: "2026-11-28", n: [], l: ["ABBV", "AMGN", "APP", "CVX", "MRNA"], prev: ["ABBV", "AMGN", "APP", "CVX", "MRNA"] },
+  { d: "2026-12-05", n: [], l: ["ABBV", "AMGN", "APP", "CVX", "MRNA"], prev: ["ABBV", "AMGN", "APP", "CVX", "MRNA"] }
+];
+
+function renderStep(idx) {
+  const s = STEPS[idx];
+  document.querySelectorAll(".step-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+  document.getElementById("stepPanel").innerHTML = `
+    <div class="step-title">${s.title}</div>
+    <div class="step-meta">${s.meta}</div>
+    <ul class="rule-list">${s.bullets.map(x => `<li>${x}</li>`).join("")}</ul>
+    <div class="formula-band">${s.formula}</div>
+  `;
+}
+
+function renderWeek(idx) {
+  const w = LOG12[idx];
+  document.getElementById("wkDate").textContent = w.d;
+  const currSet = new Set([...w.n, ...w.l]);
+  const exits = w.prev.filter(x => !currSet.has(x));
+  document.getElementById("laneNew").innerHTML = w.n.length
+    ? w.n.map(s => `<span class="chip new">${s}</span>`).join("")
+    : `<span class="empty-note">本周无新突破（0 只）</span>`;
+  document.getElementById("laneLock").innerHTML = w.l.length
+    ? w.l.map(s => `<span class="chip lock">${s}</span>`).join("")
+    : `<span class="empty-note">无</span>`;
+  document.getElementById("laneExit").innerHTML = exits.length
+    ? exits.map(s => `<span class="chip exit">${s}</span>`).join("")
+    : `<span class="empty-note">本周零退出（全员续持）</span>`;
+}
+
+document.getElementById("stepBtns").addEventListener("click", e => {
+  const btn = e.target.closest(".step-btn");
+  if (btn) renderStep(Number(btn.dataset.step));
+});
+document.getElementById("wkSlider").addEventListener("input", e => renderWeek(Number(e.target.value)));
+
+renderStep(0);
+renderWeek(11);
+</script>
+</body>
+</html>

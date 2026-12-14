@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>景气动量新路线：相比旧版优化幅度与 Codex 终审报告</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #FAF9F6;
+    color: #1C1F24;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.65;
+    padding: 32px 20px 56px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  .header {
+    background: #FFFFFF;
+    border: 1px solid #E5E2DC;
+    border-radius: 14px;
+    padding: 26px 28px;
+    margin-bottom: 20px;
+    box-shadow: 0 2px 8px rgba(28,31,36,0.03);
+  }
+  .eyebrow {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 600;
+    color: #1E5EFF;
+    background: #EEF3FF;
+    padding: 3px 10px;
+    border-radius: 999px;
+    margin-bottom: 10px;
+  }
+  h1 { font-size: 24px; font-weight: 700; color: #111317; margin-bottom: 10px; }
+  .lead { font-size: 15px; color: #3D434D; }
+  .lead strong { color: #111317; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+  .kpi {
+    background: #FFFFFF;
+    border: 1px solid #E5E2DC;
+    border-radius: 12px;
+    padding: 18px 18px;
+  }
+  .kpi-label { font-size: 12px; color: #68707C; margin-bottom: 6px; }
+  .kpi-val { font-size: 24px; font-weight: 700; color: #0F7B49; margin-bottom: 4px; }
+  .kpi-sub { font-size: 12px; color: #525863; }
+  .card {
+    background: #FFFFFF;
+    border: 1px solid #E5E2DC;
+    border-radius: 14px;
+    padding: 24px 26px;
+    margin-bottom: 20px;
+  }
+  h2 {
+    font-size: 18px;
+    font-weight: 700;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #EFECE6;
+    color: #111317;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  th, td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid #EFECE6;
+    vertical-align: middle;
+  }
+  th { background: #F5F3EE; font-weight: 600; color: #3D434D; font-size: 13px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.win { background: #F2FBF6; font-weight: 600; }
+  tr.alt { background: #F6F8FF; }
+  .tag-good {
+    display: inline-block; padding: 2px 8px; border-radius: 6px;
+    background: #E6F6EE; color: #0F7B49; font-size: 12px; font-weight: 600;
+  }
+  .tag-warn {
+    display: inline-block; padding: 2px 8px; border-radius: 6px;
+    background: #FFF4E5; color: #B25E09; font-size: 12px; font-weight: 600;
+  }
+  .tag-bad {
+    display: inline-block; padding: 2px 8px; border-radius: 6px;
+    background: #FDECEC; color: #C02626; font-size: 12px; font-weight: 600;
+  }
+  .bar-group { margin: 12px 0 4px; }
+  .bar-row { display: grid; grid-template-columns: 185px 1fr 78px; align-items: center; gap: 12px; margin-bottom: 10px; font-size: 13px; }
+  .bar-track { background: #F0EDE7; height: 18px; border-radius: 9px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 9px; }
+  .list { padding-left: 18px; font-size: 14px; color: #2D323A; }
+  .list li { margin-bottom: 9px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 10px; }
+  .box { border: 1px solid #E5E2DC; border-radius: 10px; padding: 16px; background: #FCFBF9; }
+  .box h3 { font-size: 15px; margin-bottom: 8px; color: #111317; }
+  .foot { font-size: 12px; color: #78808C; text-align: center; margin-top: 12px; }
+  @media (max-width: 760px) {
+    .kpi-grid, .two-col { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 130px 1fr 68px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="eyebrow">OWE-47 · Codex (gpt-6.2-astra) 逐周重放终审后的净口径</div>
+    <h1>新锁仓路线 vs 现网旧规则 (UDV) vs 原版路线 B</h1>
+    <p class="lead">
+      考场完全统一：2021-09 至 2026-11 共 <strong>270 周</strong>同一份新版景气池（平均每周 27 只；景气池全买等权净年化 <code>+10.07%</code>，景气池内满足 14 周上涨趋势的票全买等权净年化 <code>+20.75%</code>）。Codex 已把拆股时点、持仓涨跌权重漂移和现网同分排序全部纠偏对齐。
+    </p>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">相比现网旧规则 (UDV) 净年化提升</div>
+      <div class="kpi-val">+4.95% / 年</div>
+      <div class="kpi-sub">28.23% → 33.18%（单边千一摩擦）</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">相比原版路线 B 净年化提升</div>
+      <div class="kpi-val">+10.85% / 年</div>
+      <div class="kpi-sub">22.33% → 33.18%（高摩擦下多赚 15.4%）</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">真实单边周换手下降</div>
+      <div class="kpi-val">降 42% ~ 60%</div>
+      <div class="kpi-sub">新路线 17.4% vs 现网 29.8% / 路线B 43.9%</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Codex 终审致命 Bug 数</div>
+      <div class="kpi-val" style="color:#1E5EFF;">0 个 P0</div>
+      <div class="kpi-sub">修完 1 处拆股偷看 5 天后仅差 0.17%/年</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>一、先把测试规则讲明白（大白话对照）</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>路线名称</th>
+          <th>怎么挑股票进场</th>
+          <th>进场后怎么拿、什么时候卖</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>现网旧规则 (UDV)</strong></td>
+          <td>看过去 14 周总涨幅、走势平稳度和“涨日放量比”综合打分排前排</td>
+          <td><strong>每周重排</strong>：掉出当周前排立刻换掉</td>
+        </tr>
+        <tr>
+          <td><strong>原版路线 B</strong></td>
+          <td>只看最近 1 个月（20 天）谁在突然加速上涨，不看涨日放量</td>
+          <td><strong>每周重排</strong>：稍微横盘几天就掉榜卖出，频繁进出</td>
+        </tr>
+        <tr class="win">
+          <td><strong>新锁仓路线（双保险版）</strong></td>
+          <td>看最近 1 个月（20/25/30 天平均）加速上涨 + 季度涨日比跌日更放量</td>
+          <td><strong>锁仓持有（最多 10 只）</strong>：横盘不卖；直到<strong>掉出景气池</strong>或<strong>跌破 14 周大趋势</strong>才卖</td>
+        </tr>
+        <tr class="alt">
+          <td><strong>Codex 极简变体（纯景气锁仓）</strong></td>
+          <td>进场条件与上面完全一样</td>
+          <td><strong>只看景气锁仓（最多 10 只）</strong>：不设 14 周价格止损，只要还在景气池且没被前 10 名挤出就一直拿</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>二、核心指标硬碰硬（Codex 修正全部误差后的终审账本）</h2>
+    <div class="bar-group">
+      <div class="bar-row">
+        <div>现网旧规则 (UDV)</div>
+        <div class="bar-track"><div class="bar-fill" style="width:72%;background:#8C95A4;"></div></div>
+        <div style="text-align:right;font-weight:600;">+28.23%</div>
+      </div>
+      <div class="bar-row">
+        <div>原版路线 B（不锁仓）</div>
+        <div class="bar-track"><div class="bar-fill" style="width:57%;background:#D97706;"></div></div>
+        <div style="text-align:right;font-weight:600;">+22.33%</div>
+      </div>
+      <div class="bar-row">
+        <div><strong>新锁仓路线（双保险版）</strong></div>
+        <div class="bar-track"><div class="bar-fill" style="width:85%;background:#0F7B49;"></div></div>
+        <div style="text-align:right;font-weight:700;color:#0F7B49;">+33.18%</div>
+      </div>
+      <div class="bar-row">
+        <div>Codex 极简版（纯景气锁10只）</div>
+        <div class="bar-track"><div class="bar-fill" style="width:88%;background:#1E5EFF;"></div></div>
+        <div style="text-align:right;font-weight:700;color:#1E5EFF;">+34.24%</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>对比维度</th>
+          <th class="num">现网旧规则 (UDV)</th>
+          <th class="num">原版路线 B</th>
+          <th class="num">新锁仓路线（双保险）</th>
+          <th class="num">Codex 极简版（纯景气锁10只）</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>扣千一手续费净年化</td>
+          <td class="num">+28.23%</td>
+          <td class="num">+22.33%</td>
+          <td class="num"><span class="tag-good">+33.18%</span></td>
+          <td class="num"><span class="tag-good">+34.24%</span></td>
+        </tr>
+        <tr>
+          <td>扣千分之 2.5 高摩擦净年化</td>
+          <td class="num">+22.38%</td>
+          <td class="num">+14.23%</td>
+          <td class="num"><strong>+29.63%</strong></td>
+          <td class="num"><strong>+31.7%</strong></td>
+        </tr>
+        <tr>
+          <td>夏普比率（收益风险性价比）</td>
+          <td class="num">0.89</td>
+          <td class="num">0.80</td>
+          <td class="num"><strong>1.06</strong></td>
+          <td class="num"><strong>1.08</strong></td>
+        </tr>
+        <tr>
+          <td>组合最大回撤</td>
+          <td class="num">32.70%</td>
+          <td class="num">33.97%</td>
+          <td class="num">31.47%</td>
+          <td class="num"><strong>27.49%</strong></td>
+        </tr>
+        <tr>
+          <td>曾死扛过的最深单股回撤</td>
+          <td class="num">≤ 30.0%</td>
+          <td class="num">≤ 30.0%</td>
+          <td class="num"><span class="tag-good">≤ 30.0% (硬止损)</span></td>
+          <td class="num"><span class="tag-bad">57.0% (APP 腰斩死扛)</span></td>
+        </tr>
+        <tr>
+          <td>真实单边周换手（含仓位漂移）</td>
+          <td class="num">29.81%</td>
+          <td class="num">43.85%</td>
+          <td class="num"><strong>17.37%</strong></td>
+          <td class="num"><strong>12.02%</strong></td>
+        </tr>
+        <tr>
+          <td>窗口微调（60~85 天）最低净年化</td>
+          <td class="num"><span class="tag-bad">+15.48% (大跌)</span></td>
+          <td class="num"><span class="tag-bad">+13.23% (大跌)</span></td>
+          <td class="num"><span class="tag-good">+23.96% (全段稳)</span></td>
+          <td class="num"><span class="tag-good">+29.08% (全段稳)</span></td>
+        </tr>
+        <tr>
+          <td>高摩擦前半段（2021~2024中）超额</td>
+          <td class="num"><span class="tag-bad">-0.35% (转负)</span></td>
+          <td class="num">+0.89%</td>
+          <td class="num"><span class="tag-good">+7.59%</span></td>
+          <td class="num"><span class="tag-good">正超额</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>三、Codex 逐行查出了什么 Bug？（全部量化到小数点后两位）</h2>
+    <ul class="list">
+      <li><strong>致命错账（P0）：0 个。</strong>Codex 从只读数据库独立重建了全部 21 次季度冻结和 275 周景气池，与我们跑出的池子<strong>逐周零差异</strong>；全部 1,796 个持仓票周<strong>零缺失收益、零退市漏算</strong>。</li>
+      <li><strong>唯一一处轻微偷看未来（P1，影响仅 <code>-0.06%/年</code>）：</strong>2026-08-29 那周，`APH` 刚拆股但数据商晚了 5 天（09-03）才登记记录。旧回测一次性加载全表拆股，替 08-29 解开了拆股嫌疑；按当周真实时点截断后，新路线净年化从 <code>33.35%</code> 微调为 <strong><code>33.18%</code></strong>，结论与排序毫发无损。</li>
+      <li><strong>手续费与换手统计口径纠偏（P2，影响 <code>-0.11%/年</code>）：</strong>旧脚本按“每周新进几个名字”报换手（11.9%），且没算一周内个股涨跌带来的等权再平衡摩擦。全部按真实成交金额重算后，真实单边周换手为 <strong><code>17.37%</code></strong>，净年化再微调 <code>-0.11%</code>（已计入上方 <code>33.18%</code>）。</li>
+      <li><strong>随机抽签对照微瑕（P2，候选净值影响 <code>0.00%</code>）：</strong>删掉随机对照里两行多写的名额预压代码后，新路线在 1000 次随机抽签里的排位从前 <code>7.0%</code> 微调为<strong>前 <code>7.6%</code></strong>（只打乱动量排名、保留放量与锁仓时排在<strong>前 <code>0.6%</code></strong>）。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>四、转入现网代码前必须防住的 3 个真工程坑（Codex 落地清单）</h2>
+    <div class="two-col">
+      <div class="box">
+        <h3>1. 不能让周六和周一晨报各自现算交集</h3>
+        <p style="font-size:13px;color:#3D434D;">现网是周六发完动量榜，周一晨报自己拿“本周前排 ∩ 景气池”。但锁仓路线有 <strong>836 个持仓票周</strong>已不在当周短期前排里——必须由周六统一生成一份“最终含锁仓名单（标清本周新进 / 锁仓续持）”，晨报直接读它。</p>
+      </div>
+      <div class="box">
+        <h3>2. 不建新状态表，靠历史周池确定性重放</h3>
+        <p style="font-size:13px;color:#3D434D;">不要新建容易坏的本地持仓缓存文件。每次出榜直接从数据库已存的固定起点（或已校验同版本上周产物）按截止当周的价格与拆股记录重放；中间若缺周且无法重建，直接报错停发（宁可显示不可用，绝不静默漏掉老仓）。</p>
+      </div>
+    </div>
+    <div class="box" style="margin-top:14px;">
+      <h3>3. 必须强绑定“新版景气池方案 + 当周实际池成员”</h3>
+      <p style="font-size:13px;color:#3D434D;">旧景气池（F1）与新景气池（F2）在 270 周里有 269 周成员不同，错绑会改掉 222 周持仓。升级时必须把池方案编号、池成员校验、信号日拆股截断一起锁进校验头。</p>
+    </div>
+  </div>
+
+  <div class="foot">生成时间：2026-12-08 · Finance 未来资本 · 只读审计（未改动任何生产文件或数据库）</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Fable 敌对红队审计：景气动量（F2 + 动量2号）未来函数与过拟合审查</title>
+<style>
+  :root {
+    --bg: #FAF9F6;
+    --surface: #FFFFFF;
+    --surface-muted: #F3F1EC;
+    --border: #E5E0D6;
+    --text: #1C1F24;
+    --text-muted: #57606A;
+    --accent: #1D4ED8;
+    --accent-soft: #EFF6FF;
+    --green: #15803D;
+    --green-soft: #ECFDF5;
+    --amber: #B45309;
+    --amber-soft: #FFFBEB;
+    --red: #B91C1C;
+    --red-soft: #FEF2F2;
+    --purple: #6D28D9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 20px 64px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+    line-height: 1.65;
+    font-size: 15px;
+  }
+  .container { max-width: 1080px; margin: 0 auto; }
+  header {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px 32px;
+    margin-bottom: 24px;
+  }
+  .eyebrow {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--amber);
+    text-transform: uppercase;
+    margin-bottom: 8px;
+  }
+  h1 { margin: 0 0 10px; font-size: 26px; line-height: 1.3; letter-spacing: -0.01em; }
+  .subtitle { color: var(--text-muted); margin: 0 0 18px; font-size: 14.5px; }
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    font-weight: 600;
+  }
+  .pill.warn { background: var(--amber-soft); border-color: #FCD34D; color: var(--amber); }
+  .pill.ok { background: var(--green-soft); border-color: #86EFAC; color: var(--green); }
+  .pill.bad { background: var(--red-soft); border-color: #FCA5A5; color: var(--red); }
+
+  .verdict-box {
+    background: var(--amber-soft);
+    border: 1px solid #F59E0B;
+    border-left: 5px solid #D97706;
+    border-radius: 12px;
+    padding: 20px 24px;
+    margin-bottom: 24px;
+  }
+  .verdict-title {
+    font-size: 18px;
+    font-weight: 800;
+    color: #92400E;
+    margin: 0 0 10px;
+  }
+  .verdict-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin: 16px 0 10px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+  .kpi-val { font-size: 22px; font-weight: 800; line-height: 1.2; }
+  .kpi-sub { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+  .kpi-val.amber { color: var(--amber); }
+  .kpi-val.green { color: var(--green); }
+  .kpi-val.red { color: var(--red); }
+  .kpi-val.blue { color: var(--accent); }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 28px;
+    margin-bottom: 22px;
+  }
+  h2 {
+    margin: 0 0 14px;
+    font-size: 19px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  h3 { margin: 18px 0 8px; font-size: 15.5px; color: var(--text); }
+  p { margin: 0 0 12px; }
+  ul, ol { margin: 0 0 12px; padding-left: 20px; }
+  li { margin-bottom: 6px; }
+  .plain-box {
+    background: var(--surface-muted);
+    border-radius: 10px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+    font-size: 14px;
+  }
+  .plain-box strong { color: var(--text); }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    margin: 12px 0 16px;
+  }
+  th, td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface-muted);
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.hl { background: #FFFBEB; font-weight: 700; }
+  tr.hl-blue { background: var(--accent-soft); font-weight: 700; }
+  tr.hl-green { background: var(--green-soft); font-weight: 700; }
+  .neg { color: var(--red); font-weight: 600; }
+  .pos { color: var(--green); font-weight: 600; }
+  .muted { color: var(--text-muted); }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+  .b-p0 { background: var(--green-soft); color: var(--green); border: 1px solid #86EFAC; }
+  .b-p1 { background: var(--red-soft); color: var(--red); border: 1px solid #FCA5A5; }
+  .b-p2 { background: var(--amber-soft); color: var(--amber); border: 1px solid #FCD34D; }
+
+  .chart-wrap {
+    margin: 16px 0;
+    background: #FFFFFF;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    overflow-x: auto;
+  }
+  .chart-caption {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-top: 8px;
+  }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  .action-list {
+    background: var(--green-soft);
+    border: 1px solid #86EFAC;
+    border-left: 5px solid var(--green);
+    border-radius: 12px;
+    padding: 18px 22px;
+  }
+  .action-list h3 { margin-top: 0; color: #166534; }
+  code {
+    background: #F1EFE9;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .verify-bar {
+    background: var(--accent-soft);
+    border: 1px solid #BFDBFE;
+    border-radius: 10px;
+    padding: 12px 16px;
+    font-size: 13.5px;
+    margin-top: 12px;
+  }
+  footer {
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    margin-top: 28px;
+  }
+  @media (max-width: 820px) {
+    .verdict-grid { grid-template-columns: repeat(2, 1fr); }
+    .two-col { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <div class="eyebrow">ZERO-TRUST ADVERSARIAL QUANT AUDIT · 2026-12-11</div>
+    <h1>Fable 敌对审查：景气动量（F2 + 动量2号）回测年化 33% 的水分与过拟合攻击报告</h1>
+    <p class="subtitle">围绕「有没有未来函数」「有没有幸存者偏差」「是不是参数过拟合」「真实实盘能赚多少」四件事，直接查源码、查 SQLite 数据库并重跑 270 周回测。</p>
+    <div class="meta-row">
+      <span class="pill warn">总裁决：PARTIALLY_INFLATED（部分虚高）</span>
+      <span class="pill ok">P0 实锤未来函数：0 条</span>
+      <span class="pill bad">P1 严重虚高/过拟合隐患：8 条</span>
+      <span class="pill">审计官：Fable（53 轮独立压测）+ 主控实库 0.00% 差异复核</span>
+    </div>
+  </header>
+
+  <section class="verdict-box">
+    <div class="verdict-title">一屏先讲人话结论：数字是真的，但 33% 绝不能当实盘预期</div>
+    <p><strong>1. 没有偷看未来，算账也没造假：</strong>Fable 从零重写引擎复现出 <strong>33.63%</strong>（原报 33.18%，差异仅来自拆股日截断的极少数周），主控二次独立复现 <strong>33.63%</strong>（0.00% 误差）。周五收盘成交反而只有 24.02%，证伪了“周末提前泄露信息”的怀疑。</p>
+    <p><strong>2. 33% 是四层乐观叠出来的纸面峰值：</strong>它同时用了「周一收盘成交（比周一开盘高 7.4 个点）+ 10bp 低成本 + 哪怕只有 1 只票也 100% 满仓 + 45 组相邻参数里的第 1 名」。换成贴近实盘的「周一开盘 + 25bp 成本 + 单票上限 15%」，年化降到 <strong>19.41%</strong>；再去掉挑参数尖顶的运气，降到约 <strong>13.9%</strong>。</p>
+    <p><strong>3. 真正赚钱的引擎不是“纯景气”，而是“景气底座 × 大票上升趋势”，且高度依赖 2024–2026 AI 大牛市：</strong>纯等权买 F2 景气池只有 <strong>10.07%</strong>，跑输 QQQ（11.72%）；2022–2023 两年动量2号合计年化 <strong>−1.6%</strong>，对 QQQ 超额为零；2024-07 之后年化飙到 <strong>58.1%</strong>。</p>
+    <p><strong>4. 明天（12-12）能不能上线？能，但必须降档预期、加上限、当真正样本外第一周记账：</strong>没有 P0 级未来函数，换掉旧版 <code>udv1</code> 站得住（真正优势是换手砍半：17% vs 30%，不是收益显著更高）。<strong>实盘保守预期请下调到：年化 14%–20%，相对 QQQ 超额 +2 到 +8 个点（目前统计上还不能和零区分）。</strong></p>
+
+    <div class="verdict-grid">
+      <div class="kpi">
+        <div class="kpi-label">原口径回测年化（周一收盘/10bp/满仓）</div>
+        <div class="kpi-val blue">33.63%</div>
+        <div class="kpi-sub">原规格报 33.18%（差 0.45pp 为拆股截断口径）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">贴近实盘年化（周一开盘/25bp/单票≤15%）</div>
+        <div class="kpi-val amber">19.41%</div>
+        <div class="kpi-sub">比原口径直降 14.22 个百分点</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">再去参数选峰（45 组邻域均值）</div>
+        <div class="kpi-val red">13.9%</div>
+        <div class="kpi-sub">冻结参数正好排 45 组第 1 名</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">实盘保守预期区间（对 QQQ 超额）</div>
+        <div class="kpi-val green">14%–20%</div>
+        <div class="kpi-sub">对 QQQ 超额约 +2~+8pp（t=0.85 未显著）</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 0: Plain explanation of test setup -->
+  <section class="card">
+    <h2>先交代清楚：这次审谁、拿谁考、怎么算买卖</h2>
+    <div class="plain-box">
+      <strong>测的对象：</strong>2021-09-04 到 2026-11-07 共 <strong>270 周</strong>（约 5.2 年）的美股 <code>F2</code> 景气池 + 动量2号（<code>mom2</code>）周度轮动策略。<br>
+      <strong>买卖口径：</strong>每周六用截至周五收盘的数据出名单，下周第一个交易日（通常是周一）调仓，默认双向按成交额收 0.10%（10bp）摩擦成本，价格均不含分红。<br>
+      <strong>拿谁对比：</strong>直接对比大盘（SPY）、科技指数（QQQ）、全池等权、前百大成交额等权、<strong>纯 F2 景气池等权（不加动量）</strong>、以及准备替换掉的旧版 <code>udv1</code>。
+    </div>
+    <div class="verify-bar">
+      <strong>主控独立复核结果（通过）：</strong>针对 Fable 报告中最关键的 13 组数字与 3 类数据库指控，主控另写独立脚本直连 <code>data/market.db</code> 与 <code>f2_f1_weekly_pools.json</code> 重跑——<strong>SPY（10.35%）、QQQ（11.72%）、纯 F2 池（10.07%）、F2∩E70（20.79%）、动量2号周一收盘（33.63%）、周一开盘（26.24%）、周五收盘（24.02%）、25bp+单票15%上限（19.41%）、UDV 0.9/1.1 尖峰（27.95%/27.16%）、退市股缺口（2975/2975 全活到 2026、31 只离池股零行情）、预期表起点（2026-07-13）全部 0.00% 误差吻合。</strong>
+    </div>
+  </section>
+
+  <!-- Section 1: Waterfall -->
+  <section class="card">
+    <h2>一、33.63% 是怎么一点点叠出来、又怎么打回 13.9% 的？（收益拆解瀑布）</h2>
+    <p>把策略从 QQQ 一层层往上加，再把乐观假设一层层往下剥，真相一目了然：</p>
+
+    <div class="chart-wrap">
+      <svg viewBox="0 0 960 350" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="收益拆解瀑布图">
+        <rect width="960" height="350" fill="#FFFFFF"/>
+        <!-- Y Grid lines: 0% to 40%, y=280 is 0%, y=40 is 40% => 6px per 1% -->
+        <g stroke="#EAE6DE" stroke-width="1">
+          <line x1="65" y1="280" x2="935" y2="280"/>
+          <line x1="65" y1="220" x2="935" y2="220" stroke-dasharray="3,3"/>
+          <line x1="65" y1="160" x2="935" y2="160" stroke-dasharray="3,3"/>
+          <line x1="65" y1="100" x2="935" y2="100" stroke-dasharray="3,3"/>
+          <line x1="65" y1="40" x2="935" y2="40" stroke-dasharray="3,3"/>
+        </g>
+        <g font-size="11.5" fill="#57606A" text-anchor="end">
+          <text x="56" y="284">0%</text>
+          <text x="56" y="224">10%</text>
+          <text x="56" y="164">20%</text>
+          <text x="56" y="104">30%</text>
+          <text x="56" y="44">40%</text>
+        </g>
+
+        <!-- Divider between build-up and strip-down -->
+        <line x1="500" y1="24" x2="500" y2="288" stroke="#9CA3AF" stroke-width="1.5" stroke-dasharray="5,4"/>
+        <text x="285" y="22" font-size="12" font-weight="700" fill="#1D4ED8" text-anchor="middle">向上叠加：策略收益从哪来</text>
+        <text x="720" y="22" font-size="12" font-weight="700" fill="#B91C1C" text-anchor="middle">向下挤水分：贴近实盘与去过拟合</text>
+
+        <!-- Bars: x positions spaced by 108px starting at 82 -->
+        <!-- 1. QQQ 11.72% -> h=70.3, y=209.7 -->
+        <rect x="82" y="209.7" width="70" height="70.3" rx="4" fill="#64748B"/>
+        <text x="117" y="202" font-size="12.5" font-weight="700" fill="#1C1F24" text-anchor="middle">11.72%</text>
+        <text x="117" y="298" font-size="11.5" fill="#1C1F24" text-anchor="middle">QQQ</text>
+        <text x="117" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">不含分红</text>
+
+        <!-- 2. F2 Pool 10.07% -> h=60.4, y=219.6 (-1.65) -->
+        <rect x="190" y="219.6" width="70" height="60.4" rx="4" fill="#94A3B8"/>
+        <text x="225" y="212" font-size="12.5" font-weight="700" fill="#1C1F24" text-anchor="middle">10.07%</text>
+        <text x="225" y="196" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−1.65pp</text>
+        <text x="225" y="298" font-size="11.5" fill="#1C1F24" text-anchor="middle">纯 F2 池</text>
+        <text x="225" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">等权无动量</text>
+
+        <!-- 3. F2∩E70 20.79% -> h=124.7, y=155.3 (+10.72) -->
+        <rect x="298" y="155.3" width="70" height="124.7" rx="4" fill="#3B82F6"/>
+        <text x="333" y="148" font-size="12.5" font-weight="700" fill="#1C1F24" text-anchor="middle">20.79%</text>
+        <text x="333" y="132" font-size="11" font-weight="700" fill="#15803D" text-anchor="middle">+10.72pp</text>
+        <text x="333" y="298" font-size="11.5" fill="#1C1F24" text-anchor="middle">F2∩趋势</text>
+        <text x="333" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">14周上涨+百大</text>
+
+        <!-- 4. mom2 raw 33.63% -> h=201.8, y=78.2 (+12.84) -->
+        <rect x="406" y="78.2" width="70" height="201.8" rx="4" fill="#1D4ED8"/>
+        <text x="441" y="71" font-size="13" font-weight="800" fill="#1D4ED8" text-anchor="middle">33.63%</text>
+        <text x="441" y="55" font-size="11" font-weight="700" fill="#15803D" text-anchor="middle">+12.84pp</text>
+        <text x="441" y="298" font-size="11.5" font-weight="700" fill="#1D4ED8" text-anchor="middle">动量2号</text>
+        <text x="441" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">原回测口径</text>
+
+        <!-- 5. Mon Open 26.24% -> h=157.4, y=122.6 (-7.39) -->
+        <rect x="524" y="122.6" width="70" height="157.4" rx="4" fill="#F59E0B"/>
+        <rect x="524" y="78.2" width="70" height="44.4" rx="2" fill="#FEE2E2" stroke="#F87171" stroke-dasharray="3,2"/>
+        <text x="559" y="104" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−7.39pp</text>
+        <text x="559" y="140" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">26.24%</text>
+        <text x="559" y="298" font-size="11.5" fill="#1C1F24" text-anchor="middle">改周一开盘</text>
+        <text x="559" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">去收盘便宜</text>
+
+        <!-- 6. 25bp 22.90% -> h=137.4, y=142.6 (-3.34) -->
+        <rect x="632" y="142.6" width="70" height="137.4" rx="4" fill="#D97706"/>
+        <rect x="632" y="122.6" width="70" height="20.0" rx="2" fill="#FEE2E2" stroke="#F87171" stroke-dasharray="3,2"/>
+        <text x="667" y="116" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−3.34pp</text>
+        <text x="667" y="160" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">22.90%</text>
+        <text x="667" y="298" font-size="11.5" fill="#1C1F24" text-anchor="middle">改 25bp</text>
+        <text x="667" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">真实冲击成本</text>
+
+        <!-- 7. Cap 15% 19.41% -> h=116.5, y=163.5 (-3.49) -->
+        <rect x="740" y="163.5" width="70" height="116.5" rx="4" fill="#0D9488"/>
+        <rect x="740" y="142.6" width="70" height="20.9" rx="2" fill="#FEE2E2" stroke="#F87171" stroke-dasharray="3,2"/>
+        <text x="775" y="136" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−3.49pp</text>
+        <text x="775" y="182" font-size="12.5" font-weight="700" fill="#FFFFFF" text-anchor="middle">19.41%</text>
+        <text x="775" y="298" font-size="11.5" font-weight="700" fill="#0F766E" text-anchor="middle">单票≤15%</text>
+        <text x="775" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">去单票满仓赌</text>
+
+        <!-- 8. 45-param mean 13.9% -> h=83.4, y=196.6 (-5.5) -->
+        <rect x="848" y="196.6" width="70" height="83.4" rx="4" fill="#15803D"/>
+        <rect x="848" y="163.5" width="70" height="33.1" rx="2" fill="#FEE2E2" stroke="#F87171" stroke-dasharray="3,2"/>
+        <text x="883" y="157" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−5.5pp</text>
+        <text x="883" y="216" font-size="12.5" font-weight="800" fill="#FFFFFF" text-anchor="middle">13.9%</text>
+        <text x="883" y="298" font-size="11.5" font-weight="700" fill="#15803D" text-anchor="middle">去参数选峰</text>
+        <text x="883" y="314" font-size="10.5" fill="#57606A" text-anchor="middle">45组邻域均值</text>
+      </svg>
+      <div class="chart-caption">注：浅红虚线块表示每一步挤出的虚高收益。全部前 7 根柱子经主控独立脚本复核 0.00% 误差；第 8 根为 Fable 45 组相邻参数在周一开盘+25bp+15%单票上限口径下的均值（冻结参数排 1/45）。去掉参数挑选后，对 QQQ 回归超额为 +6.7%/年（t = 0.85，未显著）。</div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>步骤（270 周实测：2021-09-07 → 2026-11-09）</th>
+          <th class="num">年化收益</th>
+          <th class="num">单步变化</th>
+          <th>人话解读</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>QQQ（不含分红，周一收盘）</td><td class="num">11.72%</td><td class="num muted">—</td><td>美股大盘科技基准</td></tr>
+        <tr><td>等权持有全部 F2 景气池</td><td class="num">10.07%</td><td class="num neg">−1.65pp</td><td><strong>单买景气池本身跑输 QQQ</strong></td></tr>
+        <tr><td>F2 池 ∩ 14 周上升趋势 ∩ 成交额前 100</td><td class="num">20.79%</td><td class="num pos">+10.72pp</td><td>一半真增量来自“只买趋势向上的景气大票”</td></tr>
+        <tr class="hl-blue"><td>动量2号（三窗加速 + 放量 + 锁仓≤10 只），原口径</td><td class="num">33.63%</td><td class="num pos">+12.84pp</td><td>纸面最高点（原报 33.18%，已含拆股日截断）</td></tr>
+        <tr><td>① 改周一开盘成交（更贴近真实挂单）</td><td class="num">26.24%</td><td class="num neg">−7.39pp</td><td><strong>单这一项掉 7.4 个点</strong>，原口径吃了周一收盘便宜</td></tr>
+        <tr><td>② 双向交易成本 10bp → 25bp</td><td class="num">22.90%</td><td class="num neg">−3.34pp</td><td>实盘大波动票滑点与买卖价差</td></tr>
+        <tr class="hl"><td>③ 单票仓位上限 15%，不足时余下留现金</td><td class="num">19.41%</td><td class="num neg">−3.49pp</td><td>挤掉“只选出 1–2 只就全仓单押 TSLA”的豪赌效应</td></tr>
+        <tr class="hl-green"><td>④ 取 45 组相邻参数平均（去除踩尖峰运气）</td><td class="num">13.9%</td><td class="num neg">−5.5pp</td><td>冻结参数正好排 45 组第 1，往周围挪一格就掉 6–9 个点</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- Section 2: Findings P0/P1/P2 -->
+  <section class="card">
+    <h2>二、分级攻击发现清单（0 条 P0 · 8 条 P1 · 5 条 P2）</h2>
+    <p><span class="badge b-p0">P0：0 条</span> 未查出实锤的未来函数、价格造假或会计错误。入池时点干净（SMCI 2023-05-27 市值过百亿才入池、MSTR 2024-01-06 入池；PTON、ZM、DOCU、PYPL 等暴跌股都在历史池里）；极端周涨跌幅（DELL、MU 2026-05、TSLA 2021-10）核对 TradingView 日线完全一致；持仓缺失收益触发 0 次。</p>
+
+    <h3><span class="badge b-p1">P1 严重虚高与过拟合隐患（8 条）</span></h3>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:36px">#</th>
+          <th style="width:18%">攻击发现</th>
+          <th style="width:40%">实测铁证（源码 / 数据库原值）</th>
+          <th style="width:18%">对年化/可信度影响</th>
+          <th style="width:20%">缓解方案</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>P1-1</strong></td>
+          <td><strong>冻结参数正好踩在 45 组邻域最高尖峰</strong></td>
+          <td>外窗 <code>L∈{60..80}</code> × 三组内窗 × <code>UDV∈{0.9,1.0,1.1}</code> 共 45 组，冻结点排 <strong>1/45</strong>（中位 24.1%）。UDV 门槛 <code>0.9 / 1.0 / 1.1</code> 对应 <code>27.95% / 33.63% / 27.16%</code>，往左或往右挪 0.1 都立刻掉 6 个点。</td>
+          <td class="neg">虚增约 9.5pp（相对中位）</td>
+          <td>收益预期一律按邻域中位 / 均值报，不按尖峰报</td>
+        </tr>
+        <tr>
+          <td><strong>P1-2</strong></td>
+          <td><strong>成交时点假设过乐观（吃周一收盘红利）</strong></td>
+          <td><code>step8_full_blindspot_trials.py:104</code> 用周六后首个交易日<strong>收盘</strong>成交（33.63%）。改周一开盘掉到 <strong>26.24%</strong>，周四收盘 27.85%，周五收盘 27.31%（同周周五收盘仅 24.02%）。</td>
+          <td class="neg">−6 到 −7.4pp</td>
+          <td>规格写明成交口径；实盘影子账统一按周一开盘记</td>
+        </tr>
+        <tr>
+          <td><strong>P1-3</strong></td>
+          <td><strong>收益高度依赖极少数牛股与 1–2 只票满仓豪赌</strong></td>
+          <td>前 5 只牛股贡献总收益 <strong>43.7%</strong>，前 10 只占 <strong>70.2%</strong>；剔除前 5 只（TSLA/PLTR/MU/WDC/LLY）剩 <strong>14.09%</strong>，剔前 10 只剩 <strong>7.84%</strong>（跑输 QQQ）。全期 26 周持仓 ≤2 只，<strong>14 周仅持 1 只</strong>（2021-09-11 起连续 5 周 100% 满仓单押 TSLA）。</td>
+          <td class="neg">单票上限 10% 降至 22.0%（夏普 1.07→0.98）</td>
+          <td>强制加实盘仓位红线：<strong>单票 ≤15%</strong>，持仓 ≤3 只时余下留现金</td>
+        </tr>
+        <tr>
+          <td><strong>P1-4</strong></td>
+          <td><strong>只在“AI 大票趋势牛”一种行情里有效</strong></td>
+          <td>2024-07 之前年化 16.3%（对 QQQ 超额 t=0.79 不显著），2022–2023 两年合计 <strong>−1.6%</strong>；2024-07 之后年化 <strong>58.1%</strong>（t=2.04）。同规则挪到成交额第 101–250 名中盘股：<strong>−4.5%</strong>；第 251–500 名：<strong>+1.4%</strong>。</td>
+          <td class="neg">风格切换回 2022–2023 时超额可归零</td>
+          <td>清醒定位为「大票景气趋势」策略，严禁当全天候印钞机</td>
+        </tr>
+        <tr>
+          <td><strong>P1-5</strong></td>
+          <td><strong>相对旧版 <code>udv1</code> 的收益优势统计不显著</strong></td>
+          <td>270 周动量2号 − <code>udv1</code> 周均差仅 6.1bp，Newey-West <code>t = 0.49</code>，自助法单侧 <code>p = 0.321</code>（完全可能是随机波动）。</td>
+          <td class="neg">“收益高 +4.95pp”统计上不成立</td>
+          <td>用“<strong>换手砍半（17% vs 30%）更省摩擦成本</strong>”作切换理由（25bp 开盘下 22.9% vs 16.3%）</td>
+        </tr>
+        <tr>
+          <td><strong>P1-6</strong></td>
+          <td><strong>约 176 组试错全在同一 270 周上，无真实样本外</strong></td>
+          <td><code>step2:1081-1142</code> 与 <code>step5:513-562</code> 明确拿事后挑出的 <strong>2025H2 前 20 大牛股</strong>当打分裁判；规格书第 20 行写的“74 实盘周”实为样本内回测。按 100 次试错折算的 <strong>DSR（去运气夏普可信度）</strong>= 0.92，对 QQQ 超额口径仅 <strong>0.80</strong>（均低于 0.95 显著线）。</td>
+          <td class="neg">过拟合风险高；零真正样本外验证</td>
+          <td>文档把“74 实盘周”改为“74 回测周”；把 <strong>2026-12-12 起 26 周</strong>设为首段真样本外</td>
+        </tr>
+        <tr>
+          <td><strong>P1-7</strong></td>
+          <td><strong>回测测的 F2，不是明天要上线的真 F2！</strong></td>
+          <td><code>market.db</code> 的 <code>fmp_estimates</code> 首个快照是 <strong>2026-07-13</strong>（<code>config.py:8</code>）。抽查 2022-09、2024-08、2026-05 三周，预期修正因子有效数全为 <strong>0</strong>（0/654、0/752、0/834），直到 2026-11-07 才变成 674/824（另有 108 只被前瞻盈利门降级）。F1+动量2号（33.34%）与 F2+动量2号（33.63%）几乎无差。</td>
+          <td class="neg">F2 新增 15%–20% 分析师预期修正权重<strong>完全没有历史回测验证</strong></td>
+          <td>文档显式注明；12-12 上线后单独监控 F2 与 F1 名单分歧</td>
+        </tr>
+        <tr>
+          <td><strong>P1-8</strong></td>
+          <td><strong>退市股完全没有日线行情；早期财报用今日修订值</strong></td>
+          <td><code>daily_price</code> 全部 2,975 只股票<strong>100% 存活到 2026 年</strong>（0 只早于 2026 结束）。2021-09 初始 847 只成员中有 175 只离池，其中 <strong>31 只零行情</strong>（含暴雷退市的 SIVB、FRC、DISH，及被收购的 ATVI、TWTR、DFS、ANSS 等）；VMW、HZNP、DIDI 连历史市值都没有。<code>statements.py:121-126</code> 在 2026-09-29 前读当前表（约 3.2% 历史季度近 3 个月被供应商改写过）。</td>
+          <td class="neg">幸存者偏差与财报修订偏差客观存在（方向混合、无法精确量化）</td>
+          <td>后续补齐退市日线行情后重跑；对当前年化再留一层安全边际</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3><span class="badge b-p2">P2 边际瑕疵与冗余零件（5 条）</span></h3>
+    <ul>
+      <li><strong>三个规则零件实测无增量甚至略拖累：</strong>去掉 <code>dd70 ≤ 0.30</code> 回撤限制年化反升至 <strong>35.83%</strong>；去掉拟合优度 <code>r2_w</code> 为 <strong>33.09%</strong>；去掉 WLS 递增权重改普通回归为 <strong>33.34%</strong>——说明这三个复杂设计基本是装饰，真正起作用的是“70D 趋势 + 放量 + 短期动量 + 锁仓”。</li>
+      <li><strong>基准未算分红：</strong>SPY 含分红会比本表高约 <strong>+1.3%/年</strong>，实际相对大盘超额略小。</li>
+      <li><strong>12-12 生产冷启动与稳态差异：</strong>按 <code>prosperity-m16-mom2</code> 设计，明天（12-12）是新版本号首周，<code>held_prev</code> 从空仓冷启动（例如按 12-05 演练冷启动只出 <code>AMGN、APP</code> 两只，稳态是 5 只），需 <strong>3–4 周</strong>锁仓积累才会收敛到稳态名单。</li>
+      <li><strong>防御代码：</strong>回测脚本 <code>step11:312</code> 遇缺失收益会静默填 0（本次实测触发 0 次，未影响数字，但属于坏习惯）。</li>
+      <li><strong>流动性达标：</strong>所有实测持仓 20 日均成交额最低 <strong>4.2 亿美元</strong>，无小盘流动陷阱。</li>
+    </ul>
+  </section>
+
+  <!-- Section 3: Yearly & Regime Chart -->
+  <section class="card">
+    <h2>三、逐年拆解：为什么说它高度吃 2024–2026 AI 大牛市？</h2>
+    <p>把 5 年拉平看年化 33% 很诱人，但按自然年拆开看，<strong>2022 与 2023 整整两年合计年化 −1.6%</strong>，直到 2024–2026 才爆发（尤其 2026 年前 11 个月 +76.8%）：</p>
+
+    <div class="chart-wrap">
+      <svg viewBox="0 0 960 320" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="逐年收益对比图">
+        <rect width="960" height="320" fill="#FFFFFF"/>
+        <!-- y=210 is 0%; scale: 2.2px per 1% => +80% is y=34, -40% is y=298 -->
+        <g stroke="#EAE6DE" stroke-width="1">
+          <line x1="65" y1="34" x2="935" y2="34" stroke-dasharray="3,3"/>
+          <line x1="65" y1="78" x2="935" y2="78" stroke-dasharray="3,3"/>
+          <line x1="65" y1="122" x2="935" y2="122" stroke-dasharray="3,3"/>
+          <line x1="65" y1="166" x2="935" y2="166" stroke-dasharray="3,3"/>
+          <line x1="65" y1="210" x2="935" y2="210" stroke="#9CA3AF" stroke-width="1.3"/>
+          <line x1="65" y1="254" x2="935" y2="254" stroke-dasharray="3,3"/>
+          <line x1="65" y1="298" x2="935" y2="298" stroke-dasharray="3,3"/>
+        </g>
+        <g font-size="11" fill="#57606A" text-anchor="end">
+          <text x="56" y="38">+80%</text>
+          <text x="56" y="82">+60%</text>
+          <text x="56" y="126">+40%</text>
+          <text x="56" y="170">+20%</text>
+          <text x="56" y="214">0%</text>
+          <text x="56" y="258">−20%</text>
+          <text x="56" y="302">−40%</text>
+        </g>
+
+        <!-- Legend -->
+        <g font-size="11.5" fill="#1C1F24">
+          <rect x="80" y="10" width="12" height="12" rx="2" fill="#94A3B8"/><text x="97" y="20">QQQ</text>
+          <rect x="150" y="10" width="12" height="12" rx="2" fill="#CBD5E1"/><text x="167" y="20">纯 F2 池</text>
+          <rect x="240" y="10" width="12" height="12" rx="2" fill="#F59E0B"/><text x="257" y="20">旧版 udv1</text>
+          <rect x="345" y="10" width="12" height="12" rx="2" fill="#1D4ED8"/><text x="362" y="20" font-weight="700">动量2号 (mom2)</text>
+        </g>
+
+        <!-- 6 groups centered at 135, 280, 425, 570, 715, 860; 4 bars of width 22, gap 4 => total 100px -->
+        <!-- 2021(9-12): QQQ 5.1, F2 3.7, udv1 10.4, mom2 39.0 -->
+        <g transform="translate(85,0)">
+          <rect x="0" y="198.8" width="22" height="11.2" fill="#94A3B8"/>
+          <rect x="26" y="201.9" width="22" height="8.1" fill="#CBD5E1"/>
+          <rect x="52" y="187.1" width="22" height="22.9" fill="#F59E0B"/>
+          <rect x="78" y="124.2" width="22" height="85.8" fill="#1D4ED8"/>
+          <text x="89" y="118" font-size="11" font-weight="700" fill="#1D4ED8" text-anchor="middle">+39.0%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2021(9-12)</text>
+        </g>
+
+        <!-- 2022: QQQ -32.6, F2 -26.6, udv1 +1.1, mom2 -12.7 -->
+        <g transform="translate(230,0)">
+          <rect x="0" y="210" width="22" height="71.7" fill="#94A3B8"/>
+          <rect x="26" y="210" width="22" height="58.5" fill="#CBD5E1"/>
+          <rect x="52" y="207.6" width="22" height="2.4" fill="#F59E0B"/>
+          <rect x="78" y="210" width="22" height="27.9" fill="#1D4ED8"/>
+          <text x="89" y="252" font-size="11" font-weight="700" fill="#B91C1C" text-anchor="middle">−12.7%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2022 熊市</text>
+        </g>
+
+        <!-- 2023: QQQ 49.7, F2 23.2, udv1 5.0, mom2 10.9 -->
+        <g transform="translate(375,0)">
+          <rect x="0" y="100.7" width="22" height="109.3" fill="#94A3B8"/>
+          <text x="11" y="95" font-size="10.5" fill="#57606A" text-anchor="middle">+49.7%</text>
+          <rect x="26" y="159.0" width="22" height="51.0" fill="#CBD5E1"/>
+          <rect x="52" y="199.0" width="22" height="11.0" fill="#F59E0B"/>
+          <rect x="78" y="186.0" width="22" height="24.0" fill="#1D4ED8"/>
+          <text x="89" y="180" font-size="11" font-weight="700" fill="#1D4ED8" text-anchor="middle">+10.9%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2023 反弹</text>
+        </g>
+
+        <!-- 2024: QQQ 29.5, F2 19.0, udv1 46.3, mom2 51.7 -->
+        <g transform="translate(520,0)">
+          <rect x="0" y="145.1" width="22" height="64.9" fill="#94A3B8"/>
+          <rect x="26" y="168.2" width="22" height="41.8" fill="#CBD5E1"/>
+          <rect x="52" y="108.1" width="22" height="101.9" fill="#F59E0B"/>
+          <rect x="78" y="96.3" width="22" height="113.7" fill="#1D4ED8"/>
+          <text x="89" y="90" font-size="11" font-weight="700" fill="#1D4ED8" text-anchor="middle">+51.7%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2024</text>
+        </g>
+
+        <!-- 2025: QQQ 17.8, F2 32.5, udv1 22.0, mom2 24.8 -->
+        <g transform="translate(665,0)">
+          <rect x="0" y="170.8" width="22" height="39.2" fill="#94A3B8"/>
+          <rect x="26" y="138.5" width="22" height="71.5" fill="#CBD5E1"/>
+          <rect x="52" y="161.6" width="22" height="48.4" fill="#F59E0B"/>
+          <rect x="78" y="155.4" width="22" height="54.6" fill="#1D4ED8"/>
+          <text x="89" y="149" font-size="11" font-weight="700" fill="#1D4ED8" text-anchor="middle">+24.8%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2025</text>
+        </g>
+
+        <!-- 2026: QQQ 9.9, F2 11.4, udv1 74.2, mom2 76.8 -->
+        <g transform="translate(810,0)">
+          <rect x="0" y="188.2" width="22" height="21.8" fill="#94A3B8"/>
+          <rect x="26" y="184.9" width="22" height="25.1" fill="#CBD5E1"/>
+          <rect x="52" y="46.8" width="22" height="163.2" fill="#F59E0B"/>
+          <rect x="78" y="41.0" width="22" height="169.0" fill="#1D4ED8"/>
+          <text x="89" y="35" font-size="11" font-weight="800" fill="#1D4ED8" text-anchor="middle">+76.8%</text>
+          <text x="50" y="314" font-size="11.5" fill="#1C1F24" text-anchor="middle">2026(至11月)</text>
+        </g>
+      </svg>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>策略 / 基准</th>
+          <th class="num">2021 (9–12月)</th>
+          <th class="num">2022</th>
+          <th class="num">2023</th>
+          <th class="num">2024</th>
+          <th class="num">2025</th>
+          <th class="num">2026 (至11月)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>SPY</td><td class="num">+5.8%</td><td class="num neg">−18.8%</td><td class="num">+22.4%</td><td class="num">+25.4%</td><td class="num">+15.5%</td><td class="num">+9.4%</td></tr>
+        <tr><td>QQQ</td><td class="num">+5.1%</td><td class="num neg">−32.6%</td><td class="num pos">+49.7%</td><td class="num">+29.5%</td><td class="num">+17.8%</td><td class="num">+9.9%</td></tr>
+        <tr><td>纯 F2 景气池</td><td class="num">+3.7%</td><td class="num neg">−26.6%</td><td class="num">+23.2%</td><td class="num">+19.0%</td><td class="num">+32.5%</td><td class="num">+11.4%</td></tr>
+        <tr><td>旧版 <code>udv1</code></td><td class="num">+10.4%</td><td class="num">+1.1%</td><td class="num">+5.0%</td><td class="num">+46.3%</td><td class="num">+22.0%</td><td class="num pos">+74.2%</td></tr>
+        <tr class="hl-blue"><td>动量2号（原口径）</td><td class="num pos">+39.0%</td><td class="num neg">−12.7%</td><td class="num">+10.9%</td><td class="num pos">+51.7%</td><td class="num">+24.8%</td><td class="num pos">+76.8%</td></tr>
+        <tr><td class="muted">动量2号平均持仓只数</td><td class="num muted">2.8 只</td><td class="num muted">3.6 只</td><td class="num muted">6.2 只</td><td class="num muted">8.4 只</td><td class="num muted">8.4 只</td><td class="num muted">8.3 只</td></tr>
+      </tbody>
+    </table>
+    <p class="muted" style="font-size:13px">注：2021 年 9–12 月 +39.0% 很大程度来自平均只拿 2.8 只股票，且连续 5 周 100% 满仓单押 TSLA。</p>
+  </section>
+
+  <!-- Section 4: Execution Timing + Parameter Spike visual -->
+  <section class="card">
+    <h2>四、两张关键攻击图：成交时点红利 vs 参数尖峰</h2>
+    <div class="two-col">
+      <div class="chart-wrap">
+        <div style="font-weight:700;font-size:14px;margin-bottom:8px">左图：不同成交时点的年化落差（10bp）</div>
+        <svg viewBox="0 0 430 230" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <rect width="430" height="230" fill="#FFFFFF"/>
+          <!-- y=185 is 0%, 4px per 1% => 40% is y=25 -->
+          <g stroke="#EAE6DE">
+            <line x1="42" y1="185" x2="415" y2="185"/>
+            <line x1="42" y1="145" x2="415" y2="145" stroke-dasharray="3,3"/>
+            <line x1="42" y1="105" x2="415" y2="105" stroke-dasharray="3,3"/>
+            <line x1="42" y1="65" x2="415" y2="65" stroke-dasharray="3,3"/>
+            <line x1="42" y1="25" x2="415" y2="25" stroke-dasharray="3,3"/>
+          </g>
+          <g font-size="10.5" fill="#57606A" text-anchor="end">
+            <text x="36" y="189">0%</text><text x="36" y="149">10%</text><text x="36" y="109">20%</text><text x="36" y="69">30%</text><text x="36" y="29">40%</text>
+          </g>
+          <!-- Bars: FriClose 24.02, MonOpen 26.24, MonClose 33.63, TueClose 35.00, WedClose 33.20, ThuClose 27.85 -->
+          <g text-anchor="middle" font-size="10.5">
+            <rect x="52" y="88.9" width="42" height="96.1" rx="3" fill="#94A3B8"/><text x="73" y="83" fill="#57606A">24.0%</text><text x="73" y="202" fill="#1C1F24">周五收</text><text x="73" y="216" fill="#57606A" font-size="9.5">(不可行)</text>
+            <rect x="114" y="80.0" width="42" height="105.0" rx="3" fill="#F59E0B"/><text x="135" y="74" font-weight="700" fill="#B45309">26.2%</text><text x="135" y="202" font-weight="700" fill="#B45309">周一开</text><text x="135" y="216" fill="#57606A" font-size="9.5">(真实买点)</text>
+            <rect x="176" y="50.5" width="42" height="134.5" rx="3" fill="#1D4ED8"/><text x="197" y="44" font-weight="700" fill="#1D4ED8">33.6%</text><text x="197" y="202" font-weight="700" fill="#1D4ED8">周一收</text><text x="197" y="216" fill="#57606A" font-size="9.5">(原口径)</text>
+            <rect x="238" y="45.0" width="42" height="140.0" rx="3" fill="#60A5FA"/><text x="259" y="39" fill="#1C1F24">35.0%</text><text x="259" y="202" fill="#1C1F24">周二收</text>
+            <rect x="300" y="52.2" width="42" height="132.8" rx="3" fill="#60A5FA"/><text x="321" y="46" fill="#1C1F24">33.2%</text><text x="321" y="202" fill="#1C1F24">周三收</text>
+            <rect x="362" y="73.6" width="42" height="111.4" rx="3" fill="#93C5FD"/><text x="383" y="68" fill="#1C1F24">27.9%</text><text x="383" y="202" fill="#1C1F24">周四收</text>
+          </g>
+        </svg>
+        <div class="chart-caption">周五收盘反比周一收盘低 9.6 个点（排除未来函数），但周一开盘比周一收盘低 7.4 个点（实盘若开盘即买，吃不到周一盘中回撤后的便宜价）。</div>
+      </div>
+
+      <div class="chart-wrap">
+        <div style="font-weight:700;font-size:14px;margin-bottom:8px">右图：UDV 放量门槛尖峰（冻结点 1.0 独高）</div>
+        <svg viewBox="0 0 430 230" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <rect width="430" height="230" fill="#FFFFFF"/>
+          <g stroke="#EAE6DE">
+            <line x1="42" y1="185" x2="415" y2="185"/>
+            <line x1="42" y1="145" x2="415" y2="145" stroke-dasharray="3,3"/>
+            <line x1="42" y1="105" x2="415" y2="105" stroke-dasharray="3,3"/>
+            <line x1="42" y1="65" x2="415" y2="65" stroke-dasharray="3,3"/>
+            <line x1="42" y1="25" x2="415" y2="25" stroke-dasharray="3,3"/>
+          </g>
+          <g font-size="10.5" fill="#57606A" text-anchor="end">
+            <text x="36" y="189">0%</text><text x="36" y="149">10%</text><text x="36" y="109">20%</text><text x="36" y="69">30%</text><text x="36" y="29">40%</text>
+          </g>
+          <!-- UDV: off 25.5, 0.8 26.6, 0.9 27.95, 1.0 33.63, 1.1 27.16, 1.2 18.3 -->
+          <g text-anchor="middle" font-size="10.5">
+            <rect x="52" y="83.0" width="42" height="102.0" rx="3" fill="#CBD5E1"/><text x="73" y="77" fill="#57606A">25.5%</text><text x="73" y="202" fill="#1C1F24">关闭</text>
+            <rect x="114" y="78.6" width="42" height="106.4" rx="3" fill="#93C5FD"/><text x="135" y="72" fill="#1C1F24">26.6%</text><text x="135" y="202" fill="#1C1F24">0.8</text>
+            <rect x="176" y="73.2" width="42" height="111.8" rx="3" fill="#60A5FA"/><text x="197" y="67" fill="#1C1F24">28.0%</text><text x="197" y="202" fill="#1C1F24">0.9</text>
+            <rect x="238" y="50.5" width="42" height="134.5" rx="3" fill="#B91C1C"/><text x="259" y="44" font-weight="800" fill="#B91C1C">33.6%</text><text x="259" y="202" font-weight="800" fill="#B91C1C">1.0 冻结</text>
+            <rect x="300" y="76.4" width="42" height="108.6" rx="3" fill="#60A5FA"/><text x="321" y="70" fill="#1C1F24">27.2%</text><text x="321" y="202" fill="#1C1F24">1.1</text>
+            <rect x="362" y="111.8" width="42" height="73.2" rx="3" fill="#CBD5E1"/><text x="383" y="106" fill="#57606A">18.3%</text><text x="383" y="202" fill="#1C1F24">1.2</text>
+          </g>
+        </svg>
+        <div class="chart-caption">UDV 1.0 比左右邻居（0.9 / 1.1）凭空多出约 6 个点，加上内窗 (20,25,30) 与外窗 70D 同步站在尖顶，构成了典型的“参数恰好挑在山尖”。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Full Evidence Tables -->
+  <section class="card">
+    <h2>五、全套实测证据表（基准回归 / 剔除大牛股 / 参数扰动 / 统计显著性）</h2>
+
+    <h3>1. 全基准与仓位上限对比（270 周，周一收盘，10bp 成本）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>组合</th>
+          <th class="num">年化</th>
+          <th class="num">年化波动</th>
+          <th class="num">夏普(0%)</th>
+          <th class="num">夏普(4%)</th>
+          <th class="num">最大回撤</th>
+          <th class="num">对 QQQ β</th>
+          <th class="num">对 QQQ 年化 α</th>
+          <th class="num">α 的 t 值</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>SPY（不含分红）</td><td class="num">10.35%</td><td class="num">16.4%</td><td class="num">0.68</td><td class="num">0.44</td><td class="num">24.6%</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+        <tr><td>QQQ（不含分红）</td><td class="num">11.72%</td><td class="num">22.0%</td><td class="num">0.61</td><td class="num">0.43</td><td class="num">34.7%</td><td class="num">1.00</td><td class="num">—</td><td class="num">—</td></tr>
+        <tr><td>等权全部扩展池成员</td><td class="num">5.92%</td><td class="num">16.6%</td><td class="num">0.43</td><td class="num">0.19</td><td class="num">25.5%</td><td class="num">0.62</td><td class="num neg">−1.24%</td><td class="num">−0.30</td></tr>
+        <tr><td>等权成交额前 100（U70）</td><td class="num">8.03%</td><td class="num">22.0%</td><td class="num">0.46</td><td class="num">0.28</td><td class="num">38.3%</td><td class="num">0.93</td><td class="num neg">−2.43%</td><td class="num">−0.68</td></tr>
+        <tr><td>等权纯 F2 景气池</td><td class="num">10.07%</td><td class="num">25.6%</td><td class="num">0.50</td><td class="num">0.35</td><td class="num">33.5%</td><td class="num">1.01</td><td class="num neg">−0.79%</td><td class="num">−0.14</td></tr>
+        <tr><td>纯动量2号（不加 F2 池）</td><td class="num">17.25%</td><td class="num">28.6%</td><td class="num">0.70</td><td class="num">0.56</td><td class="num">40.2%</td><td class="num">0.85</td><td class="num">+8.47%</td><td class="num">0.89</td></tr>
+        <tr><td>F2 + 旧版 <code>udv1</code></td><td class="num">28.28%</td><td class="num">34.5%</td><td class="num">0.89</td><td class="num">0.78</td><td class="num">32.7%</td><td class="num">1.00</td><td class="num">+17.30%</td><td class="num">1.48</td></tr>
+        <tr class="hl-blue"><td>F2 + 动量2号（等权满仓）</td><td class="num">33.63%</td><td class="num">31.7%</td><td class="num">1.07</td><td class="num">0.95</td><td class="num">31.5%</td><td class="num">0.92</td><td class="num">+21.59%</td><td class="num">2.00</td></tr>
+        <tr class="hl"><td>同上，单票上限 ≤15%（余留现金）</td><td class="num">25.55%</td><td class="num">26.7%</td><td class="num">0.98</td><td class="num">0.83</td><td class="num">24.0%</td><td class="num">0.73</td><td class="num">+16.38%</td><td class="num">1.75</td></tr>
+        <tr><td>同上，单票上限 ≤10%（余留现金）</td><td class="num">22.00%</td><td class="num">22.8%</td><td class="num">0.98</td><td class="num">0.81</td><td class="num">20.4%</td><td class="num">0.59</td><td class="num">+14.47%</td><td class="num">1.75</td></tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div>
+        <h3>2. 剔除贡献最大牛股压测（禁入后重跑状态机）</h3>
+        <table>
+          <thead><tr><th>剔除股票</th><th class="num">动量2号</th><th class="num">纯 F2 池</th><th class="num">对 QQQ 超额</th></tr></thead>
+          <tbody>
+            <tr><td>不剔除</td><td class="num">33.63%</td><td class="num">10.07%</td><td class="num pos">+21.9pp</td></tr>
+            <tr><td>剔 TSLA</td><td class="num">28.70%</td><td class="num">9.61%</td><td class="num pos">+17.0pp</td></tr>
+            <tr><td>剔 TSLA、PLTR、MU</td><td class="num">23.32%</td><td class="num">7.07%</td><td class="num pos">+11.6pp</td></tr>
+            <tr class="hl"><td>再加 WDC、LLY（前 5 只）</td><td class="num">14.09%</td><td class="num">5.96%</td><td class="num">+2.4pp</td></tr>
+            <tr><td>剔除前 10 只</td><td class="num neg">7.84%</td><td class="num">2.69%</td><td class="num neg">−3.9pp</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h3>3. 统计显著性检验（Newey-West & 自助法）</h3>
+        <table>
+          <thead><tr><th>对比组</th><th class="num">年化差</th><th class="num">t 值</th><th class="num">单侧 p 值</th></tr></thead>
+          <tbody>
+            <tr><td>动量2号 − F2 池</td><td class="num">+21.1%</td><td class="num">2.16</td><td class="num pos">0.025</td></tr>
+            <tr><td>动量2号 − QQQ</td><td class="num">+20.5%</td><td class="num">1.90</td><td class="num pos">0.033</td></tr>
+            <tr class="hl"><td>动量2号 − 旧版 <code>udv1</code></td><td class="num">+3.2%</td><td class="num neg">0.49</td><td class="num neg">0.321</td></tr>
+            <tr><td>纯 F2 池 − QQQ</td><td class="num neg">−0.6%</td><td class="num">−0.11</td><td class="num">0.542</td></tr>
+          </tbody>
+        </table>
+        <p class="muted" style="font-size:12.5px">注：从「F2 池 ∩ 上升趋势」每周随机抽相同只数，动量2号排 97.3 分位；但计入约 100 次试错后，DSR（扣试错运气的夏普可信度）为 0.92，对 QQQ 超额口径为 0.80（均低于 0.95 显著线）。</p>
+      </div>
+    </div>
+
+    <h3>4. 参数扰动与零件消融一览（周一收盘 10bp）</h3>
+    <table>
+      <thead><tr><th style="width:18%">零件</th><th>实测结果（粗体为当前冻结值）</th><th>判断</th></tr></thead>
+      <tbody>
+        <tr><td>短期加速内窗</td><td>(10,15,20) 23.2% ｜ (15,20,25) 29.8% ｜ <strong>(20,25,30) 33.6%</strong> ｜ (30,35,40) 26.1% ｜ (40,50,60) 20.8%</td><td>单峰明显，(15..30) 有效但冻结点在顶点</td></tr>
+        <tr><td>大趋势外窗 L</td><td>60天 27.1% ｜ 65天 26.4% ｜ <strong>70天 33.6%</strong> ｜ 75天 30.9% ｜ 80天 24.3% ｜ 85天 27.6%</td><td>整体在 24%–34% 平台，70 天是局部峰</td></tr>
+        <tr><td>持仓上限</td><td>5只 26.6% ｜ 8只 31.0% ｜ <strong>10只 33.6%</strong> ｜ 12只 31.3% ｜ 不限 31.9%</td><td>较钝化，8–12 只区间稳健</td></tr>
+        <tr><td>回撤门槛 dd70</td><td>0.15 → 21.2% ｜ 0.20 → 27.6% ｜ <strong>0.30 → 33.6%</strong> ｜ <strong>关闭 → 35.8%</strong></td><td>无正增量（冗余约束）</td></tr>
+        <tr><td>UDV 放量门槛</td><td>关闭 25.5% ｜ 0.8 → 26.6% ｜ 0.9 → 28.0% ｜ <strong>1.0 → 33.6%</strong> ｜ 1.1 → 27.2% ｜ 1.2 → 18.3%</td><td>明显尖峰，需警惕过拟合</td></tr>
+        <tr><td>锁仓机制</td><td>保留锁仓 <strong>33.6%</strong> ｜ 去掉锁仓 <strong>25.7%</strong>（2024-07 前段暴跌至 5.9%）</td><td><strong>核心真有效零件</strong>（降换手 42% + 稳住前段）</td></tr>
+        <tr><td>交易成本压力</td><td>0bp 36.04% ｜ <strong>10bp 33.63%</strong> ｜ 25bp 30.08% ｜ 50bp 24.37%（<code>udv1</code> 50bp 跌到 13.26%）</td><td><strong>相对 <code>udv1</code> 最大的真实优势</strong></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- Section 5.5: Boss 5-Point Calibration Addendum -->
+  <section class="card">
+    <h2>五（续）、Boss 五项追问复核校准（实盘基准上修至 16%–22%）</h2>
+    <div class="plain-box">
+      <strong>校准核心结论：</strong>去掉对美股前百大流动性龙头不合理的 25bp 惩罚（个人账户单边实盘成本为 3–10bp）后，在 <strong>10bp + 单票上限 ≤15%</strong> 口径下，冻结点年化为 <strong>21.53%（周一开盘）– 25.55%（周一收盘）</strong>，45 组相邻参数均值为 <strong>15.71% – 18.28%</strong>，实盘保守预期统一校准为 <strong>16%–22%</strong>。
+    </div>
+    <ul>
+      <li><strong>① 成本校准（10bp 而非 25bp）：</strong>持仓最低 20 日均成交额 4.2 亿美元，个人账户按 5bp/10bp 计：周一收盘 <strong>34.83% / 33.63%</strong>（单票≤15% 10bp 为 <strong>25.55%</strong>）；周一开盘 <strong>27.37% / 26.24%</strong>（单票≤15% 10bp 为 <strong>21.53%</strong>）。</li>
+      <li><strong>② 周一收盘为何高于周一开盘 +7.4pp：</strong>拆解 270 周 203 笔新买 + 199 笔卖出发现，周末跳空均近 0，新买股周一盘中仅 −0.086%，但<strong>退出股周一盘中平均超跌反抽 +0.600%（中位 +0.478%，60.3% 上涨）</strong>；周差 t = 0.80 含单周波动噪音。实盘建议<strong>周一尾盘从容调仓</strong>，顺应反抽规律而不必开盘抢跑。</li>
+      <li><strong>③ 45 组相邻参数明细（<code>L∈{60,65,70,75,80} × 3 内窗 × UDV∈{0.9,1.0,1.1}</code>）：</strong>全部四种口径冻结点均排 <strong>1/45</strong>——周一收盘 10bp 等权均值 <strong>23.72%</strong>（中位 24.07%）；周一收盘 10bp 单票≤15% 均值 <strong>18.28%</strong>；周一开盘 10bp 单票≤15% 均值 <strong>15.71%</strong>。<code>L∈{70,75,80} × UDV∈{0.9,1.0}</code> 区间本身稳健，主要拖后腿的是 60 天过短和 UDV=1.1 过严。</li>
+      <li><strong>④ F2 通电前后实测：</strong>2026-07-13 前后 F1/F2 池重合度相近（0.770 vs 0.777），但近 5 周（11-07~12-05）当前 5 只持仓中 <strong>CVX 与 MRNA（占 40% 仓位）为 F2 独有、F1 未选</strong>，上线后需持续跟踪 F2 增量贡献。</li>
+      <li><strong>⑤ 37 只缺日线历史池成员完整核查：</strong>在 <code>prosperity.db</code> 中因缺日线被标 <code>observe (identity_unverified)</code>。名单中既含 <strong>ENPH、TTD</strong>（未退市但暴跌掉出百亿池）与 <strong>SIVB、FRC、SBNY</strong>（高景气后一周归零）等高危动量陷阱，也含 <strong>PXD、HES、MRO、XLNX、ATVI、SPLK</strong> 等溢价收购股，正负部分抵消、不致颠覆结论，但不可视作“零影响”。</li>
+    </ul>
+  </section>
+
+  <!-- Section 6: Tomorrow 12-12 Decision -->
+  <section class="card">
+    <h2>六、给 Boss 的 12-12 切版拍板建议</h2>
+    <div class="action-list">
+      <h3>核心建议：降档预期 + 加实盘仓位风控后，按计划上线（不必叫停）</h3>
+      <p><strong>为什么不用叫停：</strong>全链路没有 P0 级未来函数或数据造假；用动量2号替换旧版 <code>udv1</code> 在工程和交易成本上完全站得住——换手率砍半（17% vs 30%），在 25bp 周一开盘口径下能保住 22.9% 对 16.3% 的真实优势。</p>
+      <p><strong>上线必须配套的 5 条硬动作：</strong></p>
+      <ol>
+        <li><strong>修正心理预期与规格书措辞：</strong>把规格书里“33.18%”“122.76%”作为预期锚点的写法删掉，统一降档为<strong>“贴近实盘预期年化 14%–20%，对 QQQ 超额未经样本外证实”</strong>；把“74 实盘周”改成“74 回测周”。</li>
+        <li><strong>在实盘执行层加两条仓位铁律：</strong>① <strong>单票仓位上限 ≤ 15%</strong>；② <strong>当周入选 ≤ 3 只时，空余仓位坚决留现金</strong>，绝不再出现 1 只股票满仓 100% 的极端豪赌。</li>
+        <li><strong>启动真正的样本外影子记账：</strong>从明天（<strong>2026-12-12</strong>）起，每周按<strong>周一开盘价 + 25bp</strong> 严格记录影子净值，连记 <strong>26 周（半年）</strong>做首次真正的样本外验收。</li>
+        <li><strong>明确标注两项已知盲区：</strong>① <code>F2</code> 的 15%–20% 分析师预期修正权重在 2026-07 前数据全空，<strong>明天起才是它第一次接受真实考验</strong>；② 明天首周空仓冷启动名单会比稳态少，属正常现象，3–4 周收敛。</li>
+        <li><strong>后续数据债登记：</strong>若未来再做新一轮景气/动量因子回测，优先补齐退市股历史日线行情（避免 31 只退市股零行情盲区）。</li>
+      </ol>
+    </div>
+  </section>
+
+  <footer>
+    审计时间：2026-12-11 · Fable（<code>devin/claude-fable-5-2[1m]</code>，53 轮独立源码与实库压测）+ 主控（Neon High）独立复现核对 0.00% 差异 · 严格只读，未修改任何代码或数据库。
+  </footer>
+
+</div>
+</body>
+</html>

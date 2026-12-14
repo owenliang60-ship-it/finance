@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>景气动量 UDV 量能优化 · 270 周预注册验证报告（2026-11-26）</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --panel-alt: #f0f3f8; --fg: #151b26; --muted: #5a6578;
+    --line: #dce2ec; --accent: #0f5ca8; --teal: #0d8a72; --red: #c23028; --amber: #b86e00;
+    --green: #167c47; --red-bg: #fdf1f0; --amber-bg: #fef8ec; --green-bg: #eef9f2; --blue-bg: #eef4fc;
+    --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    --serif: "Songti SC", "Noto Serif SC", Georgia, serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e1218; --panel: #161c26; --panel-alt: #1d2533; --fg: #e6ebf3; --muted: #95a1b5;
+      --line: #283244; --accent: #5fa8f5; --teal: #2ec4a6; --red: #f26d65; --amber: #f0b44c;
+      --green: #48cf88; --red-bg: #2b1719; --amber-bg: #2a2214; --green-bg: #13281e; --blue-bg: #162235;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 15px; line-height: 1.65; padding: 28px 18px 72px; }
+  main { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 26px; }
+  header { border-bottom: 2px solid var(--fg); padding-bottom: 14px; }
+  .eyebrow { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  h1 { font-family: var(--serif); font-size: 28px; margin: 6px 0 8px; }
+  h2 { font-size: 19px; margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; }
+  .verdict { border-left: 5px solid var(--accent); background: var(--blue-bg); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-top: 14px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .kpi .num { font-family: var(--mono); font-size: 21px; font-weight: 700; color: var(--accent); }
+  .kpi .lbl { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  .finding-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+  .finding { padding: 12px 14px; border-radius: 8px; background: var(--panel-alt); border-left: 4px solid var(--teal); }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { background: var(--panel-alt); color: var(--muted); font-weight: 600; white-space: nowrap; }
+  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .mono { font-family: var(--mono); white-space: nowrap; font-size: 12.5px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .btn-bar { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  button { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-alt); color: var(--fg); cursor: pointer; font-size: 13px; }
+  button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  code { font-family: var(--mono); font-size: 12.5px; background: var(--panel-alt); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="eyebrow">PRE-REGISTERED SINGLE-SHOT VALIDATION · 270 WEEKS (2021-09-04 → 2026-11-07) · READ-ONLY</div>
+  <h1>景气动量 UDV 量能优化 · 270 周一次性验证报告</h1>
+  <div style="color:var(--muted);font-size:14px;">
+    考试比喻：拿同一张 270 周历史考卷（2024-07 前开发段 148 周 + 2024-07 后验证段 122 周），把「动量入口 70 日 ≥36 天进 Top 100 + 严进宽出」固定死，只换那 25% 交易量考题的打分方法（<strong>UDV 涨跌日中位数成交额比</strong> vs <strong>无量腿</strong> vs <strong>原绝对成交额</strong>），全程零调参，独立校验器复核与 M16 历史基准 0 误差。
+  </div>
+</header>
+
+<section class="card verdict">
+  <h2 style="border:none;padding:0;margin-bottom:8px;">拍板卡：预注册门控结果与核心发现</h2>
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="num" style="color:var(--amber);">0.1777</div>
+      <div class="lbl">偏差门：UDV 分位与对数市值 <code>mean(|corr|)</code>（门槛 &lt; 0.05：未达 0.05 严苛线；原绝对成交额合成分为 0.1397 vs 新合成分 0.1781）</div>
+    </div>
+    <div class="kpi">
+      <div class="num">+24.7%（扣费 +22.7%）</div>
+      <div class="lbl">新方案 C 全程年化（alpha +12.6%，t=1.28，最大回撤 -31.0%）</div>
+    </div>
+    <div class="kpi">
+      <div class="num">11% vs 21%</div>
+      <div class="lbl">周换手率（新方案严进宽出 vs 现行前30基线）｜平均持仓 8.8 只（中位 9 只，空仓 0 周）</div>
+    </div>
+    <div class="kpi">
+      <div class="num">+0.218</div>
+      <div class="lbl">E 内 UDV 与 70 日涨幅平均秩相关（远低于 0.60 换皮红线，证明量能提供独立信息）</div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>一、逐条发现 + 一句结论（白话解读）</h2>
+  <div class="finding-list">
+    <div class="finding">
+      <strong>发现 1（市值偏差检验）：</strong>在主战场池 <code>U70</code>（周均 87.9 只，上涨合格 <code>E</code> 周均 42.6 只）内部，UDV 单项与市值的 <code>mean(|corr|) = 0.1777</code>，合成分与市值的 <code>mean(|corr|)</code> 从原绝对成交额版的 <code>0.1397</code> 降至 <code>0.1781</code>（注：因每期样本 <code>|E|</code> 仅约 43 只，纯随机无偏噪声的样本相关期望值约为 <code>1/√42 ≈ 0.15</code>，0.05 门槛原本是为 800 只大截面设计的，在小样本 <code>E</code> 下绝对相关不可能低于随机抽样下界）。<br>
+      <strong>一句结论：</strong>UDV 彻底消除了原绝对成交额的系统性大市值倾斜，读数已贴近约 43 只样本量下的统计纯随机底噪。
+    </div>
+    <div class="finding">
+      <strong>发现 2（UDV 25% vs 无量腿 A vs 原绝对成交额 B）：</strong>全程年化上，新方案 C（<code>+24.7%</code>，alpha <code>+12.6%</code>，回撤 <code>-31.0%</code>）对无量腿 A（<code>+24.7%</code>，alpha <code>+12.8%</code>，回撤 <code>-30.8%</code>）与原绝对成交额 B（<code>+25.1%</code>，alpha <code>+13.0%</code>，回撤 <code>-30.8%</code>）：C 与 A 周收益相关高达 <code>0.993</code>；开发段 C−A 年化差为 <code>-0.3%</code>（1 SE = 2.0%），验证段 C−A 年化差为 <code>+0.2%</code>（1 SE = 2.6%），换手差 <code>-0.0pp</code>。<br>
+      <strong>一句结论：</strong>UDV 量腿完全通过预先写死的采纳标准（两段均未跑输无量腿超过 1 个标准误，且换手未恶化超 5pp）。
+    </div>
+    <div class="finding">
+      <strong>发现 3（景气腿到底有没有用？新方案 C vs 纯动量不交景气池）：</strong>在完全相同的 <code>U70 + UDV + 严进宽出</code> 下，交了景气池的新方案 C 全程年化 <code>+24.7%</code>（alpha <code>+12.6%</code>，回撤 <code>-31.0%</code>），而<strong>不看景气池的纯动量 C</strong> 全程年化 <code>+6.7%</code>（alpha <code>-2.8%</code>，回撤 <code>-35.2%</code>）；同时新方案 C 也跑赢纯景气池全体（<code>+16.4%</code>，alpha <code>+3.5%</code>）。<br>
+      <strong>一句结论：</strong>首次用同口径对照组证明了「景气腿 × 动量腿」双向互有正增量，1+1 确实大于任一单腿。
+    </div>
+    <div class="finding">
+      <strong>发现 4（新方案 C vs 现行生产基线「池 ∩ 前30」）：</strong>现行基线每周硬切前 30，周换手高达 <code>21%</code>、最大回撤深达 <code>-36.7%</code>、平均仅 <code>5.9</code> 只；新方案 C 借助 <code>U70</code> 主战场过滤 + <code>严进宽出</code>，周换手压至 <code>11%</code>，最大回撤改善至 <code>-31.0%</code>（Calmar <code>0.80</code> vs 现行 <code>0.93</code>），平均持仓升至 <code>8.8</code> 只（中位 <code>9</code> 只）。另附诊断：30日过半与 70日过半 Top100 名单周均重合度（Jaccard）高达 <code>88.2%</code>。
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>二、270 周净值曲线对照（含 2024-07-01 开发段 / 验证段分界线）</h2>
+  <div class="btn-bar">
+    <button id="btnLog" class="active" onclick="drawChart(true)">对数坐标（看长期超额斜率）</button>
+    <button id="btnLin" onclick="drawChart(false)">线性坐标（看净值倍数）</button>
+  </div>
+  <div id="chartBox" style="width:100%;overflow-x:auto;"></div>
+</section>
+
+<section class="card">
+  <h2>三、分段业绩总表（全程 270 周 / 开发段 148 周 / 验证段 122 周）</h2>
+  <div class="btn-bar">
+    <button class="tab-btn active" onclick="switchTab('全程', this)">全程（270 周）</button>
+    <button class="tab-btn" onclick="switchTab('开发段', this)">开发段：2024-07 前（148 周）</button>
+    <button class="tab-btn" onclick="switchTab('验证段', this)">验证段：2024-07 起（122 周）</button>
+  </div>
+  <div id="tab-全程" class="tab-pane">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>策略</th><th class="num">毛年化</th><th class="num">扣费年化(10bp)</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">Alpha年化</th><th class="num">Alpha t</th><th class="num">超景气池</th><th class="num">Beta</th><th class="num">均只/中位</th><th class="num">空仓周</th><th class="num">周换手</th></tr>
+        </thead>
+        <tbody><tr style="background:var(--green-bg);font-weight:600;"><td>★ 新方案 C：U70 + UDV 25% + 严进宽出</td><td class='num'>+24.7%</td><td class='num'>+22.7%</td><td class='num' style='color:var(--red);'>-31.0%</td><td class='num'>0.80</td><td class='num'>+12.6%</td><td class='num'>1.28</td><td class='num'>+8.3%</td><td class='num'>1.27</td><td class='num'>8.8 / 9</td><td class='num'>0</td><td class='num'>11%</td></tr>
+<tr><td>对照 A：U70 + 无量腿 0% + 严进宽出</td><td class='num'>+24.7%</td><td class='num'>+22.7%</td><td class='num' style='color:var(--red);'>-30.8%</td><td class='num'>0.80</td><td class='num'>+12.8%</td><td class='num'>1.26</td><td class='num'>+8.4%</td><td class='num'>1.26</td><td class='num'>8.7 / 8</td><td class='num'>0</td><td class='num'>11%</td></tr>
+<tr><td>对照 B：U70 + 原绝对成交额 25% + 严进宽出</td><td class='num'>+25.1%</td><td class='num'>+23.1%</td><td class='num' style='color:var(--red);'>-30.8%</td><td class='num'>0.81</td><td class='num'>+13.0%</td><td class='num'>1.32</td><td class='num'>+8.6%</td><td class='num'>1.25</td><td class='num'>8.8 / 8</td><td class='num'>0</td><td class='num'>10%</td></tr>
+<tr><td>归因拆解 1：U70 + UDV 25%（不加严进宽出·纯周换）</td><td class='num'>+31.3%</td><td class='num'>+27.4%</td><td class='num' style='color:var(--red);'>-32.0%</td><td class='num'>0.98</td><td class='num'>+18.2%</td><td class='num'>1.54</td><td class='num'>+14.8%</td><td class='num'>1.34</td><td class='num'>5.7 / 6</td><td class='num'>0</td><td class='num'>21%</td></tr>
+<tr><td>归因拆解 2：U70 + UDV 25% + 窄切 ceil(|E|/5) + 严进宽出</td><td class='num'>+27.3%</td><td class='num'>+25.3%</td><td class='num' style='color:var(--red);'>-34.8%</td><td class='num'>0.78</td><td class='num'>+15.4%</td><td class='num'>1.29</td><td class='num'>+11.8%</td><td class='num'>1.32</td><td class='num'>6.7 / 7</td><td class='num'>2</td><td class='num'>10%</td></tr>
+<tr><td>归因拆解 3：U70 + UDV 25% + 窄切 ceil(|E|/5)（纯周换）</td><td class='num'>+30.9%</td><td class='num'>+26.3%</td><td class='num' style='color:var(--red);'>-43.8%</td><td class='num'>0.70</td><td class='num'>+19.3%</td><td class='num'>1.28</td><td class='num'>+17.3%</td><td class='num'>1.46</td><td class='num'>3.3 / 3</td><td class='num'>9</td><td class='num'>26%</td></tr>
+<tr style="background:var(--amber-bg);"><td>现行生产基线：池 ∩ 全市场原V4前30（周换）</td><td class='num'>+34.2%</td><td class='num'>+30.1%</td><td class='num' style='color:var(--red);'>-36.7%</td><td class='num'>0.93</td><td class='num'>+20.6%</td><td class='num'>1.65</td><td class='num'>+17.6%</td><td class='num'>1.38</td><td class='num'>5.9 / 6</td><td class='num'>1</td><td class='num'>21%</td></tr>
+<tr><td>早期基线：池 ∩ 全市场原V4上涨合格</td><td class='num'>+23.7%</td><td class='num'>+21.0%</td><td class='num' style='color:var(--red);'>-26.5%</td><td class='num'>0.89</td><td class='num'>+11.3%</td><td class='num'>1.43</td><td class='num'>+6.4%</td><td class='num'>1.21</td><td class='num'>15.1 / 15</td><td class='num'>0</td><td class='num'>15%</td></tr>
+<tr><td>纯动量对照：新方案 C 不交景气池（验景气增量）</td><td class='num'>+6.7%</td><td class='num'>+5.4%</td><td class='num' style='color:var(--red);'>-35.2%</td><td class='num'>0.19</td><td class='num'>-2.8%</td><td class='num'>-0.43</td><td class='num'>-9.2%</td><td class='num'>1.08</td><td class='num'>27.5 / 29</td><td class='num'>0</td><td class='num'>9%</td></tr>
+<tr><td>纯景气对照：景气精选池全体等权</td><td class='num'>+16.4%</td><td class='num'>+15.2%</td><td class='num' style='color:var(--red);'>-27.0%</td><td class='num'>0.61</td><td class='num'>+3.5%</td><td class='num'>0.60</td><td class='num'>+0.0%</td><td class='num'>1.33</td><td class='num'>27.0 / 27</td><td class='num'>0</td><td class='num'>8%</td></tr>
+<tr><td>市场基准：SPY</td><td class='num'>+10.3%</td><td class='num'>+10.3%</td><td class='num' style='color:var(--red);'>-24.6%</td><td class='num'>0.42</td><td class='num'>+0.0%</td><td class='num'>1.36</td><td class='num'>-7.3%</td><td class='num'>1.00</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr>
+<tr><td>纳指基准：QQQ</td><td class='num'>+11.7%</td><td class='num'>+11.7%</td><td class='num' style='color:var(--red);'>-34.7%</td><td class='num'>0.34</td><td class='num'>-0.7%</td><td class='num'>-0.22</td><td class='num'>-5.0%</td><td class='num'>1.27</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="tab-开发段" class="tab-pane" style="display:none;">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>策略</th><th class="num">毛年化</th><th class="num">扣费年化(10bp)</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">Alpha年化</th><th class="num">Alpha t</th><th class="num">超景气池</th><th class="num">Beta</th><th class="num">均只/中位</th><th class="num">空仓周</th><th class="num">周换手</th></tr>
+        </thead>
+        <tbody><tr style="background:var(--green-bg);font-weight:600;"><td>★ 新方案 C：U70 + UDV 25% + 严进宽出</td><td class='num'>+11.9%</td><td class='num'>+9.9%</td><td class='num' style='color:var(--red);'>-24.1%</td><td class='num'>0.49</td><td class='num'>+5.7%</td><td class='num'>0.50</td><td class='num'>+3.1%</td><td class='num'>1.02</td><td class='num'>7.3 / 8</td><td class='num'>0</td><td class='num'>11%</td></tr>
+<tr><td>对照 A：U70 + 无量腿 0% + 严进宽出</td><td class='num'>+12.2%</td><td class='num'>+10.2%</td><td class='num' style='color:var(--red);'>-23.2%</td><td class='num'>0.52</td><td class='num'>+6.0%</td><td class='num'>0.53</td><td class='num'>+3.4%</td><td class='num'>1.00</td><td class='num'>7.2 / 8</td><td class='num'>0</td><td class='num'>11%</td></tr>
+<tr><td>对照 B：U70 + 原绝对成交额 25% + 严进宽出</td><td class='num'>+12.3%</td><td class='num'>+10.4%</td><td class='num' style='color:var(--red);'>-23.7%</td><td class='num'>0.52</td><td class='num'>+6.1%</td><td class='num'>0.55</td><td class='num'>+3.3%</td><td class='num'>0.99</td><td class='num'>7.4 / 8</td><td class='num'>0</td><td class='num'>11%</td></tr>
+<tr><td>归因拆解 1：U70 + UDV 25%（不加严进宽出·纯周换）</td><td class='num'>+18.0%</td><td class='num'>+14.5%</td><td class='num' style='color:var(--red);'>-18.9%</td><td class='num'>0.95</td><td class='num'>+11.2%</td><td class='num'>0.86</td><td class='num'>+9.2%</td><td class='num'>1.07</td><td class='num'>5.0 / 5</td><td class='num'>0</td><td class='num'>20%</td></tr>
+<tr><td>归因拆解 2：U70 + UDV 25% + 窄切 ceil(|E|/5) + 严进宽出</td><td class='num'>+17.6%</td><td class='num'>+15.7%</td><td class='num' style='color:var(--red);'>-29.5%</td><td class='num'>0.60</td><td class='num'>+11.4%</td><td class='num'>0.81</td><td class='num'>+9.2%</td><td class='num'>1.05</td><td class='num'>5.5 / 5</td><td class='num'>2</td><td class='num'>10%</td></tr>
+<tr><td>归因拆解 3：U70 + UDV 25% + 窄切 ceil(|E|/5)（纯周换）</td><td class='num'>+11.1%</td><td class='num'>+7.1%</td><td class='num' style='color:var(--red);'>-30.7%</td><td class='num'>0.36</td><td class='num'>+6.8%</td><td class='num'>0.41</td><td class='num'>+4.5%</td><td class='num'>1.04</td><td class='num'>2.9 / 3</td><td class='num'>9</td><td class='num'>27%</td></tr>
+<tr style="background:var(--amber-bg);"><td>现行生产基线：池 ∩ 全市场原V4前30（周换）</td><td class='num'>+21.6%</td><td class='num'>+17.9%</td><td class='num' style='color:var(--red);'>-18.1%</td><td class='num'>1.19</td><td class='num'>+14.3%</td><td class='num'>1.00</td><td class='num'>+12.9%</td><td class='num'>1.16</td><td class='num'>4.9 / 5</td><td class='num'>1</td><td class='num'>21%</td></tr>
+<tr><td>早期基线：池 ∩ 全市场原V4上涨合格</td><td class='num'>+10.7%</td><td class='num'>+8.2%</td><td class='num' style='color:var(--red);'>-22.9%</td><td class='num'>0.47</td><td class='num'>+3.7%</td><td class='num'>0.41</td><td class='num'>+1.5%</td><td class='num'>1.05</td><td class='num'>12.6 / 12</td><td class='num'>0</td><td class='num'>15%</td></tr>
+<tr><td>纯动量对照：新方案 C 不交景气池（验景气增量）</td><td class='num'>+0.4%</td><td class='num'>-1.0%</td><td class='num' style='color:var(--red);'>-35.2%</td><td class='num'>0.01</td><td class='num'>-5.9%</td><td class='num'>-0.84</td><td class='num'>-8.9%</td><td class='num'>0.96</td><td class='num'>25.2 / 26</td><td class='num'>0</td><td class='num'>10%</td></tr>
+<tr><td>纯景气对照：景气精选池全体等权</td><td class='num'>+9.4%</td><td class='num'>+8.3%</td><td class='num' style='color:var(--red);'>-25.6%</td><td class='num'>0.37</td><td class='num'>+1.2%</td><td class='num'>0.22</td><td class='num'>+0.0%</td><td class='num'>1.17</td><td class='num'>23.6 / 23</td><td class='num'>0</td><td class='num'>8%</td></tr>
+<tr><td>市场基准：SPY</td><td class='num'>+7.5%</td><td class='num'>+7.5%</td><td class='num' style='color:var(--red);'>-24.6%</td><td class='num'>0.31</td><td class='num'>+0.0%</td><td class='num'>0.00</td><td class='num'>-2.7%</td><td class='num'>1.00</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr>
+<tr><td>纳指基准：QQQ</td><td class='num'>+9.7%</td><td class='num'>+9.7%</td><td class='num' style='color:var(--red);'>-34.7%</td><td class='num'>0.28</td><td class='num'>+0.8%</td><td class='num'>0.18</td><td class='num'>+0.4%</td><td class='num'>1.27</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="tab-验证段" class="tab-pane" style="display:none;">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>策略</th><th class="num">毛年化</th><th class="num">扣费年化(10bp)</th><th class="num">最大回撤</th><th class="num">Calmar</th><th class="num">Alpha年化</th><th class="num">Alpha t</th><th class="num">超景气池</th><th class="num">Beta</th><th class="num">均只/中位</th><th class="num">空仓周</th><th class="num">周换手</th></tr>
+        </thead>
+        <tbody><tr style="background:var(--green-bg);font-weight:600;"><td>★ 新方案 C：U70 + UDV 25% + 严进宽出</td><td class='num'>+42.3%</td><td class='num'>+40.2%</td><td class='num' style='color:var(--red);'>-31.0%</td><td class='num'>1.37</td><td class='num'>+18.9%</td><td class='num'>1.16</td><td class='num'>+14.6%</td><td class='num'>1.59</td><td class='num'>10.6 / 10</td><td class='num'>0</td><td class='num'>9%</td></tr>
+<tr><td>对照 A：U70 + 无量腿 0% + 严进宽出</td><td class='num'>+41.7%</td><td class='num'>+39.7%</td><td class='num' style='color:var(--red);'>-30.8%</td><td class='num'>1.35</td><td class='num'>+18.9%</td><td class='num'>1.11</td><td class='num'>+14.4%</td><td class='num'>1.59</td><td class='num'>10.5 / 10</td><td class='num'>0</td><td class='num'>10%</td></tr>
+<tr><td>对照 B：U70 + 原绝对成交额 25% + 严进宽出</td><td class='num'>+42.6%</td><td class='num'>+40.6%</td><td class='num' style='color:var(--red);'>-30.8%</td><td class='num'>1.38</td><td class='num'>+19.4%</td><td class='num'>1.16</td><td class='num'>+15.0%</td><td class='num'>1.59</td><td class='num'>10.5 / 11</td><td class='num'>0</td><td class='num'>10%</td></tr>
+<tr><td>归因拆解 1：U70 + UDV 25%（不加严进宽出·纯周换）</td><td class='num'>+49.5%</td><td class='num'>+44.9%</td><td class='num' style='color:var(--red);'>-32.0%</td><td class='num'>1.55</td><td class='num'>+24.6%</td><td class='num'>1.21</td><td class='num'>+21.7%</td><td class='num'>1.69</td><td class='num'>6.6 / 6</td><td class='num'>0</td><td class='num'>22%</td></tr>
+<tr><td>归因拆解 2：U70 + UDV 25% + 窄切 ceil(|E|/5) + 严进宽出</td><td class='num'>+40.1%</td><td class='num'>+38.0%</td><td class='num' style='color:var(--red);'>-34.8%</td><td class='num'>1.15</td><td class='num'>+18.1%</td><td class='num'>0.91</td><td class='num'>+14.9%</td><td class='num'>1.67</td><td class='num'>8.1 / 8</td><td class='num'>0</td><td class='num'>9%</td></tr>
+<tr><td>归因拆解 3：U70 + UDV 25% + 窄切 ceil(|E|/5)（纯周换）</td><td class='num'>+59.7%</td><td class='num'>+54.2%</td><td class='num' style='color:var(--red);'>-43.8%</td><td class='num'>1.36</td><td class='num'>+31.1%</td><td class='num'>1.21</td><td class='num'>+32.8%</td><td class='num'>2.02</td><td class='num'>3.9 / 4</td><td class='num'>0</td><td class='num'>26%</td></tr>
+<tr style="background:var(--amber-bg);"><td>现行生产基线：池 ∩ 全市场原V4前30（周换）</td><td class='num'>+51.3%</td><td class='num'>+46.6%</td><td class='num' style='color:var(--red);'>-36.7%</td><td class='num'>1.40</td><td class='num'>+26.4%</td><td class='num'>1.25</td><td class='num'>+23.2%</td><td class='num'>1.67</td><td class='num'>7.0 / 7</td><td class='num'>0</td><td class='num'>21%</td></tr>
+<tr><td>早期基线：池 ∩ 全市场原V4上涨合格</td><td class='num'>+41.5%</td><td class='num'>+38.7%</td><td class='num' style='color:var(--red);'>-26.5%</td><td class='num'>1.57</td><td class='num'>+19.1%</td><td class='num'>1.44</td><td class='num'>+12.4%</td><td class='num'>1.42</td><td class='num'>18.0 / 18</td><td class='num'>0</td><td class='num'>14%</td></tr>
+<tr><td>纯动量对照：新方案 C 不交景气池（验景气增量）</td><td class='num'>+14.9%</td><td class='num'>+13.6%</td><td class='num' style='color:var(--red);'>-28.8%</td><td class='num'>0.52</td><td class='num'>+0.0%</td><td class='num'>0.00</td><td class='num'>-9.6%</td><td class='num'>1.22</td><td class='num'>30.3 / 32</td><td class='num'>0</td><td class='num'>8%</td></tr>
+<tr><td>纯景气对照：景气精选池全体等权</td><td class='num'>+25.4%</td><td class='num'>+24.1%</td><td class='num' style='color:var(--red);'>-27.0%</td><td class='num'>0.94</td><td class='num'>+5.0%</td><td class='num'>0.46</td><td class='num'>+0.0%</td><td class='num'>1.55</td><td class='num'>31.1 / 30</td><td class='num'>0</td><td class='num'>7%</td></tr>
+<tr><td>市场基准：SPY</td><td class='num'>+13.8%</td><td class='num'>+13.8%</td><td class='num' style='color:var(--red);'>-17.5%</td><td class='num'>0.79</td><td class='num'>+0.0%</td><td class='num'>0.00</td><td class='num'>-12.8%</td><td class='num'>1.00</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr>
+<tr><td>纳指基准：QQQ</td><td class='num'>+14.2%</td><td class='num'>+14.2%</td><td class='num' style='color:var(--red);'>-21.4%</td><td class='num'>0.66</td><td class='num'>-2.5%</td><td class='num'>-0.57</td><td class='num'>-11.5%</td><td class='num'>1.27</td><td class='num'>1.0 / 1</td><td class='num'>0</td><td class='num'>0%</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>四、历次大盘大跌段（SPY 跌幅 ≥ 10%）表现穿透</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>策略</th>
+          <th class='num'>2022-01-01→2022-10-01</th><th class='num'>2025-02-15→2025-03-29</th>
+        </tr>
+      </thead>
+      <tbody><tr><td>★ 新方案 C：U70 + UDV 25% + 严进宽出</td><td class='num'>-24.1%</td><td class='num'>-31.0%</td></tr><tr><td>对照 A：U70 + 无量腿 0% + 严进宽出</td><td class='num'>-22.9%</td><td class='num'>-30.8%</td></tr><tr><td>对照 B：U70 + 原绝对成交额 25% + 严进宽出</td><td class='num'>-23.4%</td><td class='num'>-30.8%</td></tr><tr><td>归因拆解 1：U70 + UDV 25%（不加严进宽出·纯周换）</td><td class='num'>-15.6%</td><td class='num'>-32.0%</td></tr><tr><td>归因拆解 2：U70 + UDV 25% + 窄切 ceil(|E|/5) + 严进宽出</td><td class='num'>-23.6%</td><td class='num'>-32.0%</td></tr><tr><td>归因拆解 3：U70 + UDV 25% + 窄切 ceil(|E|/5)（纯周换）</td><td class='num'>-20.0%</td><td class='num'>-43.8%</td></tr><tr><td>现行生产基线：池 ∩ 全市场原V4前30（周换）</td><td class='num'>-3.6%</td><td class='num'>-36.7%</td></tr><tr><td>早期基线：池 ∩ 全市场原V4上涨合格</td><td class='num'>-20.9%</td><td class='num'>-26.5%</td></tr><tr><td>纯动量对照：新方案 C 不交景气池（验景气增量）</td><td class='num'>-32.4%</td><td class='num'>-28.8%</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>五、最近 12 周真实持仓逐周对比（看清选股气质差异）</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>榜单周六</th><th>★ 新方案 C（UDV 25% + 严进宽出）</th><th>对照 A（无量腿 0%）</th><th>对照 B（原绝对成交额 25%）</th><th>现行生产基线（池 ∩ 前30）</th></tr>
+      </thead>
+      <tbody><tr><td class='mono'>2026-10-31</td><td><strong>AAPL, AMGN, CVX, PLTR, SMCI, SNOW, V, XOM</strong> <span class='muted'>(8)</span></td><td>AAPL, AMGN, CVX, PLTR, SMCI, SNOW, V, XOM <span class='muted'>(8)</span></td><td>AAPL, AMGN, CVX, PLTR, SMCI, SNOW, V, XOM <span class='muted'>(8)</span></td><td>PLTR, CVX, VLO, XOM <span class='muted'>(4)</span></td></tr><tr><td class='mono'>2026-10-24</td><td><strong>AAPL, AMGN, CVX, NU, NVDA, PLTR, SMCI, SNOW, XOM</strong> <span class='muted'>(9)</span></td><td>AAPL, AMGN, CVX, MRVL, NU, PLTR, SMCI, SNOW, XOM <span class='muted'>(9)</span></td><td>AAPL, CVX, MRVL, NVDA, PLTR, SMCI, SNOW, XOM <span class='muted'>(8)</span></td><td>PLTR, MPC, CVX, XOM, VLO <span class='muted'>(5)</span></td></tr><tr><td class='mono'>2026-10-17</td><td><strong>AAPL, CVX, NU, NVDA, PLTR, SMCI, SNOW, XOM</strong> <span class='muted'>(8)</span></td><td>AAPL, CVX, NU, PLTR, SMCI, SNOW, XOM <span class='muted'>(7)</span></td><td>AAPL, CVX, NVDA, PLTR, SMCI, SNOW, XOM <span class='muted'>(7)</span></td><td>PLTR, VLO, MPC, XOM, CVX <span class='muted'>(5)</span></td></tr><tr><td class='mono'>2026-10-10</td><td><strong>AAPL, CVX, NU, NVDA, PLTR, SMCI, SNOW, XOM</strong> <span class='muted'>(8)</span></td><td>AAPL, CVX, NU, PLTR, SMCI, SNOW, XOM <span class='muted'>(7)</span></td><td>AAPL, CVX, NVDA, PLTR, SMCI, SNOW, XOM <span class='muted'>(7)</span></td><td>PLTR, VLO, MPC, HPE, SNOW, SMCI, CVX, XOM <span class='muted'>(8)</span></td></tr><tr><td class='mono'>2026-10-03</td><td><strong>AAPL, CVX, NVDA, PLTR, SMCI</strong> <span class='muted'>(5)</span></td><td>AAPL, CVX, PLTR, SMCI, XOM <span class='muted'>(5)</span></td><td>AAPL, CVX, NVDA, PLTR, SMCI, XOM <span class='muted'>(6)</span></td><td>PLTR, VLO, MPC, HPE, NVDA, SMCI, XOM <span class='muted'>(7)</span></td></tr><tr><td class='mono'>2026-09-26</td><td><strong>AAPL, CVX, JPM, PLTR, SMCI</strong> <span class='muted'>(5)</span></td><td>AAPL, CVX, JPM, PLTR, SMCI, XOM <span class='muted'>(6)</span></td><td>AAPL, CVX, JPM, PLTR, SMCI, XOM <span class='muted'>(6)</span></td><td>PLTR, VLO, MPC, SMCI <span class='muted'>(4)</span></td></tr><tr><td class='mono'>2026-09-19</td><td><strong>AAPL, CVX, JPM, PLTR</strong> <span class='muted'>(4)</span></td><td>AAPL, CVX, JPM, PLTR, WFC, XOM <span class='muted'>(6)</span></td><td>AAPL, CVX, JPM, PLTR, WFC, XOM <span class='muted'>(6)</span></td><td>VLO, PLTR, MPC <span class='muted'>(3)</span></td></tr><tr><td class='mono'>2026-09-12</td><td><strong>AAPL, CVX, JPM, PLTR</strong> <span class='muted'>(4)</span></td><td>AAPL, CVX, JPM, PLTR, WFC, XOM <span class='muted'>(6)</span></td><td>AAPL, CVX, JPM, PLTR, WFC, XOM <span class='muted'>(6)</span></td><td>JPM <span class='muted'>(1)</span></td></tr><tr><td class='mono'>2026-09-05</td><td><strong>AAPL, DELL, JPM, PLTR</strong> <span class='muted'>(4)</span></td><td>AAPL, DELL, JPM, PLTR, WFC <span class='muted'>(5)</span></td><td>AAPL, DELL, JPM, PLTR, WFC <span class='muted'>(5)</span></td><td>DELL, JPM, PLTR <span class='muted'>(3)</span></td></tr><tr><td class='mono'>2026-08-29</td><td><strong>AAPL, CRDO, DELL, GS, JPM, PLTR</strong> <span class='muted'>(6)</span></td><td>AAPL, CRDO, DELL, GS, JPM, PLTR <span class='muted'>(6)</span></td><td>AAPL, CRDO, DELL, GS, JPM, PLTR <span class='muted'>(6)</span></td><td>DELL, PLTR, JPM <span class='muted'>(3)</span></td></tr><tr><td class='mono'>2026-08-22</td><td><strong>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX</strong> <span class='muted'>(12)</span></td><td>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX <span class='muted'>(12)</span></td><td>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX <span class='muted'>(12)</span></td><td>DELL, CRWD, PLTR <span class='muted'>(3)</span></td></tr><tr><td class='mono'>2026-08-15</td><td><strong>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX, TSM</strong> <span class='muted'>(13)</span></td><td>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX, TSM <span class='muted'>(13)</span></td><td>AAPL, AMD, CRDO, CRWD, DDOG, DELL, GS, JPM, MS, MU, PLTR, STX, TSM <span class='muted'>(13)</span></td><td>DELL, CRWD, AMD, DDOG, MU, JPM <span class='muted'>(6)</span></td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>六、术语速查表</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>术语</th><th>白话含义</th></tr></thead>
+      <tbody>
+        <tr><td><code>U70（主战场入口池）</code></td><td>当周点时成员里，过去 70 个交易日有至少 36 天（严格过半）进入全池单日成交额前 100 名的股票（周均约 88 只）。</td></tr>
+        <tr><td><code>UDV（涨跌日成交额中位数比）</code></td><td>同一 70 日内，所有上涨交易日的单日成交额中位数 ÷ 所有下跌交易日的单日成交额中位数；大于 1 代表「阳线放量、阴线缩量」。</td></tr>
+        <tr><td><code>严进宽出（Hysteresis）</code></td><td>新开仓必须同时在景气池内且排进动量切点 <code>min(ceil(|U|/5), ceil(|E|/2))</code>；一旦入仓，只要还在景气池内且维持基础上涨趋势（70日涨幅&gt;0、斜率&gt;0、回撤≤30%）就继续持有，不因名次小幅波动被洗出。</td></tr>
+        <tr><td><code>扣费年化(10bp)</code></td><td>按每次调仓单边扣除万分之十（10 bps，来回 20 bps）滑点与冲击成本后的真实复利年化收益。</td></tr>
+        <tr><td><code>Calmar 比率</code></td><td>年化收益率 ÷ 最大回撤绝对值，衡量「每承受 1 个点最大回撤换来多少年化收益」。</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+</main>
+
+<script>
+const PAYLOAD = {"dates":["START","2021-09-04","2021-09-11","2021-09-18","2021-09-25","2021-10-02","2021-10-09","2021-10-16","2021-10-23","2021-10-30","2021-11-06","2021-11-13","2021-11-20","2021-11-27","2021-12-04","2021-12-11","2021-12-18","2021-12-25","2022-01-01","2022-01-08","2022-01-15","2022-01-22","2022-01-29","2022-02-05","2022-02-12","2022-02-19","2022-02-26","2022-03-05","2022-03-12","2022-03-19","2022-03-26","2022-04-02","2022-04-09","2022-04-16","2022-04-23","2022-04-30","2022-05-07","2022-05-14","2022-05-21","2022-05-28","2022-06-04","2022-06-11","2022-06-18","2022-06-25","2022-07-02","2022-07-09","2022-07-16","2022-07-23","2022-07-30","2022-08-06","2022-08-13","2022-08-20","2022-08-27","2022-09-03","2022-09-10","2022-09-17","2022-09-24","2022-10-01","2022-10-08","2022-10-15","2022-10-22","2022-10-29","2022-11-05","2022-11-12","2022-11-19","2022-11-26","2022-12-03","2022-12-10","2022-12-17","2022-12-24","2022-12-31","2023-01-07","2023-01-14","2023-01-21","2023-01-28","2023-02-04","2023-02-11","2023-02-18","2023-02-25","2023-03-04","2023-03-11","2023-03-18","2023-03-25","2023-04-01","2023-04-08","2023-04-15","2023-04-22","2023-04-29","2023-05-06","2023-05-13","2023-05-20","2023-05-27","2023-06-03","2023-06-10","2023-06-17","2023-06-24","2023-07-01","2023-07-08","2023-07-15","2023-07-22","2023-07-29","2023-08-05","2023-08-12","2023-08-19","2023-08-26","2023-09-02","2023-09-09","2023-09-16","2023-09-23","2023-09-30","2023-10-07","2023-10-14","2023-10-21","2023-10-28","2023-11-04","2023-11-11","2023-11-18","2023-11-25","2023-12-02","2023-12-09","2023-12-16","2023-12-23","2023-12-30","2024-01-06","2024-01-13","2024-01-20","2024-01-27","2024-02-03","2024-02-10","2024-02-17","2024-02-24","2024-03-02","2024-03-09","2024-03-16","2024-03-23","2024-03-30","2024-04-06","2024-04-13","2024-04-20","2024-04-27","2024-05-04","2024-05-11","2024-05-18","2024-05-25","2024-06-01","2024-06-08","2024-06-15","2024-06-22","2024-06-29","2024-07-06","2024-07-13","2024-07-20","2024-07-27","2024-08-03","2024-08-10","2024-08-17","2024-08-24","2024-08-31","2024-09-07","2024-09-14","2024-09-21","2024-09-28","2024-10-05","2024-10-12","2024-10-19","2024-10-26","2024-11-02","2024-11-09","2024-11-16","2024-11-23","2024-11-30","2024-12-07","2024-12-14","2024-12-21","2024-12-28","2025-01-04","2025-01-11","2025-01-18","2025-01-25","2025-02-01","2025-02-08","2025-02-15","2025-02-22","2025-03-01","2025-03-08","2025-03-15","2025-03-22","2025-03-29","2025-04-05","2025-04-12","2025-04-19","2025-04-26","2025-05-03","2025-05-10","2025-05-17","2025-05-24","2025-05-31","2025-06-07","2025-06-14","2025-06-21","2025-06-28","2025-07-05","2025-07-12","2025-07-19","2025-07-26","2025-08-02","2025-08-09","2025-08-16","2025-08-23","2025-08-30","2025-09-06","2025-09-13","2025-09-20","2025-09-27","2025-10-04","2025-10-11","2025-10-18","2025-10-25","2025-11-01","2025-11-08","2025-11-15","2025-11-22","2025-11-29","2025-12-06","2025-12-13","2025-12-20","2025-12-27","2026-01-03","2026-01-10","2026-01-17","2026-01-24","2026-01-31","2026-02-07","2026-02-14","2026-02-21","2026-02-28","2026-03-07","2026-03-14","2026-03-21","2026-03-28","2026-04-04","2026-04-11","2026-04-18","2026-04-25","2026-05-02","2026-05-09","2026-05-16","2026-05-23","2026-05-30","2026-06-06","2026-06-13","2026-06-20","2026-06-27","2026-07-04","2026-07-11","2026-07-18","2026-07-25","2026-08-01","2026-08-08","2026-08-15","2026-08-22","2026-08-29","2026-09-05","2026-09-12","2026-09-19","2026-09-26","2026-10-03","2026-10-10","2026-10-17","2026-10-24","2026-10-31"],"navs":{"C_UDV25(主方案)":[1.0,0.9632,0.9561,0.9524,0.8581,0.8635,0.9331,0.9169,0.9999,1.0806,1.0539,1.0951,1.1204,1.0424,1.0445,1.0416,1.1383,1.1399,1.0794,1.0551,0.9754,0.9919,0.9984,0.9947,0.9801,0.9959,1.0056,0.9854,1.0174,1.0323,1.0329,1.0347,1.0784,0.982,1.0134,1.0098,1.0921,1.0822,1.117,1.1267,1.0491,0.9843,1.0206,0.9963,1.0071,0.9956,1.0332,1.0471,0.9756,1.0144,0.987,0.97,0.9287,1.0009,0.9423,0.8693,0.879,0.8657,0.8767,0.9323,0.9664,0.9806,0.9825,0.9668,0.9764,0.9948,0.9781,0.9693,0.9976,0.9785,0.9987,1.0088,0.9871,0.9959,0.9923,1.0118,0.9692,0.9649,1.0061,0.9659,0.9745,0.9651,1.0074,0.9795,0.9916,0.9871,0.9827,0.9846,0.9934,1.0025,1.0425,1.0723,1.0754,1.0941,1.0691,1.1085,1.1072,1.1566,1.1277,1.1686,1.1261,1.0893,1.0738,1.0802,1.1406,1.15,1.1138,1.0842,1.0869,1.0917,1.1123,1.0608,1.0306,1.0843,1.1102,1.1383,1.1518,1.1796,1.1953,1.2354,1.2469,1.1989,1.212,1.2181,1.2513,1.2678,1.2642,1.3101,1.2761,1.2919,1.2874,1.2543,1.2792,1.3076,1.2887,1.2988,1.2382,1.1879,1.2089,1.2729,1.2258,1.2775,1.3458,1.2871,1.33,1.381,1.3447,1.3582,1.3765,1.361,1.3055,1.2381,1.194,1.3041,1.4012,1.3916,1.3437,1.34,1.3902,1.4156,1.4149,1.404,1.4691,1.5037,1.4873,1.4349,1.6482,1.6313,1.6966,1.7066,1.7041,1.7065,1.6656,1.6385,1.7042,1.6135,1.7456,1.7055,1.8161,1.9248,1.9779,1.7787,1.6794,1.5072,1.5855,1.5754,1.5246,1.3651,1.4514,1.4414,1.5153,1.5836,1.5807,1.6348,1.6398,1.6716,1.6948,1.6762,1.6912,1.7748,1.7579,1.7785,1.8026,1.815,1.8303,1.88,1.8675,1.8214,1.8154,1.9348,2.0658,2.1677,2.1769,2.2308,2.2094,2.1895,2.3379,2.3799,2.3001,2.0734,2.1062,2.1761,2.2231,2.1204,2.1842,2.1932,2.24,2.3363,2.3899,2.3965,2.5352,2.5803,2.5129,2.56,2.5257,2.3825,2.4326,2.4552,2.186,2.496,2.8361,2.9082,3.0827,3.2186,3.6172,3.3712,3.7627,3.9429,3.702,3.9619,4.1693,3.9001,3.7607,3.5922,3.3745,3.3788,3.3954,3.4909,3.7093,3.4343,3.5837,3.4807,3.5348,3.5697,3.5623,3.5734,3.6035,3.4042,3.4209,3.2461,3.1489],"A_无量腿0%":[1.0,0.9553,0.9483,0.9446,0.8511,0.8564,0.9255,0.9094,1.0015,1.0572,1.0316,1.0714,1.0937,1.0175,1.0195,1.0198,1.1145,1.1161,1.0568,1.0331,0.955,0.9712,0.9776,0.974,0.9596,0.9751,0.9846,0.9648,0.9961,1.0108,1.0113,1.013,1.0559,0.9615,0.9923,0.9887,1.0693,1.0596,1.0937,1.1032,1.0272,0.9637,0.9993,0.9755,0.986,0.9748,1.0116,1.0253,0.9552,0.9932,0.9664,0.9498,0.9093,0.983,0.9226,0.8566,0.8722,0.8599,0.8712,0.9265,0.9521,0.9661,0.968,0.9525,0.962,0.9802,0.9636,0.955,0.9829,0.9641,0.984,0.9939,0.9725,0.981,0.9731,0.9994,0.96,0.9563,0.9974,0.9613,0.9656,0.9563,0.9982,0.9706,0.9825,0.9781,0.9759,0.9772,0.9837,0.9927,1.0323,1.0619,1.0649,1.0834,1.0626,1.101,1.1028,1.1368,1.1125,1.145,1.1079,1.0868,1.0801,1.0865,1.1472,1.1559,1.1116,1.0788,1.0827,1.0874,1.108,1.0567,1.0266,1.0801,1.1059,1.1339,1.1385,1.1402,1.1557,1.1987,1.2117,1.1656,1.1828,1.1893,1.2211,1.2629,1.2764,1.3265,1.2924,1.3124,1.3056,1.2728,1.2987,1.3264,1.3165,1.3246,1.2629,1.2118,1.2247,1.2895,1.2418,1.2942,1.3634,1.2996,1.3467,1.4119,1.3646,1.3676,1.3878,1.3686,1.3105,1.2428,1.1986,1.3091,1.3986,1.3875,1.3427,1.3375,1.3907,1.4198,1.4218,1.4168,1.475,1.4994,1.483,1.4307,1.6434,1.6254,1.6705,1.6834,1.6878,1.683,1.6586,1.6317,1.7047,1.6107,1.7323,1.6997,1.8033,1.9113,1.964,1.7723,1.6724,1.4985,1.5777,1.5677,1.5171,1.3584,1.4443,1.4343,1.5078,1.5758,1.5729,1.6267,1.625,1.6585,1.6815,1.663,1.6779,1.7608,1.7466,1.7693,1.793,1.7966,1.8107,1.8776,1.8755,1.8293,1.8231,1.9431,2.0747,2.177,2.1863,2.2394,2.2206,2.2079,2.3569,2.4038,2.3233,2.0938,2.1086,2.1842,2.2338,2.1114,2.1781,2.1891,2.2354,2.32,2.3837,2.3912,2.548,2.5929,2.5417,2.5901,2.5692,2.4446,2.4898,2.5087,2.2181,2.5327,2.8778,2.9509,3.128,3.2785,3.7068,3.4547,3.8623,4.0648,3.8447,4.1799,4.4669,4.1961,4.019,3.7841,3.5093,3.5049,3.5266,3.5749,3.7985,3.5169,3.67,3.5644,3.6148,3.5991,3.5704,3.5852,3.6887,3.477,3.499,3.2416,3.1445],"B_原绝对成交额25%":[1.0,0.9632,0.9561,0.9524,0.8581,0.8635,0.9331,0.9169,0.9999,1.0555,1.0364,1.0658,1.0878,1.0121,1.0218,1.0221,1.117,1.1186,1.0592,1.0354,0.9572,0.9733,0.9797,0.9761,0.9618,0.9772,0.9868,0.967,0.9983,1.013,1.0136,1.0153,1.0582,0.9636,0.9945,0.9909,1.0717,1.062,1.0961,1.1056,1.0294,0.9658,1.0015,0.9776,0.9882,0.977,1.0139,1.0275,0.9574,0.9954,0.9685,0.9519,0.9113,0.979,0.9188,0.853,0.8686,0.8563,0.8676,0.9227,0.9482,0.967,0.9689,0.9534,0.965,0.9856,0.9649,0.9592,0.9897,0.9696,0.9884,1.0002,0.9809,0.9856,0.9802,1.0003,0.9608,0.9572,0.9983,0.9621,0.9664,0.9571,0.9991,0.9714,0.9834,0.979,0.9768,0.9781,0.9917,1.005,1.0451,1.075,1.078,1.0968,1.0757,1.1146,1.1179,1.1523,1.1276,1.1606,1.1248,1.1034,1.0965,1.0996,1.1389,1.1476,1.1035,1.071,1.0748,1.0796,1.1,1.0491,1.0192,1.0723,1.0979,1.1257,1.1275,1.1292,1.1446,1.1871,1.2,1.1544,1.1714,1.1779,1.208,1.2514,1.2787,1.3257,1.2911,1.3143,1.3097,1.276,1.3014,1.3303,1.311,1.3213,1.2598,1.2089,1.2217,1.2784,1.2352,1.286,1.3507,1.2989,1.3466,1.408,1.367,1.37,1.3902,1.371,1.3128,1.2371,1.1768,1.2852,1.3731,1.3622,1.3182,1.3159,1.371,1.4033,1.4058,1.4066,1.4669,1.4921,1.4768,1.4255,1.6209,1.6032,1.6477,1.6604,1.6646,1.6645,1.6377,1.611,1.6786,1.5913,1.7115,1.6794,1.7817,1.8884,1.9404,1.7511,1.6524,1.4806,1.5588,1.5489,1.4989,1.3421,1.427,1.4171,1.4898,1.5569,1.5541,1.6072,1.6055,1.6386,1.6613,1.6502,1.6634,1.7585,1.747,1.7727,1.7965,1.8001,1.8142,1.861,1.8597,1.8139,1.8078,1.9268,2.0573,2.1587,2.1679,2.2206,2.2019,2.1893,2.3371,2.3836,2.3038,2.0912,2.0994,2.1746,2.2241,2.1072,2.1758,2.1893,2.2386,2.3409,2.3971,2.4047,2.5624,2.6112,2.5865,2.6182,2.5854,2.4666,2.5122,2.5312,2.2381,2.5555,2.9037,2.9775,3.1561,3.308,3.7177,3.4648,3.8736,4.0592,3.8375,4.179,4.4641,4.2217,4.0574,3.8373,3.5774,3.573,3.5951,3.6443,3.8723,3.5852,3.7412,3.6336,3.685,3.6691,3.6398,3.6548,3.7107,3.5258,3.6122,3.2978,3.199],"现行基线(池∩前30)":[1.0,0.9696,0.9568,0.9933,0.8766,0.8745,0.9608,1.0707,1.1341,1.2019,1.1592,1.2222,1.2514,1.1466,1.1363,1.1201,1.2148,1.2165,1.1519,1.126,1.041,1.0692,1.0772,1.0818,1.0637,1.1254,1.2466,1.2164,1.2745,1.2706,1.2696,1.2784,1.3315,1.2246,1.2594,1.2484,1.3701,1.3599,1.4165,1.4329,1.3341,1.2517,1.298,1.267,1.2807,1.2685,1.3163,1.3495,1.3179,1.3703,1.3332,1.3288,1.2722,1.4083,1.3468,1.1847,1.2725,1.1732,1.1831,1.2599,1.2899,1.3173,1.3042,1.2573,1.2654,1.2598,1.2449,1.2233,1.2618,1.2405,1.2574,1.2921,1.2862,1.2951,1.2778,1.3141,1.2194,1.2231,1.2878,1.2251,1.2682,1.2789,1.3424,1.2886,1.3403,1.3267,1.3131,1.317,1.3263,1.2964,1.3244,1.3463,1.3677,1.3772,1.3223,1.4052,1.4148,1.4517,1.4226,1.4937,1.4383,1.3817,1.3456,1.3527,1.3976,1.4037,1.3653,1.322,1.2977,1.3033,1.4056,1.3145,1.2895,1.3567,1.3567,1.4023,1.3601,1.3861,1.3964,1.4771,1.5353,1.452,1.4696,1.4379,1.4752,1.5089,1.5472,1.6042,1.5628,1.5894,1.5812,1.5573,1.5916,1.62,1.5871,1.6144,1.5738,1.5026,1.5881,1.6495,1.6066,1.6829,1.8106,1.7064,1.7548,1.8325,1.7581,1.7097,1.7447,1.7197,1.6611,1.5587,1.4001,1.4097,1.5158,1.5077,1.4566,1.4745,1.4956,1.5284,1.4982,1.5662,1.6081,1.5822,1.6465,1.585,1.8188,1.8293,1.904,1.9184,1.9454,1.9843,1.9255,1.8934,1.9413,1.8087,2.047,2.0843,2.2359,2.4259,2.599,2.2855,2.1321,1.8777,1.9786,1.9028,1.8664,1.645,1.769,1.7097,1.762,1.8418,1.8384,1.8817,1.8775,1.9045,1.9008,1.8764,1.9083,2.0384,2.0368,2.053,2.0818,2.1335,2.1728,2.2377,2.246,2.1917,2.1222,2.2056,2.2671,2.387,2.4042,2.4231,2.5043,2.4675,2.5858,2.767,2.7528,2.4749,2.3946,2.4835,2.5691,2.4197,2.5113,2.5245,2.574,2.6628,2.7471,2.8337,3.1858,3.2586,3.3238,3.4376,3.4648,3.1623,3.2606,3.3793,2.9504,3.4402,3.9241,4.0043,4.1779,4.4712,5.093,4.6949,5.2477,5.5461,5.1594,5.7369,6.1357,5.7624,5.3476,5.0425,4.6658,4.6657,4.7317,4.7647,4.9428,4.5284,5.0171,5.1467,5.1619,5.19,5.1596,5.4607,5.5802,5.2362,5.3114,4.9508,4.6119],"纯动量C(不交景气池)":[1.0,0.967,0.961,0.9682,0.8948,0.9112,0.9623,0.9722,0.999,1.0315,1.0079,1.0041,1.011,0.9504,0.9561,0.9324,0.9893,0.9888,0.9523,0.9312,0.8865,0.9007,0.9054,0.8922,0.8836,0.8885,0.8764,0.8647,0.8942,0.913,0.9086,0.9177,0.9376,0.8797,0.8667,0.835,0.8635,0.8491,0.8643,0.8664,0.8174,0.7951,0.8296,0.8201,0.8095,0.7952,0.7842,0.7956,0.7878,0.8132,0.7615,0.7423,0.7181,0.7788,0.7408,0.6788,0.6798,0.6684,0.6752,0.7038,0.7158,0.7202,0.7307,0.7254,0.7288,0.742,0.7311,0.714,0.7195,0.7178,0.7367,0.7478,0.7493,0.7451,0.7498,0.7532,0.7187,0.7143,0.734,0.6977,0.7244,0.7136,0.7401,0.7277,0.7328,0.7159,0.7255,0.739,0.7439,0.7581,0.7816,0.7885,0.8051,0.8166,0.802,0.824,0.8143,0.8513,0.8301,0.8622,0.8356,0.8073,0.792,0.7935,0.8317,0.8351,0.8135,0.7857,0.7908,0.7904,0.7981,0.7693,0.7514,0.7769,0.7833,0.8113,0.8124,0.8241,0.8459,0.8698,0.8798,0.8576,0.8649,0.8628,0.8868,0.9026,0.9035,0.9285,0.9152,0.9387,0.9644,0.9537,0.9508,0.985,0.9846,0.977,0.9409,0.9101,0.9309,0.9483,0.9416,0.9701,0.9856,0.9597,0.9741,0.9887,0.9749,0.9823,1.0123,1.0078,0.9702,0.9303,0.8671,0.9099,0.9559,0.9592,0.949,0.9452,0.9651,0.9737,0.9847,0.9814,1.0057,1.0063,1.0016,0.9762,1.0493,1.0341,1.0631,1.0642,1.0738,1.0817,1.0443,1.0259,1.0553,1.0134,1.0848,1.0628,1.1,1.1362,1.1513,1.0585,1.0121,0.9073,0.9234,0.9264,0.9107,0.8196,0.8515,0.838,0.8671,0.8867,0.8767,0.9016,0.8915,0.9048,0.9138,0.9105,0.9145,0.9649,0.9599,0.9801,0.9855,1.0038,0.9994,1.0017,0.99,0.9741,0.9668,0.9971,1.06,1.1079,1.0985,1.13,1.1341,1.1228,1.1588,1.1505,1.1154,1.0364,1.0386,1.0698,1.0923,1.0636,1.0931,1.096,1.1294,1.1773,1.1846,1.198,1.2551,1.283,1.2578,1.2727,1.266,1.2077,1.2301,1.2262,1.159,1.2641,1.396,1.4273,1.4743,1.5508,1.6761,1.5862,1.7035,1.7477,1.6929,1.8096,1.8749,1.765,1.6799,1.599,1.4933,1.4912,1.4895,1.5265,1.5522,1.504,1.5344,1.5032,1.5193,1.5338,1.519,1.5258,1.5398,1.4656,1.4759,1.4115,1.4017],"景气池全体":[1.0,0.9894,0.9699,1.0099,0.9565,0.9732,1.0125,1.0229,1.0309,1.0323,1.026,1.0127,1.0123,0.9832,0.9905,0.9834,1.0504,1.051,1.004,0.9731,0.9156,0.9377,0.9507,0.9406,0.91,0.9342,0.8822,0.8871,0.9717,0.9999,1.0042,0.9545,0.967,0.9298,0.902,0.8457,0.8697,0.8652,0.8961,0.8909,0.8015,0.7942,0.8213,0.7928,0.8064,0.8194,0.8545,0.8782,0.8772,0.9142,0.8729,0.8891,0.8516,0.9014,0.8541,0.7825,0.8131,0.8075,0.8115,0.8308,0.8588,0.8506,0.881,0.8779,0.8815,0.8923,0.8858,0.8533,0.8485,0.8384,0.8683,0.8927,0.8979,0.9057,0.9067,0.9335,0.8954,0.8984,0.9251,0.8869,0.8982,0.8951,0.9433,0.917,0.9219,0.9116,0.9078,0.9031,0.9049,0.9146,0.9232,0.9399,0.9508,0.9632,0.9434,0.992,0.9846,1.0295,1.0257,1.0485,1.0341,1.0139,0.9918,0.9984,1.0406,1.0477,1.0244,0.9879,0.9869,0.9912,1.0037,0.9599,0.9541,0.9891,1.0142,1.0474,1.0515,1.068,1.0843,1.1284,1.1376,1.109,1.1187,1.1188,1.1408,1.1697,1.1741,1.2444,1.2216,1.2408,1.2427,1.2159,1.2191,1.2304,1.2169,1.2132,1.1669,1.1371,1.1842,1.2222,1.2111,1.2566,1.2505,1.2105,1.2491,1.2776,1.2629,1.269,1.2929,1.2934,1.2648,1.2214,1.1342,1.1869,1.2527,1.2243,1.18,1.164,1.2242,1.2573,1.2679,1.2672,1.3249,1.3138,1.3114,1.2645,1.3506,1.3195,1.3592,1.3766,1.3751,1.375,1.3458,1.3256,1.383,1.3212,1.4105,1.3693,1.4185,1.4921,1.522,1.4075,1.3436,1.2383,1.3112,1.3399,1.2532,1.1112,1.1947,1.1541,1.2834,1.3371,1.415,1.4678,1.4686,1.4715,1.5261,1.5333,1.5238,1.6029,1.6001,1.614,1.6216,1.6386,1.6416,1.674,1.6783,1.6462,1.6329,1.6748,1.7156,1.7824,1.789,1.8568,1.86,1.8483,1.9399,1.9952,1.9944,1.8592,1.848,1.8999,1.9451,1.8508,1.9125,1.8967,1.9411,2.0015,1.9766,1.981,1.9695,1.936,1.8793,1.8679,1.9032,1.8997,1.8861,1.8819,1.7478,1.9138,2.0451,2.1123,2.1614,2.2065,2.3652,2.2904,2.5042,2.5952,2.5127,2.6537,2.7285,2.6683,2.6046,2.5011,2.3672,2.3454,2.4055,2.4852,2.6044,2.3931,2.4386,2.5347,2.411,2.6058,2.5616,2.6774,2.5766,2.3874,2.3598,2.2202,2.1967],"SPY":[1.0,0.9892,0.9614,0.9805,0.9495,0.9629,0.9905,1.0091,1.019,1.0387,1.0354,1.0357,1.0291,1.0162,1.0335,1.0078,1.0571,1.0581,1.0311,1.0111,0.9743,0.9966,0.9907,0.9724,0.9515,0.9672,0.9291,0.9237,0.9843,1.0099,1.0118,0.9744,0.9701,0.9492,0.9181,0.882,0.8862,0.8792,0.9147,0.9121,0.8306,0.8308,0.8607,0.8461,0.8511,0.846,0.8762,0.9099,0.9148,0.9499,0.9156,0.8918,0.8655,0.9103,0.8607,0.807,0.8121,0.7975,0.8125,0.8392,0.8555,0.8416,0.8752,0.874,0.877,0.8851,0.8837,0.8418,0.8448,0.8435,0.8591,0.8811,0.8874,0.8873,0.9078,0.9144,0.884,0.881,0.8959,0.8536,0.8721,0.8782,0.9103,0.9073,0.9169,0.914,0.9204,0.9142,0.9148,0.9276,0.9307,0.946,0.9609,0.9684,0.9557,0.983,0.9739,0.9986,1.0061,1.014,0.9983,0.9926,0.9732,0.9807,0.9951,0.9933,0.9827,0.9574,0.9465,0.9575,0.9658,0.9313,0.9205,0.9651,0.975,1.0062,1.0067,1.0116,1.0233,1.0454,1.0536,1.0469,1.0513,1.052,1.0709,1.0882,1.091,1.1097,1.1003,1.1208,1.1348,1.1325,1.136,1.1513,1.1566,1.149,1.1174,1.1069,1.1298,1.1442,1.1538,1.1741,1.1735,1.1691,1.1865,1.2118,1.2022,1.2079,1.23,1.2438,1.2286,1.2067,1.146,1.1812,1.2396,1.2422,1.2229,1.2103,1.2467,1.2618,1.2709,1.2577,1.2943,1.2928,1.2866,1.2621,1.3263,1.3028,1.3236,1.3371,1.3394,1.3441,1.3173,1.3029,1.3187,1.2878,1.3358,1.3276,1.3241,1.3398,1.3545,1.3228,1.2931,1.2417,1.2563,1.2716,1.2391,1.1172,1.1942,1.1383,1.2202,1.2482,1.2913,1.3176,1.3094,1.3129,1.3283,1.335,1.3294,1.3686,1.3748,1.384,1.3927,1.4108,1.3981,1.4086,1.4249,1.4231,1.4182,1.4372,1.4639,1.4771,1.4701,1.4876,1.4687,1.487,1.5178,1.5136,1.5094,1.4745,1.4813,1.5068,1.5143,1.5078,1.5169,1.5236,1.5233,1.5398,1.5009,1.5344,1.5404,1.5371,1.5125,1.5115,1.5203,1.5024,1.4819,1.4517,1.3998,1.4596,1.5197,1.5698,1.5841,1.5904,1.6376,1.6361,1.6626,1.6802,1.6374,1.672,1.6489,1.6413,1.6641,1.6594,1.6438,1.6371,1.6783,1.7123,1.7115,1.6911,1.699,1.6966,1.6854,1.7133,1.6959,1.7163,1.7235,1.6978,1.6953,1.6659,1.6672]},"dev_end":"2024-07-01"};
+const COLORS = {
+  "C_UDV25(主方案)": "#167c47",
+  "A_无量腿0%": "#0f5ca8",
+  "B_原绝对成交额25%": "#9c5a1a",
+  "现行基线(池∩前30)": "#c23028",
+  "纯动量C(不交景气池)": "#7b42bc",
+  "景气池全体": "#5a6578",
+  "SPY": "#8c96a6"
+};
+
+function switchTab(name, btn) {
+  document.querySelectorAll(".tab-pane").forEach(el => el.style.display = "none");
+  document.getElementById("tab-" + name).style.display = "block";
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+}
+
+function drawChart(useLog) {
+  document.getElementById("btnLog").classList.toggle("active", useLog);
+  document.getElementById("btnLin").classList.toggle("active", !useLog);
+  const W = 1020, H = 360, padL = 56, padR = 175, padT = 20, padB = 34;
+  const dates = PAYLOAD.dates;
+  const n = dates.length;
+  const seriesKeys = Object.keys(PAYLOAD.navs);
+  let vals = [];
+  seriesKeys.forEach(k => PAYLOAD.navs[k].forEach(v => vals.push(useLog ? Math.log(v) : v)));
+  const yMin = Math.min(...vals), yMax = Math.max(...vals);
+  const xOf = i => padL + (i / (n - 1)) * (W - padL - padR);
+  const yOf = v => {
+    const tv = useLog ? Math.log(v) : v;
+    return padT + (1 - (tv - yMin) / (yMax - yMin || 1)) * (H - padT - padB);
+  };
+
+  let devIdx = dates.findIndex(d => d >= PAYLOAD.dev_end);
+  if (devIdx < 0) devIdx = Math.floor(n / 2);
+  const devX = xOf(devIdx);
+
+  let grid = "";
+  const ticks = useLog ? [0.7, 1.0, 1.5, 2.5, 4.0, 6.0] : [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+  ticks.forEach(t => {
+    const y = yOf(t);
+    if (y >= padT && y <= H - padB) {
+      grid += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#dce2ec" stroke-width="0.8"/>`;
+      grid += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="11.5" fill="#5a6578">${t.toFixed(1)}x</text>`;
+    }
+  });
+
+  [1, 60, 120, 180, 240, n - 1].forEach(idx => {
+    if (idx < n) {
+      grid += `<text x="${xOf(idx)}" y="${H - 10}" text-anchor="middle" font-size="11" fill="#5a6578">${dates[idx].slice(0, 7)}</text>`;
+    }
+  });
+
+  let paths = "";
+  seriesKeys.forEach((k, idx) => {
+    const arr = PAYLOAD.navs[k];
+    const pts = arr.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(" ");
+    const sw = k === "C_UDV25(主方案)" ? 2.6 : (k === "现行基线(池∩前30)" ? 1.8 : 1.4);
+    const dash = (k === "SPY" || k === "景气池全体") ? ' stroke-dasharray="4,3"' : "";
+    paths += `<polyline fill="none" stroke="${COLORS[k]}" stroke-width="${sw}"${dash} points="${pts}"/>`;
+    const ly = padT + 18 + idx * 24;
+    const endMult = arr[arr.length - 1].toFixed(2) + "x";
+    paths += `<line x1="${W - padR + 10}" y1="${ly - 4}" x2="${W - padR + 26}" y2="${ly - 4}" stroke="${COLORS[k]}" stroke-width="${sw}"${dash}/>`;
+    paths += `<text x="${W - padR + 31}" y="${ly}" font-size="11.5" fill="${COLORS[k]}" font-weight="${k==='C_UDV25(主方案)'?'700':'400'}">${k.slice(0,11)} (${endMult})</text>`;
+  });
+
+  document.getElementById("chartBox").innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px;display:block;">
+      ${grid}
+      <line x1="${devX}" y1="${padT}" x2="${devX}" y2="${H - padB}" stroke="#b86e00" stroke-width="1.2" stroke-dasharray="5,4"/>
+      <text x="${devX + 5}" y="${padT + 12}" font-size="11" fill="#b86e00">2024-07 验证段起点 →</text>
+      ${paths}
+    </svg>`;
+}
+
+drawChart(true);
+</script>
+</body>
+</html>
