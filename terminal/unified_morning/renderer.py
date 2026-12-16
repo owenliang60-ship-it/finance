@@ -25,6 +25,7 @@ from terminal.unified_morning.bubble_layout import (
     RET_COLOR_TIERS,
     color_for_return,
     layout_bubbles,
+    layout_quadrant_labels,
     short_label_for,
 )
 
@@ -188,8 +189,8 @@ def _render_bubble_svg(layout: Mapping[str, Any], buckets_by_id: Mapping[str, Ma
 
 def _render_quadrant_svg(l2_list: list[dict[str, Any]]) -> str:
     covered = [b for b in l2_list if b.get("crowd_covered") and b.get("crowding") is not None and b.get("s_como") is not None]
-    W, H = 560.0, 310.0
-    ml, mr, mt, mb = 44.0, 22.0, 22.0, 36.0
+    W, H = 560.0, 360.0
+    ml, mr, mt, mb = 44.0, 22.0, 28.0, 38.0
     pw, ph = W - ml - mr, H - mt - mb
 
     def _px(v: float) -> float:
@@ -199,21 +200,46 @@ def _render_quadrant_svg(l2_list: list[dict[str, Any]]) -> str:
         return mt + (1.0 - max(0.0, min(10.0, v)) / 10.0) * ph
 
     mid_x, mid_y = _px(5.0), _py(5.0)
-    dots = []
+    raw_pts = []
     for b in covered:
         bid = str(b["basket_id"])
-        x = _px(float(b["crowding"]))
-        y = _py(float(b["s_como"]))
-        fill, _ = color_for_return(b.get("avg_ret_1d_pct"))
         sname = b.get("short_zh") or short_label_for(bid, b.get("label_zh", ""))
-        dx = -8 if x > W - 88 else 8
-        anchor = "end" if dx < 0 else "start"
+        raw_pts.append({
+            "basket_id": bid,
+            "label": sname,
+            "x": _px(float(b["crowding"])),
+            "y": _py(float(b["s_como"])),
+            "ret": b.get("avg_ret_1d_pct"),
+        })
+
+    placed = layout_quadrant_labels(
+        raw_pts,
+        plot_left=ml,
+        plot_right=W - mr,
+        plot_top=mt,
+        plot_bottom=H - mb,
+        font_size=10.2,
+        dot_radius=6.0,
+        pad=2.5,
+    )
+
+    leaders = []
+    dots = []
+    for pt, lb in zip(raw_pts, placed):
+        bid = pt["basket_id"]
+        fill, _ = color_for_return(pt["ret"])
+        if lb["leader"]:
+            leaders.append(
+                f'<line x1="{lb["dot_x"]}" y1="{lb["dot_y"]}" x2="{lb["lx"]}" y2="{lb["ly"]}" '
+                f'stroke="#94A3B8" stroke-width="0.9" stroke-dasharray="2 1.5"/>'
+            )
         dots.append(
             f'<g class="q-node" data-bid="{_esc(bid)}" onclick="selectBucket(\'{_esc(bid)}\', \'l2\')" '
             f'onmouseenter="showTip(event, \'{_esc(bid)}\')" onmousemove="moveTip(event)" onmouseleave="hideTip()">'
-            f'<circle class="q-sel" cx="{x:.1f}" cy="{y:.1f}" r="9.5" fill="none" stroke="#0F172A" stroke-width="2" opacity="0"/>'
-            f'<circle class="q-dot" cx="{x:.1f}" cy="{y:.1f}" r="6.2" fill="{fill}" stroke="#1C1F24" stroke-width="1"/>'
-            f'<text x="{x + dx:.1f}" y="{y:.1f}" dy="0.35em" text-anchor="{anchor}" font-size="10.5" fill="#334155" font-weight="600">{_esc(sname)}</text>'
+            f'<circle class="q-sel" cx="{lb["dot_x"]}" cy="{lb["dot_y"]}" r="9.2" fill="none" stroke="#0F172A" stroke-width="2" opacity="0"/>'
+            f'<circle class="q-dot" cx="{lb["dot_x"]}" cy="{lb["dot_y"]}" r="5.8" fill="{fill}" stroke="#1C1F24" stroke-width="1"/>'
+            f'<text x="{lb["tx"]}" y="{lb["ty"]}" dy="0.35em" text-anchor="{lb["anchor"]}" '
+            f'font-size="10.2" fill="#1E293B" font-weight="600">{_esc(lb["label"])}</text>'
             f'</g>'
         )
 
@@ -231,12 +257,13 @@ def _render_quadrant_svg(l2_list: list[dict[str, Any]]) -> str:
   {''.join(grid_lines)}
   <line x1="{mid_x:.1f}" y1="{mt}" x2="{mid_x:.1f}" y2="{H - mb}" stroke="#94A3B8" stroke-dasharray="4 4" stroke-width="1"/>
   <line x1="{ml}" y1="{mid_y:.1f}" x2="{W - mr}" y2="{mid_y:.1f}" stroke="#94A3B8" stroke-dasharray="4 4" stroke-width="1"/>
-  <text x="{W - mr - 6}" y="{mt + 13}" text-anchor="end" font-size="10" fill="#B45309" font-weight="600">高拥挤 + 高抱团</text>
-  <text x="{ml + 6}" y="{mt + 13}" text-anchor="start" font-size="10" fill="#64748B">低拥挤 + 高抱团</text>
-  <text x="{ml + 6}" y="{H - mb - 6}" text-anchor="start" font-size="10" fill="#64748B">低拥挤 + 分散</text>
-  <text x="{W - mr - 6}" y="{H - mb - 6}" text-anchor="end" font-size="10" fill="#64748B">高拥挤 + 分散</text>
-  <text x="{ml + pw / 2:.1f}" y="{H - 4}" text-anchor="middle" font-size="11" fill="#475569" font-weight="600">周度拥挤度 (0–10)</text>
+  <text x="{ml + 4}" y="17" text-anchor="start" font-size="10.5" fill="#64748B" font-weight="600">↖ 低拥挤 · 高抱团</text>
+  <text x="{W - mr - 4}" y="17" text-anchor="end" font-size="10.5" fill="#B45309" font-weight="700">高拥挤 · 高抱团 ↗</text>
+  <text x="{ml + 6}" y="{H - mb - 7}" text-anchor="start" font-size="10" fill="#94A3B8" font-weight="600">低拥挤 · 分散</text>
+  <text x="{W - mr - 6}" y="{H - mb - 7}" text-anchor="end" font-size="10" fill="#94A3B8" font-weight="600">高拥挤 · 分散</text>
+  <text x="{ml + pw / 2:.1f}" y="{H - 5}" text-anchor="middle" font-size="11" fill="#475569" font-weight="600">周度拥挤度 (0–10)</text>
   <text x="13" y="{mt + ph / 2:.1f}" text-anchor="middle" font-size="11" fill="#475569" font-weight="600" transform="rotate(-90 13 {mt + ph / 2:.1f})">抱团度 CoMo_20 (0–10)</text>
+  {''.join(leaders)}
   {''.join(dots)}
 </svg>
 """

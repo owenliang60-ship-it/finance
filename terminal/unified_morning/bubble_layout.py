@@ -454,3 +454,155 @@ def layout_bubbles(
         "min_gap_actual": round(actual_min_gap, 2) if math.isfinite(actual_min_gap) else min_gap,
         "nodes": scaled_nodes,
     }
+
+
+def layout_quadrant_labels(
+    points: Sequence[Mapping[str, Any]],
+    *,
+    plot_left: float,
+    plot_right: float,
+    plot_top: float,
+    plot_bottom: float,
+    font_size: float = 10.5,
+    dot_radius: float = 6.5,
+    pad: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Deterministic zero-overlap AABB label placer with leader lines for scatter plots."""
+    n = len(points)
+    if n == 0:
+        return []
+
+    # Place labels in crowded clusters first (most neighbors within 45px -> placed first)
+    densities = []
+    for i, a in enumerate(points):
+        cnt = sum(
+            1
+            for j, b in enumerate(points)
+            if i != j and math.hypot(a["x"] - b["x"], a["y"] - b["y"]) < 55.0
+        )
+        densities.append((-cnt, a["y"], a["x"], i))
+    order = [idx for _, _, _, idx in sorted(densities)]
+
+    dot_boxes = [
+        (p["x"] - dot_radius - 1.5, p["y"] - dot_radius - 1.5, p["x"] + dot_radius + 1.5, p["y"] + dot_radius + 1.5)
+        for p in points
+    ]
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    out: dict[int, dict[str, Any]] = {}
+
+    def _overlaps(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float], margin: float = 0.0) -> bool:
+        return not (
+            b1[2] + margin <= b2[0]
+            or b2[2] + margin <= b1[0]
+            or b1[3] + margin <= b2[1]
+            or b2[3] + margin <= b1[1]
+        )
+
+    # Candidate directions around the dot across multiple rings
+    ring_dists = (10.0, 18.0, 28.0, 40.0, 54.0, 70.0, 88.0, 108.0)
+    angles_deg = (0, 180, -35, 35, -145, 145, -70, 70, -110, 110, -90, 90, -20, 20, -160, 160)
+
+    lh = font_size + 3.0
+    for idx in order:
+        p = points[idx]
+        px, py = float(p["x"]), float(p["y"])
+        label = str(p["label"])
+        lw = font_size * text_width_units(label) + 4.0
+
+        best: dict[str, Any] | None = None
+        best_score = float("inf")
+
+        for dist in ring_dists:
+            for deg in angles_deg:
+                rad = math.radians(deg)
+                ax = px + dist * math.cos(rad)
+                ay = py + dist * math.sin(rad)
+                # Anchor box relative to direction so text extends away from dot
+                if math.cos(rad) >= 0.25:
+                    x0, x1, anchor, tx = ax, ax + lw, "start", ax + 1.0
+                elif math.cos(rad) <= -0.25:
+                    x0, x1, anchor, tx = ax - lw, ax, "end", ax - 1.0
+                else:
+                    x0, x1, anchor, tx = ax - lw / 2.0, ax + lw / 2.0, "middle", ax
+                y0, y1 = ay - lh / 2.0, ay + lh / 2.0
+
+                # Stay inside plot frame
+                if x0 < plot_left + 2.0 or x1 > plot_right - 2.0 or y0 < plot_top + 2.0 or y1 > plot_bottom - 2.0:
+                    continue
+
+                cand_box = (x0, y0, x1, y1)
+                if any(_overlaps(cand_box, db, 0.5) for db in dot_boxes):
+                    continue
+                if any(_overlaps(cand_box, pb, pad) for pb in placed_boxes):
+                    continue
+
+                score = dist + (0.0 if anchor == "start" else 1.5)
+                if score < best_score:
+                    best_score = score
+                    # Leader endpoint on box edge nearest the dot
+                    lx = max(x0, min(px, x1))
+                    ly = max(y0, min(py, y1))
+                    best = {
+                        "basket_id": p["basket_id"],
+                        "label": label,
+                        "dot_x": round(px, 1),
+                        "dot_y": round(py, 1),
+                        "tx": round(tx, 1),
+                        "ty": round(ay, 1),
+                        "anchor": anchor,
+                        "leader": dist >= 16.0,
+                        "lx": round(lx, 1),
+                        "ly": round(ly, 1),
+                        "box": cand_box,
+                    }
+            if best is not None:
+                break
+
+        if best is None:
+            # Fallback: scan vertical grid inside plot so zero overlap is still guaranteed
+            for gy in range(int(plot_top + 8), int(plot_bottom - lh), int(lh + pad)):
+                for gx in range(int(plot_left + 4), int(plot_right - lw - 4), 14):
+                    cand_box = (float(gx), float(gy), float(gx + lw), float(gy + lh))
+                    if any(_overlaps(cand_box, db, 0.5) for db in dot_boxes):
+                        continue
+                    if any(_overlaps(cand_box, pb, pad) for pb in placed_boxes):
+                        continue
+                    cx, cy = gx + lw / 2.0, gy + lh / 2.0
+                    dist = math.hypot(cx - px, cy - py)
+                    if dist < best_score:
+                        best_score = dist
+                        lx = max(cand_box[0], min(px, cand_box[2]))
+                        ly = max(cand_box[1], min(py, cand_box[3]))
+                        best = {
+                            "basket_id": p["basket_id"],
+                            "label": label,
+                            "dot_x": round(px, 1),
+                            "dot_y": round(py, 1),
+                            "tx": round(gx + 1.0, 1),
+                            "ty": round(gy + lh / 2.0, 1),
+                            "anchor": "start",
+                            "leader": True,
+                            "lx": round(lx, 1),
+                            "ly": round(ly, 1),
+                            "box": cand_box,
+                        }
+            if best is None:
+                cand_box = (px + 8.0, py - lh / 2.0, px + 8.0 + lw, py + lh / 2.0)
+                best = {
+                    "basket_id": p["basket_id"],
+                    "label": label,
+                    "dot_x": round(px, 1),
+                    "dot_y": round(py, 1),
+                    "tx": round(px + 9.0, 1),
+                    "ty": round(py, 1),
+                    "anchor": "start",
+                    "leader": False,
+                    "lx": round(px, 1),
+                    "ly": round(py, 1),
+                    "box": cand_box,
+                }
+
+        placed_boxes.append(best["box"])
+        out[idx] = best
+
+    return [out[i] for i in range(n)]

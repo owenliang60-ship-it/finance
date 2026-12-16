@@ -12,6 +12,7 @@ from terminal.unified_morning.bubble_layout import (
     RET_COLOR_TIERS,
     contrast_ratio,
     layout_bubbles,
+    layout_quadrant_labels,
     text_width_units,
 )
 from terminal.unified_morning.collector import (
@@ -75,6 +76,30 @@ def test_bubble_layout_zero_overlap_and_bounds_on_62_buckets():
                 b = nodes[j]
                 gap = math.hypot(a["x"] - b["x"], a["y"] - b["y"]) - a["r"] - b["r"]
                 assert gap >= 1.95, f"Overlap between {a['basket_id']} and {b['basket_id']}: {gap:.3f}"
+
+
+def test_quadrant_labels_have_zero_overlap_on_tight_cluster():
+    # Reproduces the exact tight cluster around crowding 3.5..5.0 / CoMo 8.5..9.3
+    pts = [
+        {"basket_id": "a", "label": "黄金", "x": 215.0, "y": 58.0},
+        {"basket_id": "b", "label": "金属矿业", "x": 213.0, "y": 72.0},
+        {"basket_id": "c", "label": "油气巨头", "x": 230.0, "y": 62.0},
+        {"basket_id": "d", "label": "页岩油气", "x": 244.0, "y": 66.0},
+        {"basket_id": "e", "label": "光通信", "x": 255.0, "y": 55.0},
+        {"basket_id": "f", "label": "住宅建材", "x": 284.0, "y": 58.0},
+        {"basket_id": "g", "label": "区域银行", "x": 248.0, "y": 71.0},
+        {"basket_id": "h", "label": "支付金科", "x": 248.0, "y": 32.0},
+    ]
+    placed = layout_quadrant_labels(pts, plot_left=44.0, plot_right=538.0, plot_top=28.0, plot_bottom=322.0)
+    assert len(placed) == len(pts)
+    boxes = [p["box"] for p in placed]
+    for i in range(len(boxes)):
+        b1 = boxes[i]
+        assert b1[0] >= 44.0 and b1[2] <= 538.0 and b1[1] >= 28.0 and b1[3] <= 322.0
+        for j in range(i + 1, len(boxes)):
+            b2 = boxes[j]
+            overlap = not (b1[2] <= b2[0] or b2[2] <= b1[0] or b1[3] <= b2[1] or b2[3] <= b1[1])
+            assert not overlap, f"Quadrant label overlap between {placed[i]['label']} and {placed[j]['label']}"
 
 
 def test_detect_unadjusted_split_gap_catches_soxx_like_drop_and_respects_window():
