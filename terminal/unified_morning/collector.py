@@ -35,6 +35,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MARKET_DB = REPO_ROOT / "data" / "market.db"
 DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "morning_cache"
 
+from terminal.unified_morning.bubble_layout import L1_COLORS, short_label_for
+
 # Exact aliases mapping weekly crowding benchmark IDs onto L2 baskets when names differ
 CROWDING_BASKET_ALIASES: Mapping[str, str] = {
     "memory_storage": "MEMORY",
@@ -42,13 +44,14 @@ CROWDING_BASKET_ALIASES: Mapping[str, str] = {
     "hyperscale_ai_cloud": "HYPERSCALERS",
 }
 
+# Exact state codes from backtest/theme_crowding/bt_run.py:STATE_ZH
 CROWDING_STATE_LABELS: Mapping[str, str] = {
-    "RED": "红灯 · 极度拥挤",
-    "YELLOW": "黄灯 · 升温",
-    "GREEN": "绿灯 · 正常",
-    "PULLBACK_HIGHVOL": "高波回撤",
-    "RETREAT": "退潮",
-    "COOLING": "降温",
+    "CROWDED": "拥挤红灯",
+    "WARM": "偏热黄灯",
+    "NEUTRAL": "常态中性",
+    "LOW_MILD": "温和低分",
+    "COLD": "缩量冷清",
+    "PULLBACK_HIGHVOL": "放量回调",
 }
 
 SPLIT_RATIO_HIGH = 1.90
@@ -324,8 +327,11 @@ def collect_theme_bubbles(
         return {
             "basket_id": basket_id,
             "label_zh": label_zh,
+            "short_zh": short_label_for(basket_id, label_zh),
             "tier": tier,
+            "parent_l1_id": parent_l1_id or "",
             "parent_l1": l1_labels.get(parent_l1_id or "", "跨界主题" if tier == "cross" else ""),
+            "l1_color": L1_COLORS.get(parent_l1_id or "", "#475569"),
             "member_count": len(members_out),
             "up_count": up_cnt,
             "down_count": dn_cnt,
@@ -377,7 +383,14 @@ def collect_prosperity_momentum(
     diff_data: Mapping[str, Any] | None = None,
     as_of: str | None = None,
 ) -> dict:
-    """Build Module 2 payload strictly from the latest weekly prosperity/mom2 snapshot."""
+    """Build Module 2 payload strictly from the latest weekly prosperity/mom2 snapshot.
+
+    Returns three explicit lists (each stock annotated with its mutually-exclusive L2
+    theme bucket, never cross-themes):
+    1. ``pool_members``   — latest Prosperity selected pool (F2)
+    2. ``momentum_board`` — latest 14w Momentum2 Top board (``rank <= cut`` + up to Top 20)
+    3. ``selected_picks`` — authoritative Prosperity ∩ Momentum2 intersection
+    """
     if not pool_data or not momentum_data:
         return {
             "available": False,
@@ -388,15 +401,53 @@ def collect_prosperity_momentum(
     selected_picks = selection.get("selected_picks") or []
     exited_picks = selection.get("exited_picks") or []
     pool_members = pool_data.get("members") or []
-    pool_symbols = [m["symbol"] for m in pool_members if isinstance(m, dict) and m.get("symbol")]
-    pick_symbols = [p["symbol"] for p in selected_picks if isinstance(p, dict) and p.get("symbol")]
-    exit_symbols = [e["symbol"] for e in exited_picks if isinstance(e, dict) and e.get("symbol")]
-    all_syms = sorted(set(pool_symbols) | set(pick_symbols) | set(exit_symbols))
+    cut = int(selection.get("cut") or 15)
 
-    # Read latest close + 1d return + EMA30 status from local market.db (read-only)
+    boards_14w = ((momentum_data.get("boards") or {}).get("14w")) or {}
+    raw_scored = [r for r in (boards_14w.get("scored") or []) if r.get("rank") is not None]
+    raw_scored.sort(key=lambda r: int(r["rank"]))
+    mom_limit = max(cut, len(raw_scored))
+    top_scored = raw_scored[: min(mom_limit, 25)]
+
+    pool_rank_map = {
+        m["symbol"]: (m.get("rank") or idx)
+        for idx, m in enumerate(pool_members, 1)
+        if isinstance(m, dict) and m.get("symbol")
+    }
+    pool_sym_set = set(pool_rank_map.keys())
+    pick_symbols = [p["symbol"] for p in selected_picks if isinstance(p, dict) and p.get("symbol")]
+    pick_sym_set = set(pick_symbols)
+    exit_symbols = [e["symbol"] for e in exited_picks if isinstance(e, dict) and e.get("symbol")]
+    mom_symbols = [r["symbol"] for r in top_scored if r.get("symbol")]
+    all_syms = sorted(pool_sym_set | pick_sym_set | set(exit_symbols) | set(mom_symbols))
+
+    # Read latest close + 1d return + EMA30 + mutually-exclusive L2 bucket (NO cross-themes)
     px_info: dict[str, dict] = {}
+    l2_map: dict[str, tuple[str | None, str, str, str]] = {}
     with _open_ro(db_path) as conn:
         trade_date, _ = latest_us_trade_date(conn, as_of=as_of)
+        if all_syms:
+            for chunk_start in range(0, len(all_syms), 400):
+                chunk = all_syms[chunk_start : chunk_start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for sym, l2_id, l2_lbl, l1_id in conn.execute(
+                    f"""
+                    SELECT st.symbol, st.l2_id, tb.label_zh, tb.parent_l1_id
+                    FROM stock_themes st
+                    LEFT JOIN theme_baskets tb ON tb.basket_id = st.l2_id AND tb.tier = 'l2'
+                    WHERE st.symbol IN ({placeholders})
+                    """,
+                    chunk,
+                ):
+                    lid_s = str(l2_id) if l2_id else ""
+                    lbl_s = str(l2_lbl) if l2_lbl else "未归桶"
+                    l2_map[str(sym)] = (
+                        l2_id,
+                        lbl_s,
+                        short_label_for(lid_s, lbl_s) if lid_s else "未归桶",
+                        L1_COLORS.get(str(l1_id or ""), "#64748B"),
+                    )
+
         for sym in all_syms:
             rows = conn.execute(
                 "SELECT date, close FROM daily_price WHERE symbol=? AND date<=? ORDER BY date DESC LIMIT 60",
@@ -414,7 +465,6 @@ def collect_prosperity_momentum(
                     ret_1d = round((ratio - 1.0) * 100.0, 2)
             above_ema30 = None
             if closes.size >= 30:
-                # Simple SMA-seeded EMA30 check matching Pine
                 alpha = 2.0 / 31.0
                 ema = float(np.mean(closes[:30]))
                 for val in closes[30:]:
@@ -427,19 +477,69 @@ def collect_prosperity_momentum(
                 "above_ema30": above_ema30,
             }
 
+    def _l2_fields(sym: str) -> dict:
+        lid, llbl, lshort, lcol = l2_map.get(sym, (None, "未归桶", "未归桶", "#64748B"))
+        return {"l2_id": lid, "l2_label": llbl, "l2_short": lshort, "l1_color": lcol}
+
+    def _l2_counts(items: list[dict]) -> list[dict]:
+        counts: dict[str, tuple[int, str]] = {}
+        for it in items:
+            lbl = it.get("l2_short") or it.get("l2_label") or "未归桶"
+            col = it.get("l1_color") or "#64748B"
+            prev = counts.get(lbl)
+            counts[lbl] = (prev[0] + 1, col) if prev else (1, col)
+        return [
+            {"l2_short": k, "count": v[0], "l1_color": v[1]}
+            for k, v in sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        ]
+
+    enriched_pool = []
+    for idx_m, m in enumerate(pool_members, 1):
+        sym = m["symbol"]
+        fam = m.get("family_scores") or {}
+        enriched_pool.append({
+            "pool_rank": m.get("rank") or idx_m,
+            "symbol": sym,
+            "grade": m.get("grade"),
+            "score": round(float(m["score"]), 1) if m.get("score") is not None else None,
+            "expectation_score": round(float(fam["expectation"]), 1) if fam.get("expectation") is not None else None,
+            "in_intersection": sym in pick_sym_set,
+            **_l2_fields(sym),
+            **px_info.get(sym, {}),
+        })
+
+    enriched_momentum = []
+    for r in top_scored:
+        sym = r["symbol"]
+        rk = int(r["rank"])
+        enriched_momentum.append({
+            "mom_rank": rk,
+            "symbol": sym,
+            "within_cut": rk <= cut,
+            "score": round(float(r["score"]), 1) if r.get("score") is not None else None,
+            "return_14w_pct": round(float(r["return"]) * 100.0, 1) if r.get("return") is not None else None,
+            "drawdown_pct": round(float(r["drawdown"]) * 100.0, 1) if r.get("drawdown") is not None else None,
+            "udv": round(float(r["udv"]), 2) if r.get("udv") is not None else None,
+            "in_pool": sym in pool_sym_set,
+            "in_intersection": sym in pick_sym_set,
+            **_l2_fields(sym),
+            **px_info.get(sym, {}),
+        })
+
     enriched_picks = []
     for p in selected_picks:
         sym = p["symbol"]
-        pi = px_info.get(sym, {})
         enriched_picks.append({
             "symbol": sym,
             "status": p.get("status"),
             "streak_weeks": p.get("streak_weeks"),
+            "pool_rank": pool_rank_map.get(sym),
             "rank": p.get("rank"),
             "m2_ens": round(float(p["m2_ens"]), 1) if p.get("m2_ens") is not None else None,
             "return_14w_pct": round(float(p["return"]) * 100.0, 1) if p.get("return") is not None else None,
             "in_e70": p.get("in_e70"),
-            **pi,
+            **_l2_fields(sym),
+            **px_info.get(sym, {}),
         })
 
     enriched_exits = []
@@ -448,19 +548,46 @@ def collect_prosperity_momentum(
         enriched_exits.append({
             "symbol": sym,
             "reason": e.get("reason") or e.get("exit_reason") or "",
+            **_l2_fields(sym),
             **px_info.get(sym, {}),
         })
 
-    enriched_pool = []
-    for idx_m, m in enumerate(pool_members, 1):
-        sym = m["symbol"]
-        enriched_pool.append({
-            "pool_rank": m.get("rank") or idx_m,
-            "symbol": sym,
-            "score": round(float(m["score"]), 2) if m.get("score") is not None else None,
-            "in_mom2": sym in set(pick_symbols),
-            **px_info.get(sym, {}),
-        })
+    mom_in_cut = [x for x in enriched_momentum if x["within_cut"]]
+    pick_by_sym = {p["symbol"]: p for p in enriched_picks}
+    raw_intersection = []
+    for m in mom_in_cut:
+        if m["in_pool"]:
+            sym = m["symbol"]
+            sel_row = pick_by_sym.get(sym)
+            if sel_row:
+                raw_intersection.append({
+                    **sel_row,
+                    "selected": True,
+                    "udv": m.get("udv"),
+                    "reject_reason": None,
+                })
+            else:
+                udv_val = m.get("udv")
+                reason = f"UDV {udv_val:.2f} < 1.0（未达放量门槛）" if (udv_val is not None and udv_val < 1.0) else "未通过组合准入/锁仓门控"
+                raw_intersection.append({
+                    "symbol": sym,
+                    "selected": False,
+                    "status": "filtered",
+                    "streak_weeks": 0,
+                    "pool_rank": pool_rank_map.get(sym),
+                    "rank": m["mom_rank"],
+                    "m2_ens": m.get("score"),
+                    "return_14w_pct": m.get("return_14w_pct"),
+                    "udv": udv_val,
+                    "reject_reason": reason,
+                    **_l2_fields(sym),
+                    **px_info.get(sym, {}),
+                })
+    # Also include any locked/selected picks whose current rank drifted past cut
+    raw_syms = {x["symbol"] for x in raw_intersection}
+    for p in enriched_picks:
+        if p["symbol"] not in raw_syms:
+            raw_intersection.append({**p, "selected": True, "reject_reason": None})
 
     return {
         "available": True,
@@ -470,12 +597,17 @@ def collect_prosperity_momentum(
         "code_version": momentum_data.get("code_version") or (momentum_data.get("pool_binding") or {}).get("code_version"),
         "pool_size": len(pool_members),
         "max_holdings": selection.get("max_holdings", 10),
-        "cut": selection.get("cut"),
+        "cut": cut,
         "added_to_pool": (diff_data or {}).get("added") or [],
         "removed_from_pool": (diff_data or {}).get("removed") or [],
+        "pool_members": enriched_pool,
+        "pool_l2_summary": _l2_counts(enriched_pool),
+        "momentum_board": enriched_momentum,
+        "momentum_cut_count": len(mom_in_cut),
+        "momentum_l2_summary": _l2_counts(mom_in_cut),
+        "raw_intersection": raw_intersection,
         "selected_picks": enriched_picks,
         "exited_picks": enriched_exits,
-        "pool_members": enriched_pool,
         "above_ema30_count": sum(1 for x in enriched_picks if x.get("above_ema30") is True),
     }
 
@@ -676,10 +808,10 @@ def collect_top100_stock_signals(
         top_rows = conn.execute(
             """
             SELECT dp.symbol, dp.close, dp.volume, (dp.close * dp.volume) AS dv,
-                   tb.label_zh AS l2_label
+                   st.l2_id, tb.label_zh AS l2_label, tb.parent_l1_id
             FROM daily_price dp
             JOIN stock_themes st ON st.symbol = dp.symbol
-            LEFT JOIN theme_baskets tb ON tb.basket_id = st.l2_id
+            LEFT JOIN theme_baskets tb ON tb.basket_id = st.l2_id AND tb.tier = 'l2'
             WHERE dp.date = ?
               AND st.asset_kind = 'us_equity'
               AND dp.close > 0 AND dp.volume > 0
@@ -694,7 +826,9 @@ def collect_top100_stock_signals(
         split_flagged: list[dict] = []
         unready_short: list[dict] = []
 
-        for rank_i, (sym, _close, _vol, dv, l2_label) in enumerate(top_rows, 1):
+        for rank_i, (sym, _close, _vol, dv, l2_id, l2_label, l1_id) in enumerate(top_rows, 1):
+            l2_short = short_label_for(str(l2_id or ""), str(l2_label or "")) if l2_id else "未归桶"
+            l1_color = L1_COLORS.get(str(l1_id or ""), "#64748B")
             hist = conn.execute(
                 """
                 SELECT date, open, high, low, close, volume
@@ -767,6 +901,8 @@ def collect_top100_stock_signals(
                 "symbol": sym,
                 "dv_rank": rank_i,
                 "l2_label": l2_label or "未分类",
+                "l2_short": l2_short,
+                "l1_color": l1_color,
                 "close": ev["close"],
                 "ret_1d_pct": ev["ret_1d_pct"],
                 "dv_usd": round(float(dv), 0),
