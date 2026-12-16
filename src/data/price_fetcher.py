@@ -86,7 +86,14 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
     - 如果本地无缓存，全量获取
     - 如果本地有缓存且非 force_full，先检测重叠日复权跳变/零重叠；触发时全历史重拉并 fail-closed 校验
     """
-    cache_df = load_price_cache(symbol)
+    try:
+        from src.data.market_store import get_store
+        cache_df = get_store().get_daily_prices_df(symbol)
+        if cache_df is not None and cache_df.empty:
+            cache_df = None
+    except Exception as e:
+        logger.error(f"[market.db] 读取失败 {symbol}，中止更新 (fail-closed): {e}")
+        return None
 
     # Path A: force_full=True with existing cache -> single-step range fetch + fail-closed gate
     if cache_df is not None and force_full:
@@ -118,7 +125,7 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
             return None
 
         full_df = (
-            full_df.drop_duplicates(subset=["date"])
+            full_df.drop_duplicates(subset=["date"], keep="last")
             .sort_values("date", ascending=False)
             .reset_index(drop=True)
         )
@@ -134,7 +141,11 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
             return None
 
         new_df = _raw_to_price_df(raw_data)
-        new_df = new_df.sort_values("date", ascending=False).reset_index(drop=True)
+        new_df = (
+            new_df.drop_duplicates(subset=["date"], keep="last")
+            .sort_values("date", ascending=False)
+            .reset_index(drop=True)
+        )
         logger.info(f"{symbol}: 全量获取 {len(new_df)} 条数据")
         save_price_cache(symbol, new_df)
         return new_df
@@ -189,7 +200,7 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
         )
         if ok_inline:
             full_df = (
-                new_df.drop_duplicates(subset=["date"])
+                new_df.drop_duplicates(subset=["date"], keep="last")
                 .sort_values("date", ascending=False)
                 .reset_index(drop=True)
             )
@@ -227,7 +238,7 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
             return None
 
         full_df = (
-            full_df.drop_duplicates(subset=["date"])
+            full_df.drop_duplicates(subset=["date"], keep="last")
             .sort_values("date", ascending=False)
             .reset_index(drop=True)
         )
@@ -241,9 +252,9 @@ def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd
     # Normal incremental merge
     added_df = new_df[new_df["date"] > latest_date]
     if not added_df.empty:
-        combined_df = pd.concat([added_df, cache_df], ignore_index=True)
+        combined_df = pd.concat([cache_df, added_df], ignore_index=True)
         combined_df = (
-            combined_df.drop_duplicates(subset=["date"])
+            combined_df.drop_duplicates(subset=["date"], keep="last")
             .sort_values("date", ascending=False)
             .reset_index(drop=True)
         )

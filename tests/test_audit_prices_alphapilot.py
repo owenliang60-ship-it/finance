@@ -533,3 +533,96 @@ class TestAuditPricesAlphaPilot:
         assert report["repair_symbols"] == ["MYST"]
         assert report["findings"][0]["category"] == "unexplained_scale_mismatch"
 
+    def test_default_end_date_missing_latest_db_spy_year_exits_2(self, tmp_path):
+        dates_2025 = _trading_dates("2025-01-02", "2025-12-31")
+        dates_2026 = _trading_dates("2026-01-02", "2026-06-30")
+        db_rows = [("SPY", d, 500.0) for d in (dates_2025 + dates_2026)]
+        # AlphaPilot kline only has 2025.parquet, missing 2026.parquet!
+        ap_rows = [("SPY", d, 500.0) for d in dates_2025]
+
+        db_path = tmp_path / "spy_2026.db"
+        kline_dir = tmp_path / "kline_2025_only"
+        splits_path = tmp_path / "splits.parquet"
+        _create_market_db(db_path, db_rows)
+        _write_yearly_parquets(kline_dir, ap_rows)
+        _write_splits(splits_path, [])
+
+        with pytest.raises(AuditInputError):
+            audit_prices(
+                db_path=db_path,
+                kline_dir=kline_dir,
+                splits_parquet=splits_path,
+                start_date="2025-01-02",
+            )
+
+        rc = main([
+            "--db", str(db_path),
+            "--kline-dir", str(kline_dir),
+            "--splits-parquet", str(splits_path),
+            "--start-date", "2025-01-02",
+        ])
+        assert rc == 2
+
+    def test_zero_overlap_symbols_fails_closed_with_exit_2(self, tmp_path):
+        dates = _trading_dates("2024-01-02", "2024-03-29")
+        db_rows = [("SPY", d, 500.0) for d in dates] + [("ONLY_IN_DB", d, 50.0) for d in dates]
+        ap_rows = [("SPY", d, 500.0) for d in dates]
+
+        db_path = tmp_path / "zero_overlap.db"
+        kline_dir = tmp_path / "kline"
+        splits_path = tmp_path / "splits.parquet"
+        _create_market_db(db_path, db_rows)
+        _write_yearly_parquets(kline_dir, ap_rows)
+        _write_splits(splits_path, [])
+
+        with pytest.raises(AuditInputError):
+            audit_prices(
+                db_path=db_path,
+                kline_dir=kline_dir,
+                splits_parquet=splits_path,
+                start_date="2024-01-02",
+                symbols=["ONLY_IN_DB"],
+            )
+
+        rc = main([
+            "--db", str(db_path),
+            "--kline-dir", str(kline_dir),
+            "--splits-parquet", str(splits_path),
+            "--start-date", "2024-01-02",
+            "--symbols", "ONLY_IN_DB",
+        ])
+        assert rc == 2
+
+    def test_old_split_from_years_ago_does_not_misattribute_recent_cliff(self, tmp_path):
+        # Repro of CBSH: 1.05:1 split in 2020-12-01, unexplained 1.05x cliff in 2026-12-01
+        dates = _trading_dates("2026-10-01", "2026-12-15")
+        db_rows = []
+        ap_rows = []
+        for d in dates:
+            db_rows.append(("SPY", d, 600.0))
+            ap_rows.append(("SPY", d, 600.0))
+            ap_rows.append(("CBSH", d, 100.0))
+            db_rows.append(("CBSH", d, 105.0 if d < "2026-12-01" else 100.0))
+
+        db_path = tmp_path / "cbsh.db"
+        kline_dir = tmp_path / "kline"
+        splits_path = tmp_path / "splits.parquet"
+        _create_market_db(db_path, db_rows)
+        _write_yearly_parquets(kline_dir, ap_rows)
+        _write_splits(splits_path, [
+            {"date": "2020-12-01", "symbol": "CBSH", "numerator": 1.05, "denominator": 1.0, "spin": False},
+        ])
+
+        report = audit_prices(
+            db_path=db_path,
+            kline_dir=kline_dir,
+            splits_parquet=splits_path,
+            start_date="2026-10-01",
+        )
+        assert report["repair_symbols"] == ["CBSH"]
+        assert len(report["findings"]) == 1
+        finding = report["findings"][0]
+        assert finding["category"] == "unexplained_scale_mismatch"
+        assert finding.get("split_date") is None
+
+

@@ -531,6 +531,59 @@ class TestExtendedPriceFetcherSplitGuard:
         assert rows[old1] == pytest.approx(100.0)
         assert rows[fresh] == pytest.approx(105.0)
 
+    def test_full_backfill_on_existing_symbol_validates_and_fails_closed(self, tmp_path):
+        from unittest.mock import patch
+        from src.data.extended_price_fetcher import update_extended_prices
+        from src.data.market_store import MarketStore
+
+        store = MarketStore(db_path=tmp_path / "market.db")
+        dates_20 = [f"2026-03-{d:02d}" for d in range(1, 21)]
+        initial = [(d, 200.0 + i) for i, d in enumerate(dates_20)]
+        _seed_store_prices(store, "ENLT", initial)
+
+        # Case 1: full_backfill missing first day (only 19 of 20 existing dates) -> fail-closed
+        missing_first_df = _df_from_pairs([(d, 100.0 + i) for i, d in enumerate(dates_20[1:], start=1)])
+        dl_calls = []
+
+        def fake_dl_missing(symbols, period=None, start=None, *, drop_invalid_close=True):
+            dl_calls.append(drop_invalid_close)
+            return {"ENLT": missing_first_df}
+
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.extended_price_fetcher._yf_download_ohlcv", side_effect=fake_dl_missing):
+            stats_missing = update_extended_prices(full_backfill=True, symbols=["ENLT"])
+
+        assert dl_calls == [False]
+        assert stats_missing["success"] == 0
+        assert stats_missing["failed"] == ["ENLT"]
+        assert {r["date"]: r["close"] for r in store.get_daily_prices("ENLT")} == dict(initial)
+
+        # Case 2: full_backfill contains a NaN close -> fail-closed
+        nan_pairs = [(d, 100.0 + i) for i, d in enumerate(dates_20)]
+        nan_pairs[5] = (dates_20[5], float("nan"))
+        nan_df = _df_from_pairs(nan_pairs)
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.extended_price_fetcher._yf_download_ohlcv", return_value={"ENLT": nan_df}):
+            stats_nan = update_extended_prices(full_backfill=True, symbols=["ENLT"])
+
+        assert stats_nan["success"] == 0
+        assert stats_nan["failed"] == ["ENLT"]
+        assert {r["date"]: r["close"] for r in store.get_daily_prices("ENLT")} == dict(initial)
+
+        # Case 3: full_backfill complete 21 days rebased -> succeeds and overwrites
+        dates_21 = dates_20 + ["2026-03-21"]
+        complete_df = _df_from_pairs([(d, 100.0 + i) for i, d in enumerate(dates_21)])
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.extended_price_fetcher._yf_download_ohlcv", return_value={"ENLT": complete_df}):
+            stats_ok = update_extended_prices(full_backfill=True, symbols=["ENLT"])
+
+        assert stats_ok["success"] == 1
+        assert stats_ok["failed"] == []
+        rows = {r["date"]: r["close"] for r in store.get_daily_prices("ENLT")}
+        assert len(rows) == 21
+        assert rows["2026-03-01"] == pytest.approx(100.0)
+        assert rows["2026-03-21"] == pytest.approx(120.0)
+
 
 class TestFmpPriceFetcherSplitGuard:
     def test_fmp_3_to_1_split_beyond_5y_window_calls_range_api(self, tmp_path):
@@ -678,4 +731,57 @@ class TestFmpPriceFetcherSplitGuard:
         rows = {r["date"]: r["close"] for r in store.get_daily_prices("FF")}
         assert rows["2020-01-02"] == pytest.approx(100.0)
         assert rows["2026-03-04"] == pytest.approx(111.0)
+
+    @pytest.mark.parametrize("force_full", [False, True])
+    def test_fmp_db_read_error_fails_closed_without_writing(self, force_full):
+        import sqlite3
+        from unittest.mock import MagicMock, patch
+        from src.data.price_fetcher import fetch_and_update_price
+
+        broken_store = MagicMock()
+        broken_store.get_daily_prices_df.side_effect = sqlite3.OperationalError("database is locked")
+        fake_fmp = MagicMock()
+        fake_fmp.get_historical_price.return_value = _fmp_raw_from_pairs([("2026-03-04", 100.0)])
+        fake_fmp.get_historical_price_range.return_value = _fmp_raw_from_pairs([("2026-03-04", 100.0)])
+
+        with patch("src.data.market_store.get_store", return_value=broken_store), \
+             patch("src.data.price_fetcher.fmp_client", fake_fmp):
+            res = fetch_and_update_price("LOCKED", force_full=force_full)
+
+        assert res is None
+        broken_store.upsert_daily_prices_df.assert_not_called()
+        fake_fmp.get_historical_price.assert_not_called()
+        fake_fmp.get_historical_price_range.assert_not_called()
+
+    def test_fmp_duplicate_date_keeps_last_consistent_with_guard(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+        from src.data.market_store import MarketStore
+        from src.data.price_fetcher import fetch_and_update_price
+
+        store = MarketStore(db_path=tmp_path / "market.db")
+        _seed_store_prices(store, "DUPF", [
+            ("2026-03-01", 200.0),
+            ("2026-03-02", 210.0),
+        ])
+        # Duplicate date "2026-03-02" with conflicting prices [210.0, 105.0] in order:
+        # inspect_overlap uses last occurrence (105.0 -> 2:1 split detected vs 210.0),
+        # and persisted DB must also keep last (105.0), NOT first (210.0)!
+        raw_with_dup = [
+            {"date": "2026-03-01", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            {"date": "2026-03-02", "open": 210.0, "high": 211.0, "low": 209.0, "close": 210.0, "volume": 1000},
+            {"date": "2026-03-02", "open": 105.0, "high": 106.0, "low": 104.0, "close": 105.0, "volume": 1000},
+            {"date": "2026-03-03", "open": 106.0, "high": 107.0, "low": 105.0, "close": 106.0, "volume": 1000},
+        ]
+        fake_fmp = MagicMock()
+        fake_fmp.get_historical_price.return_value = raw_with_dup
+
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.price_fetcher.fmp_client", fake_fmp):
+            df = fetch_and_update_price("DUPF")
+
+        assert df is not None
+        rows = {r["date"]: r["close"] for r in store.get_daily_prices("DUPF")}
+        assert rows["2026-03-02"] == pytest.approx(105.0)
+        assert rows["2026-03-01"] == pytest.approx(100.0)
+        assert rows["2026-03-03"] == pytest.approx(106.0)
 

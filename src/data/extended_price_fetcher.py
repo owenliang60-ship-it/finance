@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -451,7 +452,8 @@ def update_extended_prices(
     # Backfill batch (5-year history)
     if backfill_symbols:
         logger.info("Starting backfill from %s...", EXTENDED_PRICE_BACKFILL_START)
-        frames = _yf_download_ohlcv(backfill_symbols, start=EXTENDED_PRICE_BACKFILL_START)
+        dl_kwargs = {"drop_invalid_close": False} if full_backfill else {}
+        frames = _yf_download_ohlcv(backfill_symbols, start=EXTENDED_PRICE_BACKFILL_START, **dl_kwargs)
         all_frames.update(frames)
         failed = set(backfill_symbols) - set(frames.keys())
         if failed:
@@ -504,6 +506,30 @@ def update_extended_prices(
                 else:
                     stats["failed"].append(sym)
                 continue
+        if full_backfill:
+            try:
+                existing_rows = store.get_daily_prices(sym)
+            except Exception as e:
+                logger.error("Full backfill failed reading existing rows for %s: %s", sym, e)
+                stats["failed"].append(sym)
+                continue
+            existing_dates = {
+                d for r in existing_rows
+                if isinstance(r, Mapping) and (d := _normalize_date_str(r.get("date"))) is not None
+            } if isinstance(existing_rows, (list, tuple)) else set()
+            if existing_dates:
+                ok, reason = validate_full_replacement(
+                    df, existing_dates=existing_dates, incoming_max_date=max(existing_dates),
+                )
+                if not ok:
+                    logger.error("Full backfill rejected for %s (%s); keeping DB untouched", sym, reason)
+                    stats["failed"].append(sym)
+                    continue
+            elif df is not None and "close" in df.columns:
+                df = df.dropna(subset=["close"])
+                if df.empty:
+                    stats["failed"].append(sym)
+                    continue
         try:
             n = store.upsert_daily_prices_df(sym, df)
             stats["success"] += 1

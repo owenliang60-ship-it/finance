@@ -395,21 +395,23 @@ def audit_prices(
         Path(db_path), start_date=norm_start, symbols_filter=symbols_filter,
     )
 
-    start_year = int(norm_start[:4])
-    required_end_year = int(norm_end[:4]) if norm_end is not None else None
-    ap_prices, ap_spy_dates, loaded_years = _load_ap_kline(
-        yearly_files,
-        start_year=start_year,
-        required_end_year=required_end_year,
-        target_symbols=all_db_symbols,
-    )
-
     # SPY calendar coverage gate (strict fail-closed)
     if not db_spy_dates:
         raise AuditInputError(
             f"market.db has no valid SPY trading dates on/after {norm_start}; "
             "cannot verify calendar coverage"
         )
+
+    start_year = int(norm_start[:4])
+    required_end_year = (
+        int(norm_end[:4]) if norm_end is not None else int(max(db_spy_dates)[:4])
+    )
+    ap_prices, ap_spy_dates, loaded_years = _load_ap_kline(
+        yearly_files,
+        start_year=start_year,
+        required_end_year=required_end_year,
+        target_symbols=all_db_symbols,
+    )
 
     if norm_end is None:
         common_spy = db_spy_dates & ap_spy_dates
@@ -569,8 +571,11 @@ def audit_prices(
             })
             continue
 
-        # 2) Check unadjusted_split against spin == False splits
-        non_spin_splits = [s for s in sym_splits if not s.spin and s.date <= anchor_date]
+        # 2) Check unadjusted_split against spin == False splits within [norm_start, anchor_date]
+        non_spin_splits = [
+            s for s in sym_splits
+            if not s.spin and norm_start <= s.date <= anchor_date
+        ]
         matched_split: Optional[SplitEvent] = None
         if break_date is not None:
             bd_obj = date.fromisoformat(break_date)
@@ -579,21 +584,26 @@ def audit_prices(
                     matched_split = ev
                     break
 
-        if matched_split is None:
-            for ev in non_spin_splits:
+            if matched_split is None:
+                for ev in non_spin_splits:
+                    if abs((date.fromisoformat(ev.date) - bd_obj).days) <= 14:
+                        expected_ratio = ev.numerator / ev.denominator
+                        if _within_pct(pre_cliff_median, expected_ratio, 0.10):
+                            matched_split = ev
+                            break
+        else:
+            later_splits = [s for s in non_spin_splits if s.date > last_breach_date]
+            for ev in later_splits:
                 expected_ratio = ev.numerator / ev.denominator
                 if _within_pct(pre_cliff_median, expected_ratio, 0.10):
                     matched_split = ev
                     break
-
-        if matched_split is None and non_spin_splits:
-            # Check cumulative product of non-spin splits occurring after last_breach_date
-            cum_expected = 1.0
-            later_splits = [s for s in non_spin_splits if s.date > last_breach_date]
-            for ev in later_splits:
-                cum_expected *= ev.numerator / ev.denominator
-            if later_splits and _within_pct(pre_cliff_median, cum_expected, 0.10):
-                matched_split = later_splits[0]
+            if matched_split is None and later_splits:
+                cum_expected = 1.0
+                for ev in later_splits:
+                    cum_expected *= ev.numerator / ev.denominator
+                if _within_pct(pre_cliff_median, cum_expected, 0.10):
+                    matched_split = later_splits[0]
 
         if matched_split is not None:
             repair_symbols.append(sym)
@@ -619,6 +629,7 @@ def audit_prices(
                 "symbol": sym,
                 "category": "unexplained_scale_mismatch",
                 "anchor_date": anchor_date,
+                "split_date": None,
                 "break_date": break_date,
                 "breach_days": len(active_breaches),
                 "pre_cliff_median_ratio": round(pre_cliff_median, 6),
@@ -636,6 +647,12 @@ def audit_prices(
                 "ratio": round(b[4], 6),
                 "log_diff": round(b[5], 6),
             })
+
+    if overlap_symbols == 0:
+        raise AuditInputError(
+            f"zero overlapping symbols between market.db ({len(all_db_symbols)} target symbol(s)) "
+            f"and AlphaPilot kline in [{norm_start}, {resolved_end}]"
+        )
 
     repair_symbols.sort()
     spinoff_symbols.sort()
