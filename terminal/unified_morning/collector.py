@@ -497,13 +497,15 @@ def collect_volume_concentration(
         )
 
         frames = _load_volume_concentration_frames(db_path=db_path, as_of=as_of)
+        if not frames.get("available"):
+            return {"available": False, "reason": frames.get("reason", "成交集中度数据不足")}
         payload = _compute_volume_concentration_payload(
-            frames["daily_dv"],
+            frames["share_df"],
+            frames["members"],
             frames["spy_close"],
-            as_of=frames["as_of"],
         )
         display = _volconc_display_rows(payload)
-        return {"available": bool(display.get("available")), **display, "raw": payload}
+        return {"available": bool(display.get("available")), **display}
     except Exception as exc:
         return {"available": False, "reason": f"成交集中度计算失败: {exc}"}
 

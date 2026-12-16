@@ -381,12 +381,13 @@ def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | No
     m2 = mod3.get("volume_concentration") or {}
     if m2.get("available"):
         m2_rows = "".join(
-            f"<li><strong>{_esc(r.get('label') or r.get('metric'))}</strong>：{_esc(r.get('value'))} <span class='muted'>{_esc(r.get('note') or r.get('pctile') or '')}</span></li>"
+            f"<li><strong>{_esc(r.get('label') or r.get('metric'))}</strong>：{_esc(r.get('value'))} "
+            f"<span class='muted'>（1年分位 {_esc(r.get('pctile'))}%）</span></li>"
             for r in (m2.get("rows") or [])
         )
         m2_html = (
             f"<div class='temp-card'><h4>M2 · 美股成交集中度（截至 {_esc(m2.get('as_of'))}）</h4>"
-            f"<div class='regime-tag'>{_esc(m2.get('regime') or m2.get('headline') or '已计算')}</div>"
+            f"<div class='regime-tag'>{_esc(m2.get('status') or m2.get('regime') or '已计算')}</div>"
             f"<ul class='compact-list'>{m2_rows or '<li class=muted>见底层明细</li>'}</ul></div>"
         )
     else:
