@@ -1,0 +1,966 @@
+"""Deterministic read-only data collector for the unified morning report (OWE-53).
+
+All numeric indicators and filters are computed deterministically in Python:
+1. Theme Bubble Map (62 L2 mutually-exclusive baskets + 12 cross-theme baskets)
+   with weekly crowding + CoMo_20 overlay (no expansion beyond existing 27 groups).
+2. Prosperity Momentum (latest weekly F2 + mom2 snapshot; no daily recompute).
+3. Macro Market Indicators (30% active holdings trailing stop + BTC/QQQ/SOXX/SPY
+   via tv_suite + M2 volume concentration + C6 crypto PMARP breadth + vol_env +
+   semi_vol public metrics — private dollar NAV strictly stripped).
+4. Top-100 US Equity Dollar-Volume Signals (tv_suite parity + Fable P1-5
+   unadjusted split-gap gate + short-history fail-closed transparency).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import sqlite3
+import subprocess
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from src.indicators.tv_suite import (
+    compute_extremity_v6_1,
+    compute_supertrend_cow,
+    compute_vol_rvol,
+    detect_first_red_diamond,
+    summarize_latest_bar,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MARKET_DB = REPO_ROOT / "data" / "market.db"
+DEFAULT_CACHE_DIR = REPO_ROOT / "data" / "morning_cache"
+
+# Exact aliases mapping weekly crowding benchmark IDs onto L2 baskets when names differ
+CROWDING_BASKET_ALIASES: Mapping[str, str] = {
+    "memory_storage": "MEMORY",
+    "semi_equipment_materials": "SEMI_EQUIP",
+    "hyperscale_ai_cloud": "HYPERSCALERS",
+}
+
+CROWDING_STATE_LABELS: Mapping[str, str] = {
+    "RED": "红灯 · 极度拥挤",
+    "YELLOW": "黄灯 · 升温",
+    "GREEN": "绿灯 · 正常",
+    "PULLBACK_HIGHVOL": "高波回撤",
+    "RETREAT": "退潮",
+    "COOLING": "降温",
+}
+
+SPLIT_RATIO_HIGH = 1.90
+SPLIT_RATIO_LOW = 0.52
+SPLIT_LOOKBACK_BARS = 550
+
+
+def _open_ro(db_path: Path) -> sqlite3.Connection:
+    p = Path(db_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {p}")
+    return sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+
+
+def _date_to_unix_sec(date_str: str) -> float:
+    dt = datetime.strptime(date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return float(dt.timestamp())
+
+
+def detect_unadjusted_split_gap(
+    dates: Sequence[str],
+    closes: Sequence[float],
+    *,
+    lookback_bars: int = SPLIT_LOOKBACK_BARS,
+    ratio_high: float = SPLIT_RATIO_HIGH,
+    ratio_low: float = SPLIT_RATIO_LOW,
+) -> tuple[bool, dict | None]:
+    """Fail-closed detector for unadjusted stock splits inside the indicator window.
+
+    Checks adjacent close ratios over the trailing ``lookback_bars`` bars.
+    Returns ``(True, detail)`` on the most recent suspicious jump so callers
+    can quarantine the symbol instead of emitting fake Extremity/RVOL signals.
+    """
+    n = len(closes)
+    if n < 2:
+        return False, None
+    start = max(1, n - lookback_bars)
+    for i in range(n - 1, start - 1, -1):
+        prev_c = float(closes[i - 1])
+        curr_c = float(closes[i])
+        if not (math.isfinite(prev_c) and math.isfinite(curr_c) and prev_c > 0.0 and curr_c > 0.0):
+            return True, {
+                "date": str(dates[i]),
+                "prev_close": prev_c,
+                "close": curr_c,
+                "ratio": None,
+                "reason": "非正或非有限收盘价",
+            }
+        ratio = curr_c / prev_c
+        if ratio >= ratio_high or ratio <= ratio_low:
+            return True, {
+                "date": str(dates[i]),
+                "prev_close": round(prev_c, 4),
+                "close": round(curr_c, 4),
+                "ratio": round(ratio, 4),
+                "reason": f"单日收盘跳变 {ratio:.2f}x（疑似未复权拆股/合股）",
+            }
+    return False, None
+
+
+def latest_us_trade_date(conn: sqlite3.Connection, as_of: str | None = None) -> tuple[str, str]:
+    """Return ``(as_of, prev_date)`` using SPY trading calendar in ``daily_price``."""
+    if as_of:
+        rows = conn.execute(
+            "SELECT DISTINCT date FROM daily_price WHERE symbol='SPY' AND date <= ? ORDER BY date DESC LIMIT 2",
+            (as_of,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT date FROM daily_price WHERE symbol='SPY' ORDER BY date DESC LIMIT 2"
+        ).fetchall()
+    if len(rows) < 2:
+        raise ValueError("daily_price lacks at least 2 SPY trading dates")
+    return str(rows[0][0]), str(rows[1][0])
+
+
+def sync_cloud_morning_cache(
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    *,
+    host: str = "aliyun",
+    timeout: int = 30,
+) -> dict[str, str | None]:
+    """Read-only pull of lightweight cloud weekly/breadth JSON snapshots into local cache."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    remote_cmd = r"""python3 - <<'PY'
+import json
+from pathlib import Path
+
+def latest_dir(base: Path):
+    if not base.is_dir():
+        return None
+    dirs = sorted([p for p in base.iterdir() if p.is_dir()])
+    return dirs[-1] if dirs else None
+
+def read_json(p: Path):
+    return json.loads(p.read_text(encoding="utf-8")) if p and p.is_file() else None
+
+out = {}
+pool_p = Path("/root/workspace/Finance/data/pool/prosperity_pool.json")
+out["prosperity_pool"] = read_json(pool_p)
+
+p_dir = latest_dir(Path("/root/workspace/Finance/data/prosperity-delivery/out"))
+if p_dir:
+    moms = sorted(p_dir.glob("momentum-*.json"))
+    diffs = sorted(p_dir.glob("diff-*.json"))
+    out["prosperity_momentum"] = read_json(moms[-1]) if moms else None
+    out["prosperity_diff"] = read_json(diffs[-1]) if diffs else None
+else:
+    out["prosperity_momentum"] = None
+    out["prosperity_diff"] = None
+
+c_dir = latest_dir(Path("/root/workspace/Finance/data/theme-crowding-weekly/out"))
+out["crowding_summary"] = read_json(c_dir / "summary.json") if c_dir else None
+
+b_files = sorted(Path("/root/workspace/Quant/results/daily_rankings").glob("crypto_pmarp_breadth_*.json"))
+out["crypto_breadth"] = read_json(b_files[-1]) if b_files else None
+
+print(json.dumps(out, ensure_ascii=False))
+PY"""
+    res = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=10", host, remote_cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Cloud cache pull failed (rc={res.returncode}): {res.stderr.strip()[:300]}")
+    bundle = json.loads(res.stdout)
+    written: dict[str, str | None] = {}
+    for key in ("prosperity_pool", "prosperity_momentum", "prosperity_diff", "crowding_summary", "crypto_breadth"):
+        payload = bundle.get(key)
+        target = cache_dir / f"{key}.json"
+        if payload is not None:
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(target)
+            written[key] = str(target)
+        else:
+            written[key] = None
+    return written
+
+
+def _load_json_optional(path: Path | None) -> dict | None:
+    if path is None or not Path(path).is_file():
+        return None
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+# ── Module 1: Theme Bubble Map (62 L2 + 12 Cross + Weekly Crowding/CoMo) ──
+
+
+def collect_theme_bubbles(
+    db_path: Path = DEFAULT_MARKET_DB,
+    *,
+    crowding_summary: Mapping[str, Any] | None = None,
+    as_of: str | None = None,
+) -> dict:
+    """Build Module 1 Bubble Map payload for active L2 (62) and Cross (12) theme baskets."""
+    with _open_ro(db_path) as conn:
+        trade_date, prev_date = latest_us_trade_date(conn, as_of=as_of)
+
+        l1_labels = {
+            row[0]: row[1]
+            for row in conn.execute("SELECT basket_id, label_zh FROM theme_baskets WHERE tier='l1'")
+        }
+        baskets_meta = conn.execute(
+            """
+            SELECT basket_id, label_zh, tier, parent_l1_id, sort_order
+            FROM theme_baskets
+            WHERE is_active = 1 AND tier IN ('l2', 'cross')
+            ORDER BY tier, sort_order, basket_id
+            """
+        ).fetchall()
+
+        # Members for L2 (mutually exclusive) and Cross (overlay)
+        l2_members: dict[str, list[str]] = {}
+        for sym, l2_id in conn.execute(
+            "SELECT symbol, l2_id FROM stock_themes WHERE in_us_basket_calc = 1 AND l2_id IS NOT NULL"
+        ):
+            l2_members.setdefault(l2_id, []).append(sym)
+
+        cross_members: dict[str, list[str]] = {}
+        for sym, theme_id in conn.execute(
+            """
+            SELECT sct.symbol, sct.theme_id
+            FROM stock_cross_themes sct
+            JOIN stock_themes st ON st.symbol = sct.symbol
+            WHERE st.in_us_basket_calc = 1
+            """
+        ):
+            cross_members.setdefault(theme_id, []).append(sym)
+
+        # Fetch two-day prices for all referenced symbols
+        all_syms = sorted(
+            {s for syms in l2_members.values() for s in syms}
+            | {s for syms in cross_members.values() for s in syms}
+        )
+        prices_curr: dict[str, tuple[float, float]] = {}
+        prices_prev: dict[str, float] = {}
+        if all_syms:
+            # SQLite parameter chunking for safety
+            for chunk_start in range(0, len(all_syms), 400):
+                chunk = all_syms[chunk_start : chunk_start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for sym, d, close_p, vol in conn.execute(
+                    f"SELECT symbol, date, close, volume FROM daily_price "
+                    f"WHERE date IN (?, ?) AND symbol IN ({placeholders})",
+                    [trade_date, prev_date, *chunk],
+                ):
+                    if close_p is None or close_p <= 0:
+                        continue
+                    if d == trade_date:
+                        prices_curr[sym] = (float(close_p), float(vol or 0.0))
+                    elif d == prev_date:
+                        prices_prev[sym] = float(close_p)
+
+    crowd_baskets = (crowding_summary or {}).get("baskets") or {}
+    crowd_as_of = (crowding_summary or {}).get("as_of")
+
+    def _build_bucket(basket_id: str, label_zh: str, tier: str, parent_l1_id: str | None) -> dict:
+        syms = l2_members.get(basket_id, []) if tier == "l2" else cross_members.get(basket_id, [])
+        members_out = []
+        clean_rets: list[float] = []
+        dv_ret_num = 0.0
+        dv_ret_den = 0.0
+        total_dv = 0.0
+        up_cnt = 0
+        dn_cnt = 0
+        split_cnt = 0
+
+        for sym in syms:
+            curr = prices_curr.get(sym)
+            prev_c = prices_prev.get(sym)
+            if curr is None:
+                continue
+            close_p, vol = curr
+            dv = close_p * vol if vol > 0 else 0.0
+            ret_1d: float | None = None
+            split_suspect = False
+            if prev_c is not None and prev_c > 0:
+                ratio = close_p / prev_c
+                if ratio >= SPLIT_RATIO_HIGH or ratio <= SPLIT_RATIO_LOW:
+                    split_suspect = True
+                    split_cnt += 1
+                else:
+                    ret_1d = ratio - 1.0
+                    clean_rets.append(ret_1d)
+                    if ret_1d > 0:
+                        up_cnt += 1
+                    elif ret_1d < 0:
+                        dn_cnt += 1
+                    if dv > 0:
+                        dv_ret_num += dv * ret_1d
+                        dv_ret_den += dv
+            total_dv += dv
+            members_out.append({
+                "symbol": sym,
+                "close": round(close_p, 2),
+                "ret_1d_pct": round(ret_1d * 100.0, 2) if ret_1d is not None else None,
+                "dv_usd": round(dv, 0),
+                "split_suspect": split_suspect,
+            })
+
+        members_out.sort(key=lambda m: (m["dv_usd"], m["ret_1d_pct"] or -999.0), reverse=True)
+        avg_ret_pct = round(float(np.mean(clean_rets)) * 100.0, 2) if clean_rets else None
+        dv_wt_ret_pct = round((dv_ret_num / dv_ret_den) * 100.0, 2) if dv_ret_den > 0 else avg_ret_pct
+
+        crowd_key = basket_id if basket_id in crowd_baskets else CROWDING_BASKET_ALIASES.get(basket_id)
+        crowd_row = crowd_baskets.get(crowd_key) if crowd_key else None
+        state_code = crowd_row.get("state_code") if crowd_row else None
+
+        return {
+            "basket_id": basket_id,
+            "label_zh": label_zh,
+            "tier": tier,
+            "parent_l1": l1_labels.get(parent_l1_id or "", "跨界主题" if tier == "cross" else ""),
+            "member_count": len(members_out),
+            "up_count": up_cnt,
+            "down_count": dn_cnt,
+            "split_suspect_count": split_cnt,
+            "avg_ret_1d_pct": avg_ret_pct,
+            "dv_weighted_ret_1d_pct": dv_wt_ret_pct,
+            "total_dv_usd": round(total_dv, 0),
+            "crowd_covered": crowd_row is not None,
+            "crowd_source_key": crowd_key if crowd_row is not None else None,
+            "crowding": crowd_row.get("crowding") if crowd_row else None,
+            "s_como": crowd_row.get("s_como") if crowd_row else None,
+            "crowd_4d_hi": crowd_row.get("crowd_4d_hi") if crowd_row else None,
+            "crowd_state": state_code,
+            "crowd_state_label": CROWDING_STATE_LABELS.get(str(state_code), str(state_code)) if state_code else None,
+            "members": members_out,
+        }
+
+    l2_list = []
+    cross_list = []
+    for bid, label_zh, tier, parent_l1_id, _ in baskets_meta:
+        item = _build_bucket(bid, label_zh, tier, parent_l1_id)
+        if item["member_count"] == 0:
+            continue
+        if tier == "l2":
+            l2_list.append(item)
+        else:
+            cross_list.append(item)
+
+    return {
+        "as_of": trade_date,
+        "prev_date": prev_date,
+        "crowding_as_of": crowd_as_of,
+        "l2_count": len(l2_list),
+        "cross_count": len(cross_list),
+        "l2_crowding_covered": sum(1 for b in l2_list if b["crowd_covered"]),
+        "l2": l2_list,
+        "cross": cross_list,
+    }
+
+
+# ── Module 2: Prosperity Momentum (Weekly Snapshot Reuse) ──
+
+
+def collect_prosperity_momentum(
+    db_path: Path = DEFAULT_MARKET_DB,
+    *,
+    pool_data: Mapping[str, Any] | None = None,
+    momentum_data: Mapping[str, Any] | None = None,
+    diff_data: Mapping[str, Any] | None = None,
+    as_of: str | None = None,
+) -> dict:
+    """Build Module 2 payload strictly from the latest weekly prosperity/mom2 snapshot."""
+    if not pool_data or not momentum_data:
+        return {
+            "available": False,
+            "reason": "缺少周度景气精选池或动量2号缓存快照（需先同步云端缓存）",
+        }
+
+    selection = momentum_data.get("selection") or {}
+    selected_picks = selection.get("selected_picks") or []
+    exited_picks = selection.get("exited_picks") or []
+    pool_members = pool_data.get("members") or []
+    pool_symbols = [m["symbol"] for m in pool_members if isinstance(m, dict) and m.get("symbol")]
+    pick_symbols = [p["symbol"] for p in selected_picks if isinstance(p, dict) and p.get("symbol")]
+    exit_symbols = [e["symbol"] for e in exited_picks if isinstance(e, dict) and e.get("symbol")]
+    all_syms = sorted(set(pool_symbols) | set(pick_symbols) | set(exit_symbols))
+
+    # Read latest close + 1d return + EMA30 status from local market.db (read-only)
+    px_info: dict[str, dict] = {}
+    with _open_ro(db_path) as conn:
+        trade_date, _ = latest_us_trade_date(conn, as_of=as_of)
+        for sym in all_syms:
+            rows = conn.execute(
+                "SELECT date, close FROM daily_price WHERE symbol=? AND date<=? ORDER BY date DESC LIMIT 60",
+                (sym, trade_date),
+            ).fetchall()
+            if not rows:
+                continue
+            rows.reverse()
+            closes = np.array([float(r[1]) for r in rows], dtype=np.float64)
+            last_c = float(closes[-1])
+            ret_1d = None
+            if closes.size >= 2 and closes[-2] > 0:
+                ratio = last_c / float(closes[-2])
+                if SPLIT_RATIO_LOW < ratio < SPLIT_RATIO_HIGH:
+                    ret_1d = round((ratio - 1.0) * 100.0, 2)
+            above_ema30 = None
+            if closes.size >= 30:
+                # Simple SMA-seeded EMA30 check matching Pine
+                alpha = 2.0 / 31.0
+                ema = float(np.mean(closes[:30]))
+                for val in closes[30:]:
+                    ema = alpha * float(val) + (1.0 - alpha) * ema
+                above_ema30 = bool(last_c >= ema)
+            px_info[sym] = {
+                "price_date": str(rows[-1][0]),
+                "close": round(last_c, 2),
+                "ret_1d_pct": ret_1d,
+                "above_ema30": above_ema30,
+            }
+
+    enriched_picks = []
+    for p in selected_picks:
+        sym = p["symbol"]
+        pi = px_info.get(sym, {})
+        enriched_picks.append({
+            "symbol": sym,
+            "status": p.get("status"),
+            "streak_weeks": p.get("streak_weeks"),
+            "rank": p.get("rank"),
+            "m2_ens": round(float(p["m2_ens"]), 1) if p.get("m2_ens") is not None else None,
+            "return_14w_pct": round(float(p["return"]) * 100.0, 1) if p.get("return") is not None else None,
+            "in_e70": p.get("in_e70"),
+            **pi,
+        })
+
+    enriched_exits = []
+    for e in exited_picks:
+        sym = e["symbol"]
+        enriched_exits.append({
+            "symbol": sym,
+            "reason": e.get("reason") or e.get("exit_reason") or "",
+            **px_info.get(sym, {}),
+        })
+
+    enriched_pool = []
+    for idx_m, m in enumerate(pool_members, 1):
+        sym = m["symbol"]
+        enriched_pool.append({
+            "pool_rank": m.get("rank") or idx_m,
+            "symbol": sym,
+            "score": round(float(m["score"]), 2) if m.get("score") is not None else None,
+            "in_mom2": sym in set(pick_symbols),
+            **px_info.get(sym, {}),
+        })
+
+    return {
+        "available": True,
+        "weekly_as_of": momentum_data.get("as_of") or pool_data.get("as_of"),
+        "price_date": trade_date,
+        "scoring": momentum_data.get("scoring") or "mom2",
+        "code_version": momentum_data.get("code_version") or (momentum_data.get("pool_binding") or {}).get("code_version"),
+        "pool_size": len(pool_members),
+        "max_holdings": selection.get("max_holdings", 10),
+        "cut": selection.get("cut"),
+        "added_to_pool": (diff_data or {}).get("added") or [],
+        "removed_from_pool": (diff_data or {}).get("removed") or [],
+        "selected_picks": enriched_picks,
+        "exited_picks": enriched_exits,
+        "pool_members": enriched_pool,
+        "above_ema30_count": sum(1 for x in enriched_picks if x.get("above_ema30") is True),
+    }
+
+
+# ── Module 3 Helpers: M2 Volume Concentration + C6 Crypto Breadth + Macro Suite ──
+
+
+def collect_volume_concentration(
+    db_path: Path = DEFAULT_MARKET_DB,
+    *,
+    as_of: str | None = None,
+) -> dict:
+    """Reuse verified M2 volume concentration computation from scripts/morning_report.py."""
+    try:
+        from scripts.morning_report import (
+            _compute_volume_concentration_payload,
+            _load_volume_concentration_frames,
+            _volconc_display_rows,
+        )
+
+        frames = _load_volume_concentration_frames(db_path=db_path, as_of=as_of)
+        payload = _compute_volume_concentration_payload(
+            frames["daily_dv"],
+            frames["spy_close"],
+            as_of=frames["as_of"],
+        )
+        display = _volconc_display_rows(payload)
+        return {"available": bool(display.get("available")), **display, "raw": payload}
+    except Exception as exc:
+        return {"available": False, "reason": f"成交集中度计算失败: {exc}"}
+
+
+def collect_crypto_breadth(breadth_data: Mapping[str, Any] | None) -> dict:
+    """Parse latest C6 Crypto daily PMARP breadth JSON snapshot."""
+    if not breadth_data:
+        return {"available": False, "reason": "未找到 Crypto PMARP 宽度缓存快照"}
+    if breadth_data.get("status") != "ok":
+        return {
+            "available": False,
+            "as_of": breadth_data.get("as_of"),
+            "reason": f"宽度快照状态异常: {breadth_data.get('status')}",
+        }
+    cur = breadth_data.get("current") or {}
+    weak_pct = cur.get("weak_pct")
+    strong_pct = cur.get("strong_pct")
+    return {
+        "available": True,
+        "as_of": breadth_data.get("as_of"),
+        "valid_count": cur.get("valid_count"),
+        "eligible_count": cur.get("eligible_count"),
+        "weak_count": cur.get("weak_count"),
+        "weak_pct": round(float(weak_pct), 2) if weak_pct is not None else None,
+        "weak_percentile": round(float(breadth_data["weak_percentile"]), 1)
+        if breadth_data.get("weak_percentile") is not None
+        else None,
+        "strong_count": cur.get("strong_count"),
+        "strong_pct": round(float(strong_pct), 2) if strong_pct is not None else None,
+        "strong_percentile": round(float(breadth_data["strong_percentile"]), 1)
+        if breadth_data.get("strong_percentile") is not None
+        else None,
+        "weak_alert": bool(weak_pct is not None and float(weak_pct) >= 50.0),
+    }
+
+
+def evaluate_ohlcv_tv_suite(
+    symbol: str,
+    *,
+    market: str,
+    dates: Sequence[str],
+    timestamps_sec: Sequence[float],
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    volumes: Sequence[float],
+    source: str,
+    check_split_gap: bool = False,
+) -> dict:
+    """Run all three locked tv_suite indicators + 30d red diamond check on one OHLCV series."""
+    if check_split_gap:
+        has_gap, gap_detail = detect_unadjusted_split_gap(dates, closes)
+        if has_gap:
+            return {
+                "symbol": symbol,
+                "status": "split_quarantined",
+                "source": source,
+                "reason": (gap_detail or {}).get("reason", "疑似未复权拆股断层"),
+                "gap_detail": gap_detail,
+            }
+
+    tr = compute_supertrend_cow(opens, highs, lows, closes, timestamps_sec, d_pct_tail=15)
+    ex = compute_extremity_v6_1(opens, highs, lows, closes, market=market)
+    vr = compute_vol_rvol(opens, highs, lows, closes, volumes, vol_ma_len=20, rvol_len=120, thresh_val=2.0, mode="std")
+    summary = summarize_latest_bar(tr, ex, vr, dates=dates)
+    red_diamond = detect_first_red_diamond(tr, ex, dates=dates, lookback_bars=30)
+
+    last_c = float(closes[-1])
+    prev_c = float(closes[-2]) if len(closes) >= 2 else math.nan
+    ret_1d_pct = round((last_c / prev_c - 1.0) * 100.0, 2) if math.isfinite(prev_c) and prev_c > 0 else None
+
+    return {
+        "symbol": symbol,
+        "market": market,
+        "status": "ok",
+        "source": source,
+        "close": round(last_c, 2),
+        "ret_1d_pct": ret_1d_pct,
+        "summary": summary,
+        "red_diamond": red_diamond,
+    }
+
+
+def sanitize_semi_vol_public(semi_vol: Mapping[str, Any] | None) -> dict:
+    """Extract strictly public semiconductor volatility & earnings metrics (NO private NAV)."""
+    if not semi_vol:
+        return {"available": False, "reason": "未采集半导体波动率数据"}
+    symbols_in = semi_vol.get("symbols") or {}
+    rows = []
+    for sym in ("SOXX", "NVDA", "MU", "TSM", "AMD", "QQQ", "SPY"):
+        s = symbols_in.get(sym)
+        if not isinstance(s, dict):
+            continue
+        earnings = s.get("earnings") or {}
+        rows.append({
+            "symbol": sym,
+            "price_date": s.get("price_date"),
+            "close": s.get("close"),
+            "ret_5d_pct": s.get("ret_5d_pct"),
+            "ret_20d_pct": s.get("ret_20d_pct"),
+            "iv_30d_pct": round(float(s["iv_30d"]) * 100.0, 1) if s.get("iv_30d") is not None else None,
+            "hv_20d_pct": round(float(s["hv20_clean"]) * 100.0, 1) if s.get("hv20_clean") is not None else None,
+            "hv_30d_pct": round(float(s["hv30_clean"]) * 100.0, 1) if s.get("hv30_clean") is not None else None,
+            "iv_minus_hv_pp": s.get("iv_minus_hv_pp"),
+            "iv_rank": s.get("iv_rank"),
+            "iv_percentile": s.get("iv_percentile"),
+            "iv_status": s.get("iv_status"),
+            "iv_date": s.get("iv_date"),
+            "earnings_zone": earnings.get("zone") if isinstance(earnings, dict) else s.get("earnings_zone"),
+            "earnings_date": earnings.get("next_date") if isinstance(earnings, dict) else None,
+            "hv_split_contaminated": bool(s.get("hv_raw_split_contaminated")),
+        })
+    return {
+        "available": bool(rows),
+        "data_source": semi_vol.get("data_source"),
+        "effective_dates": semi_vol.get("effective_dates"),
+        "is_price_lagging": semi_vol.get("is_price_lagging"),
+        "rows": rows,
+    }
+
+
+def sanitize_vol_env_public(vol_env: Mapping[str, Any] | None) -> dict:
+    """Extract public cross-market fear/vol environment + desensitized active holdings list."""
+    if not vol_env:
+        return {"available": False, "reason": "未采集跨市场波动率环境"}
+    ah = vol_env.get("active_holdings") or {}
+    # Keep only desensitized ticker/market/category/tv_symbol_hint (never quantities or dollars)
+    clean_items = []
+    for item in ah.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        clean_items.append({
+            "ticker": item.get("ticker"),
+            "market": item.get("market"),
+            "category": item.get("category"),
+            "tv_symbol_hint": item.get("tv_symbol_hint"),
+        })
+    return {
+        "available": True,
+        "generated_at_sg": vol_env.get("generated_at_sg"),
+        "btc_vol": vol_env.get("btc_vol"),
+        "us_fear_greed": vol_env.get("us_fear_greed"),
+        "us_equity_vol": vol_env.get("us_equity_vol"),
+        "semi_vol": vol_env.get("semi_vol"),
+        "active_holdings_meta": {
+            "status": ah.get("status", "unavailable"),
+            "reason": ah.get("reason", ""),
+            "items": clean_items,
+        },
+    }
+
+
+# ── Module 4: Top-100 US Equity Dollar-Volume Signals (tv_suite + Split Gate) ──
+
+
+def collect_top100_stock_signals(
+    db_path: Path = DEFAULT_MARKET_DB,
+    *,
+    as_of: str | None = None,
+    top_n: int = 100,
+) -> dict:
+    """Scan Top-N US equities by dollar volume with tv_suite and P1-5 split-gap gate."""
+    with _open_ro(db_path) as conn:
+        trade_date, _ = latest_us_trade_date(conn, as_of=as_of)
+
+        # Restrict strictly to US equities (exclude ETFs / CEFs via stock_themes)
+        top_rows = conn.execute(
+            """
+            SELECT dp.symbol, dp.close, dp.volume, (dp.close * dp.volume) AS dv,
+                   tb.label_zh AS l2_label
+            FROM daily_price dp
+            JOIN stock_themes st ON st.symbol = dp.symbol
+            LEFT JOIN theme_baskets tb ON tb.basket_id = st.l2_id
+            WHERE dp.date = ?
+              AND st.asset_kind = 'us_equity'
+              AND dp.close > 0 AND dp.volume > 0
+            ORDER BY dv DESC
+            LIMIT ?
+            """,
+            (trade_date, top_n),
+        ).fetchall()
+
+        trend_triggered: list[dict] = []
+        extremity_active: list[dict] = []
+        split_flagged: list[dict] = []
+        unready_short: list[dict] = []
+
+        for rank_i, (sym, _close, _vol, dv, l2_label) in enumerate(top_rows, 1):
+            hist = conn.execute(
+                """
+                SELECT date, open, high, low, close, volume
+                FROM daily_price
+                WHERE symbol = ? AND date <= ?
+                ORDER BY date ASC
+                """,
+                (sym, trade_date),
+            ).fetchall()
+            if len(hist) < 2:
+                unready_short.append({"symbol": sym, "dv_rank": rank_i, "bars": len(hist), "reason": "K线不足2根"})
+                continue
+
+            dates = [str(r[0]) for r in hist]
+            opens = [float(r[1]) for r in hist]
+            highs = [float(r[2]) for r in hist]
+            lows = [float(r[3]) for r in hist]
+            closes = [float(r[4]) for r in hist]
+            volumes = [float(r[5] or 0.0) for r in hist]
+            ts_sec = [_date_to_unix_sec(d) for d in dates]
+
+            # Fail-closed P1-5 split-gap gate before running tv_suite
+            has_gap, gap_detail = detect_unadjusted_split_gap(dates, closes)
+            if has_gap:
+                split_flagged.append({
+                    "symbol": sym,
+                    "dv_rank": rank_i,
+                    "l2_label": l2_label or "未分类",
+                    "dv_usd": round(float(dv), 0),
+                    **(gap_detail or {}),
+                })
+                continue
+
+            try:
+                ev = evaluate_ohlcv_tv_suite(
+                    sym,
+                    market="equity",
+                    dates=dates,
+                    timestamps_sec=ts_sec,
+                    opens=opens,
+                    highs=highs,
+                    lows=lows,
+                    closes=closes,
+                    volumes=volumes,
+                    source="market_db",
+                    check_split_gap=False,
+                )
+            except Exception as exc:
+                unready_short.append({"symbol": sym, "dv_rank": rank_i, "bars": len(hist), "reason": str(exc)})
+                continue
+
+            s = ev["summary"]
+            if not s["ext_live"] or not s["cow_ready"] or not s["vol_ready"]:
+                missing = []
+                if not s["cow_ready"]:
+                    missing.append("奶牛通道")
+                if not s["ext_live"]:
+                    missing.append("极端度")
+                if not s["vol_ready"]:
+                    missing.append("120日放量")
+                unready_short.append({
+                    "symbol": sym,
+                    "dv_rank": rank_i,
+                    "bars": len(hist),
+                    "missing": missing,
+                    "reason": f"历史 {len(hist)} 根，{'/'.join(missing)}未预热",
+                })
+
+            base_card = {
+                "symbol": sym,
+                "dv_rank": rank_i,
+                "l2_label": l2_label or "未分类",
+                "close": ev["close"],
+                "ret_1d_pct": ev["ret_1d_pct"],
+                "dv_usd": round(float(dv), 0),
+                "sync_state": s["sync_state"],
+                "st_dir": s["st_dir"],
+                "st_val": round(s["st_val"], 2) if s["st_val"] is not None else None,
+                "cow_dir": s["cow_dir"],
+                "trend_events": s["trend_events"],
+                "ext_state_code": s["ext_state_code"],
+                "ext_state_label": s["ext_state_label"],
+                "ext_new_panic": s["ext_new_panic"],
+                "z_sigma_signed": round(s["z_sigma_signed"], 2) if s["z_sigma_signed"] is not None else None,
+                "z_rank": round(s["z_rank"], 1) if s["z_rank"] is not None else None,
+                "s_ext_pct": round(s["s_ext_pct"], 0) if s["s_ext_pct"] is not None else None,
+                "z_cross": s["z_cross"],
+                "exit_dn_ext": s["exit_dn_ext"],
+                "exit_up_ext": s["exit_up_ext"],
+                "vol_rvol": round(s["vol_rvol"], 2) if s["vol_rvol"] is not None else None,
+                "vol_z_score": round(s["vol_z_score"], 2) if s["vol_z_score"] is not None else None,
+                "vol_is_spike": s["vol_is_spike"],
+                "vol_spike_dir": s["vol_spike_dir"],
+            }
+
+            if s["has_trend_event"]:
+                trend_triggered.append(base_card)
+            if s["ext_is_active"]:
+                extremity_active.append(base_card)
+
+    severity_order = {-3: 0, -2: 1, -1: 2, 3: 3, 2: 4, 1: 5}
+    extremity_active.sort(
+        key=lambda x: (
+            severity_order.get(x["ext_state_code"], 99),
+            -abs(x["z_sigma_signed"] or 0.0),
+            x["dv_rank"],
+        )
+    )
+    trend_triggered.sort(key=lambda x: x["dv_rank"])
+
+    return {
+        "as_of": trade_date,
+        "universe_size": len(top_rows),
+        "clean_scanned": len(top_rows) - len(split_flagged),
+        "trend_triggered_count": len(trend_triggered),
+        "extremity_active_count": len(extremity_active),
+        "split_flagged_count": len(split_flagged),
+        "unready_short_count": len(unready_short),
+        "trend_triggered": trend_triggered,
+        "extremity_active": extremity_active,
+        "split_flagged": split_flagged,
+        "unready_short": unready_short,
+    }
+
+
+def collect_unified_payload(
+    *,
+    db_path: Path = DEFAULT_MARKET_DB,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    as_of: str | None = None,
+    tv_macro_series: Mapping[str, Mapping[str, Any]] | None = None,
+    tv_active_series: Sequence[Mapping[str, Any]] | None = None,
+    vol_env: Mapping[str, Any] | None = None,
+    semi_vol: Mapping[str, Any] | None = None,
+) -> dict:
+    """Assemble full deterministic payload across all 4 unified morning report modules."""
+    cache_dir = Path(cache_dir)
+    crowding_summary = _load_json_optional(cache_dir / "crowding_summary.json")
+    pool_data = _load_json_optional(cache_dir / "prosperity_pool.json")
+    momentum_data = _load_json_optional(cache_dir / "prosperity_momentum.json")
+    diff_data = _load_json_optional(cache_dir / "prosperity_diff.json")
+    breadth_data = _load_json_optional(cache_dir / "crypto_breadth.json")
+
+    mod1 = collect_theme_bubbles(db_path, crowding_summary=crowding_summary, as_of=as_of)
+    trade_date = mod1["as_of"]
+    mod2 = collect_prosperity_momentum(
+        db_path,
+        pool_data=pool_data,
+        momentum_data=momentum_data,
+        diff_data=diff_data,
+        as_of=trade_date,
+    )
+    m2_volconc = collect_volume_concentration(db_path, as_of=trade_date)
+    c6_breadth = collect_crypto_breadth(breadth_data)
+
+    # Macro 4 benchmarks: prefer TradingView split-adjusted OHLCV; fall back to market.db with P1-5 split gate
+    macro_targets = [
+        ("BTC", "crypto"),
+        ("QQQ", "equity"),
+        ("SOXX", "equity"),
+        ("SPY", "equity"),
+    ]
+    macro_items = []
+    with _open_ro(db_path) as conn:
+        for sym, market in macro_targets:
+            tv_in = (tv_macro_series or {}).get(sym)
+            if tv_in:
+                macro_items.append(
+                    evaluate_ohlcv_tv_suite(
+                        sym,
+                        market=market,
+                        dates=tv_in["dates"],
+                        timestamps_sec=tv_in["timestamps_sec"],
+                        opens=tv_in["opens"],
+                        highs=tv_in["highs"],
+                        lows=tv_in["lows"],
+                        closes=tv_in["closes"],
+                        volumes=tv_in["volumes"],
+                        source=tv_in.get("source", "tradingview"),
+                        check_split_gap=False,
+                    )
+                )
+            elif market == "crypto":
+                macro_items.append({
+                    "symbol": sym,
+                    "market": market,
+                    "status": "unavailable",
+                    "source": "missing",
+                    "reason": "market.db 不含 BTC 日线，需通过 TradingView 拉取",
+                })
+            else:
+                hist = conn.execute(
+                    "SELECT date, open, high, low, close, volume FROM daily_price WHERE symbol=? AND date<=? ORDER BY date ASC",
+                    (sym, trade_date),
+                ).fetchall()
+                if len(hist) < 2:
+                    macro_items.append({
+                        "symbol": sym,
+                        "market": market,
+                        "status": "unavailable",
+                        "source": "market_db",
+                        "reason": "market.db 缺少该标的日线",
+                    })
+                else:
+                    dates = [str(r[0]) for r in hist]
+                    macro_items.append(
+                        evaluate_ohlcv_tv_suite(
+                            sym,
+                            market=market,
+                            dates=dates,
+                            timestamps_sec=[_date_to_unix_sec(d) for d in dates],
+                            opens=[float(r[1]) for r in hist],
+                            highs=[float(r[2]) for r in hist],
+                            lows=[float(r[3]) for r in hist],
+                            closes=[float(r[4]) for r in hist],
+                            volumes=[float(r[5] or 0.0) for r in hist],
+                            source="market_db_fallback",
+                            check_split_gap=True,
+                        )
+                    )
+
+    active_positions_eval = []
+    for ap in tv_active_series or []:
+        if ap.get("status") != "ok" and "closes" not in ap:
+            active_positions_eval.append(dict(ap))
+            continue
+        ev = evaluate_ohlcv_tv_suite(
+            ap["ticker"],
+            market=ap.get("market_kind", "equity"),
+            dates=ap["dates"],
+            timestamps_sec=ap["timestamps_sec"],
+            opens=ap["opens"],
+            highs=ap["highs"],
+            lows=ap["lows"],
+            closes=ap["closes"],
+            volumes=ap["volumes"],
+            source=ap.get("source", "tradingview"),
+            check_split_gap=False,
+        )
+        s = ev.get("summary") or {}
+        st_bear = s.get("st_dir") == "做空"
+        cow_bear = s.get("cow_dir") == "做空"
+        stop_action = "🚨 双破全清" if (st_bear and cow_bear) else ("⚠️ 清一半" if (st_bear or cow_bear) else "✅ 正常持有")
+        active_positions_eval.append({
+            "ticker": ap["ticker"],
+            "market": ap.get("market", "US"),
+            "category": ap.get("category", ""),
+            "exchange_symbol": ap.get("exchange_symbol", ap["ticker"]),
+            "bar_note": ap.get("bar_note", ""),
+            "stop_action": stop_action,
+            **ev,
+        })
+
+    mod4 = collect_top100_stock_signals(db_path, as_of=trade_date, top_n=100)
+
+    return {
+        "schema_version": "unified_morning_v1",
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "as_of": trade_date,
+        "module_1_themes": mod1,
+        "module_2_prosperity": mod2,
+        "module_3_macro": {
+            "active_positions": active_positions_eval,
+            "benchmarks": macro_items,
+            "volume_concentration": m2_volconc,
+            "crypto_breadth": c6_breadth,
+            "vol_env": sanitize_vol_env_public(vol_env),
+            "semi_vol": sanitize_semi_vol_public(semi_vol),
+        },
+        "module_4_top100": mod4,
+    }
