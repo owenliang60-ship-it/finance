@@ -1,12 +1,16 @@
-"""Python twins of Boss's three locked TradingView Pine v6 indicators.
+"""Self-contained Python ports of Boss's three locked TradingView Pine v6 indicators.
 
-Exact mathematical ports (no I/O, strictly causal, Python 3.10+ compatible):
+No I/O, strictly causal (bar ``i`` reads only bars ``<= i``; rolling windows and
+baselines exclude bar ``i`` whenever Pine does), Python 3.10+ compatible:
+
 1. ``compute_supertrend_cow`` — Supertrend + 奶牛趋势通道融合版 (v16.0)
 2. ``compute_vol_rvol``       — Vol + RVOL 放量融合版 (v8.0, SKILL locked inputs)
 3. ``compute_extremity_v6_1`` — 双轴极端度 Z + S (2年精确滚动版 v6.1)
+4. ``detect_first_red_diamond`` / ``summarize_latest_bar`` — SKILL-aligned event summary
 
-Every bar ``i`` reads only bars ``<= i``; rolling windows and baselines exclude
-bar ``i`` when Pine does (zero look-ahead).
+Intentional safety guard (vs raw Pine): when a price series is completely flat so
+any Extremity rolling standard deviation is ``<= STD_EPS``, ``live`` stays False
+and ``state_code`` stays 0 rather than dividing by near-zero noise.
 """
 
 from __future__ import annotations
@@ -16,10 +20,12 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
-from src.indicators.extremity import RAIL_BARS, STD_EPS, _ewma, _ohlc, _seq_sum, hysteresis_signals
+RAIL_BARS: Mapping[str, int] = {"equity": 504, "crypto": 730}
+STD_EPS: float = 1e-9
 
 _GK_K = 2.0 * math.log(2.0) - 1.0
 _CLAMP = 6.0
+_MAX_UNIX_SEC = 1e11  # > year 5138; catches accidental millisecond timestamps
 
 EXTREMITY_STATE_LABELS: Mapping[int, str] = {
     -3: "恐慌急杀 · 慎接飞刀",
@@ -30,6 +36,101 @@ EXTREMITY_STATE_LABELS: Mapping[int, str] = {
     2: "慢牛钝化 · 禁逆势",
     3: "喷发过热 · 止盈警戒",
 }
+
+
+def _real(name: str, value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a real number")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite")
+    return out
+
+
+def _integer(name: str, value, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return int(value)
+
+
+def _ohlc(
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    arrays = []
+    for name, seq in (("opens", opens), ("highs", highs), ("lows", lows), ("closes", closes)):
+        try:
+            arr = np.asarray(seq, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a numeric sequence") from exc
+        if arr.ndim != 1:
+            raise ValueError(f"{name} must be one-dimensional")
+        arrays.append(arr)
+    n = arrays[0].size
+    if n < 1 or any(arr.size != n for arr in arrays):
+        raise ValueError("opens/highs/lows/closes must be non-empty and equal-length")
+    for arr in arrays:
+        if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+            raise ValueError("prices must be finite and positive")
+    if np.any(arrays[1] < arrays[2]):
+        raise ValueError("high must not be below low")
+    return arrays[0], arrays[1], arrays[2], arrays[3]
+
+
+def _validate_timestamps_sec(timestamps_sec: Sequence[float], expected_len: int) -> np.ndarray:
+    try:
+        ts_arr = np.asarray(timestamps_sec, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timestamps_sec must be a numeric sequence") from exc
+    if ts_arr.ndim != 1 or ts_arr.size != expected_len:
+        raise ValueError("timestamps_sec must be 1D and match OHLC length")
+    if not np.all(np.isfinite(ts_arr)):
+        raise ValueError("timestamps_sec must be finite")
+    if np.any(ts_arr <= 0.0) or np.any(ts_arr > _MAX_UNIX_SEC):
+        raise ValueError("timestamps_sec must be positive Unix timestamps in seconds (not milliseconds)")
+    if expected_len > 1 and np.any(np.diff(ts_arr) <= 0.0):
+        raise ValueError("timestamps_sec must be strictly increasing")
+    return ts_arr
+
+
+def _ewma(values: np.ndarray, alpha: float) -> np.ndarray:
+    """Pine custom ``ewma()``: seeded with the first non-NaN value; NaN holds state."""
+    out = np.empty(values.size, dtype=np.float64)
+    acc = math.nan
+    for i, v in enumerate(values.tolist()):
+        if not math.isnan(v):
+            acc = v if math.isnan(acc) else acc + alpha * (v - acc)
+        out[i] = acc
+    return out
+
+
+def _seq_sum(values: np.ndarray) -> float:
+    """Old-to-new sequential sum (same rounding order as Pine's ``for`` loop)."""
+    return float(np.cumsum(values)[-1]) if values.size else 0.0
+
+
+def _hysteresis_signals(
+    u: np.ndarray,
+    k_enter: float,
+    hyst_buf: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Debounced two-gate state machine matching Pine v6.1."""
+    exit_level = k_enter - hyst_buf
+    enter = np.zeros(u.size, dtype=bool)
+    exit_ = np.zeros(u.size, dtype=bool)
+    armed = False
+    for i, v in enumerate(u.tolist()):
+        if not math.isfinite(v):
+            continue
+        if not armed and v >= k_enter:
+            armed = True
+            enter[i] = True
+        elif armed and v <= exit_level:
+            armed = False
+            exit_[i] = True
+    return enter, exit_
 
 
 def _pine_tr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray) -> np.ndarray:
@@ -53,7 +154,6 @@ def _pine_rma(values: np.ndarray, length: int) -> np.ndarray:
     if length < 1 or n < length:
         return out
     alpha = 1.0 / float(length)
-    # Seed at the first contiguous finite window of size `length`.
     vals = values.tolist()
     run_sum = 0.0
     run_cnt = 0
@@ -150,8 +250,8 @@ def compute_supertrend_cow(
     highs: Sequence[float],
     lows: Sequence[float],
     closes: Sequence[float],
+    timestamps_sec: Sequence[float],
     *,
-    timestamps_sec: Sequence[float] | None = None,
     st_atr_len: int = 14,
     st_factor: float = 2.0,
     ema_len: int = 30,
@@ -162,20 +262,39 @@ def compute_supertrend_cow(
     rank_years: int = 2,
     high_pct: float = 90.0,
     low_pct: float = 10.0,
-    fallback_bars_per_year: int = 252,
+    d_pct_tail: int | None = 15,
 ) -> dict[str, np.ndarray]:
-    """Compute Supertrend + 奶牛趋势通道融合版 (v16.0) bar-by-bar."""
+    """Compute Supertrend + 奶牛趋势通道融合版 (v16.0) bar-by-bar.
+
+    ``timestamps_sec`` is required (strictly increasing Unix seconds) so the
+    2-year D rolling window matches Pine's exact timestamp cutoff on both
+    equities and 24/7 crypto.  ``d_pct_tail`` controls how many trailing bars
+    compute rolling D percentiles (``None`` computes all valid bars).
+    """
     _, h_px, l_px, c_px = _ohlc(opens, highs, lows, closes)
     n = c_px.size
+    ts_arr = _validate_timestamps_sec(timestamps_sec, n)
 
-    if timestamps_sec is not None:
-        ts_arr = np.asarray(timestamps_sec, dtype=np.float64)
-        if ts_arr.ndim != 1 or ts_arr.size != n or not np.all(np.isfinite(ts_arr)):
-            raise ValueError("timestamps_sec must be finite 1D sequence matching OHLC length")
-    else:
-        ts_arr = None
+    st_atr_len = _integer("st_atr_len", st_atr_len, 1)
+    st_factor = _real("st_factor", st_factor)
+    if not st_factor > 0.0:
+        raise ValueError("st_factor must be > 0")
+    ema_len = _integer("ema_len", ema_len, 1)
+    cow_atr_len = _integer("cow_atr_len", cow_atr_len, 1)
+    band_mult = _real("band_mult", band_mult)
+    if not band_mult > 0.0:
+        raise ValueError("band_mult must be > 0")
+    d_ema_len = _integer("d_ema_len", d_ema_len, 1)
+    d_atr_len = _integer("d_atr_len", d_atr_len, 1)
+    rank_years = _integer("rank_years", rank_years, 1)
+    high_pct = _real("high_pct", high_pct)
+    low_pct = _real("low_pct", low_pct)
+    if not (0.0 < low_pct < high_pct < 100.0):
+        raise ValueError("low_pct and high_pct must satisfy 0 < low_pct < high_pct < 100")
+    if d_pct_tail is not None:
+        d_pct_tail = _integer("d_pct_tail", d_pct_tail, 1)
 
-    # 1. Supertrend (exact Pine ta.supertrend(stFactor, stAtrLen) + dual tracks)
+    # 1. Supertrend (Pine ta.supertrend(stFactor, stAtrLen) + dual tracks)
     hl2 = (h_px + l_px) * 0.5
     st_atr = _pine_atr(h_px, l_px, c_px, st_atr_len)
     st_upper = np.full(n, np.nan, dtype=np.float64)
@@ -217,6 +336,7 @@ def compute_supertrend_cow(
         st_lower_val[0] = np.nan
         st_upper_val[0] = np.nan
 
+    st_ready = np.isfinite(st_val)
     st_bull = st_dir < 0
     st_bear = st_dir > 0
     st_flip_long = np.zeros(n, dtype=bool)
@@ -230,6 +350,7 @@ def compute_supertrend_cow(
     cow_atr = _pine_atr(h_px, l_px, c_px, cow_atr_len)
     cow_upper = ema_mid + band_mult * cow_atr
     cow_lower = ema_mid - band_mult * cow_atr
+    cow_ready = np.isfinite(cow_upper) & np.isfinite(cow_lower)
 
     mid_dir = np.zeros(n, dtype=np.int8)
     cur_dir = 0
@@ -256,7 +377,7 @@ def compute_supertrend_cow(
     sync_flip_long = both_bull & (st_flip_long | cow_flip_long)
     sync_flip_short = both_bear & (st_flip_short | cow_flip_short)
 
-    # 3. Original Deviation D (EMA84 / ATR14) and causal 2Y percentile on latest bar
+    # 3. Original Deviation D (EMA84 / ATR14) and causal 2Y rolling percentile
     d_ema = _pine_ema(c_px, d_ema_len)
     d_atr = _pine_atr(h_px, l_px, c_px, d_atr_len)
     d_val = np.full(n, np.nan, dtype=np.float64)
@@ -269,34 +390,34 @@ def compute_supertrend_cow(
     d_has_full_win = np.zeros(n, dtype=bool)
 
     lookback_sec = float(rank_years) * 365.0 * 86400.0
-    fallback_win = max(1, int(rank_years * fallback_bars_per_year))
     valid_indices = np.flatnonzero(np.isfinite(d_val))
     if valid_indices.size > 1:
-        # Compute on last 2 bars (covers latest closed bar and forming bar if any)
-        eval_indices = [int(idx) for idx in range(max(0, n - 2), n) if math.isfinite(float(d_val[idx]))]
+        start_eval = 0 if d_pct_tail is None else max(0, n - d_pct_tail)
+        eval_indices = [int(idx) for idx in range(start_eval, n) if math.isfinite(float(d_val[idx]))]
+        valid_ts = ts_arr[valid_indices]
+        valid_vals = d_val[valid_indices]
         for idx in eval_indices:
-            if ts_arr is not None:
-                cutoff = float(ts_arr[idx]) - lookback_sec
-                prev_mask = (np.arange(n) < idx) & np.isfinite(d_val) & (ts_arr >= cutoff)
-                older_exists = bool(np.any((np.arange(n) < idx) & np.isfinite(d_val) & (ts_arr < cutoff)))
-                win_d = d_val[prev_mask]
-                if win_d.size > 0:
-                    first_ts = float(ts_arr[np.flatnonzero(prev_mask)[0]])
-                    d_has_full_win[idx] = older_exists or (first_ts <= cutoff + 7.0 * 86400.0)
-            else:
-                prev_idx = valid_indices[valid_indices < idx]
-                older_exists = prev_idx.size > fallback_win
-                win_d = d_val[prev_idx[-fallback_win:]]
-                d_has_full_win[idx] = older_exists or (win_d.size >= fallback_win)
-            if win_d.size > 0:
-                cur_d = float(d_val[idx])
-                d_pct[idx] = float(np.count_nonzero(win_d <= cur_d)) / float(win_d.size) * 100.0
-                d_high_th[idx] = float(np.percentile(win_d, high_pct, method="linear"))
-                d_low_th[idx] = float(np.percentile(win_d, low_pct, method="linear"))
+            pos = int(np.searchsorted(valid_indices, idx, side="left"))
+            if pos == 0:
+                continue
+            cutoff = float(ts_arr[idx]) - lookback_sec
+            lo_pos = int(np.searchsorted(valid_ts[:pos], cutoff, side="left"))
+            if lo_pos >= pos:
+                continue
+            win_d = valid_vals[lo_pos:pos]
+            older_exists = lo_pos > 0
+            first_ts = float(valid_ts[lo_pos])
+            d_has_full_win[idx] = older_exists or (first_ts <= cutoff + 7.0 * 86400.0)
+            cur_d = float(d_val[idx])
+            d_pct[idx] = float(np.count_nonzero(win_d <= cur_d)) / float(win_d.size) * 100.0
+            # Pine array.percentile_linear_interpolation matches numpy method="hazen"
+            d_high_th[idx] = float(np.percentile(win_d, high_pct, method="hazen"))
+            d_low_th[idx] = float(np.percentile(win_d, low_pct, method="hazen"))
 
     return {
         "st_val": st_val,
         "st_dir": st_dir,
+        "st_ready": st_ready,
         "st_lower": st_lower_val,
         "st_upper": st_upper_val,
         "st_bull": st_bull,
@@ -307,6 +428,7 @@ def compute_supertrend_cow(
         "cow_atr": cow_atr,
         "cow_upper": cow_upper,
         "cow_lower": cow_lower,
+        "cow_ready": cow_ready,
         "mid_dir": mid_dir,
         "cow_bull": cow_bull,
         "cow_bear": cow_bear,
@@ -323,6 +445,8 @@ def compute_supertrend_cow(
         "d_high_th": d_high_th,
         "d_low_th": d_low_th,
         "d_has_full_win": d_has_full_win,
+        "high_pct": np.full(1, high_pct, dtype=np.float64),
+        "low_pct": np.full(1, low_pct, dtype=np.float64),
     }
 
 
@@ -346,6 +470,11 @@ def compute_vol_rvol(
         raise ValueError("volumes must be a finite non-negative 1D sequence matching OHLC length")
     if mode not in ("std", "rvol"):
         raise ValueError("mode must be 'std' or 'rvol'")
+    vol_ma_len = _integer("vol_ma_len", vol_ma_len, 1)
+    rvol_len = _integer("rvol_len", rvol_len, 1)
+    thresh_val = _real("thresh_val", thresh_val)
+    if not thresh_val > 0.0:
+        raise ValueError("thresh_val must be > 0")
 
     vol_ma = _pine_sma(vol, vol_ma_len)
     vol_mean = _pine_sma(vol, rvol_len)
@@ -371,7 +500,8 @@ def compute_vol_rvol(
     else:
         thresh_line[ok_mean] = base_mean[ok_mean] * thresh_val
 
-    is_spike = (vol > 0.0) & np.isfinite(thresh_line) & (vol >= thresh_line)
+    ready = np.isfinite(thresh_line)
+    is_spike = (vol > 0.0) & ready & (vol >= thresh_line)
     is_up = c_px >= o_px
 
     return {
@@ -382,6 +512,7 @@ def compute_vol_rvol(
         "rvol": rvol,
         "z_score": z_score,
         "thresh_line": thresh_line,
+        "ready": ready,
         "is_spike": is_spike,
         "is_up": is_up,
         "spike_up": is_spike & is_up,
@@ -409,13 +540,35 @@ def compute_extremity_v6_1(
 ) -> dict[str, np.ndarray]:
     """Compute 双轴极端度 Z + S (2年精确滚动版 v6.1) bar-by-bar."""
     o_px, h_px, l_px, c_px = _ohlc(opens, highs, lows, closes)
-    if market not in RAIL_BARS:
+    if not isinstance(market, str) or market not in RAIL_BARS:
         raise ValueError("market must be 'equity' or 'crypto'")
-    rail = RAIL_BARS[market] if rail_bars is None else int(rail_bars)
-    if rail < 1:
-        raise ValueError("rail_bars must be >= 1")
+    ema_len = _integer("ema_len", ema_len, 2)
+    speed_len = _integer("speed_len", speed_len, 1)
+    rail = RAIL_BARS[market] if rail_bars is None else _integer("rail_bars", rail_bars, 1)
+    half_life = _real("half_life", half_life)
+    prior_weight = _real("prior_weight", prior_weight)
+    k_warn = _real("k_warn", k_warn)
+    k_ext = _real("k_ext", k_ext)
+    k_speed_ext = _real("k_speed_ext", k_speed_ext)
+    k_dip = _real("k_dip", k_dip)
+    hyst_buf = _real("hyst_buf", hyst_buf)
 
+    if not half_life > 0.0:
+        raise ValueError("half_life must be > 0")
     alpha = 1.0 - math.pow(0.5, 1.0 / half_life)
+    if not alpha > 0.0:
+        raise ValueError("half_life is too large: EWMA alpha underflows to 0")
+    if not prior_weight >= 0.0:
+        raise ValueError("prior_weight must be >= 0")
+    if not k_ext > k_warn > 0.0:
+        raise ValueError("thresholds must satisfy k_ext > k_warn > 0")
+    if not k_speed_ext > 0.0:
+        raise ValueError("k_speed_ext must be > 0")
+    if not k_dip > 0.0:
+        raise ValueError("k_dip must be > 0")
+    if not 0.0 <= hyst_buf < k_warn:
+        raise ValueError("hyst_buf must satisfy 0 <= hyst_buf < k_warn")
+
     n = c_px.size
     x, o, h, l = np.log(c_px), np.log(o_px), np.log(h_px), np.log(l_px)
 
@@ -562,10 +715,10 @@ def compute_extremity_v6_1(
         s_hist[cnt] = max(-_CLAMP, min(_CLAMP, si))
         cnt += 1
 
-    enter_dn_warn, exit_dn_warn = hysteresis_signals(f["u_dn"], k_warn, hyst_buf)
-    enter_dn_ext, exit_dn_ext = hysteresis_signals(f["u_dn"], k_ext, hyst_buf)
-    exit_up_ext = hysteresis_signals(f["u_up"], k_ext, hyst_buf)[1]
-    exit_up_warn = hysteresis_signals(f["u_up"], k_warn, hyst_buf)[1]
+    enter_dn_warn, exit_dn_warn = _hysteresis_signals(f["u_dn"], k_warn, hyst_buf)
+    enter_dn_ext, exit_dn_ext = _hysteresis_signals(f["u_dn"], k_ext, hyst_buf)
+    exit_up_ext = _hysteresis_signals(f["u_up"], k_ext, hyst_buf)[1]
+    exit_up_warn = _hysteresis_signals(f["u_up"], k_warn, hyst_buf)[1]
 
     return {
         "sigma": sigma,
@@ -581,60 +734,232 @@ def compute_extremity_v6_1(
     }
 
 
+def detect_first_red_diamond(
+    trend: Mapping[str, np.ndarray],
+    ext: Mapping[str, np.ndarray],
+    *,
+    dates: Sequence[str] | None = None,
+    lookback_bars: int = 30,
+    idx: int = -1,
+) -> dict:
+    """Three-state check for the 30-bar wave's first red diamond (``state_code == -3``).
+
+    Follows ``technical-analysis/SKILL.md``:
+    - Looks back ``lookback_bars`` closed bars ending at ``idx`` (inclusive).
+    - A wave resets strictly on a cow-channel bull bar (``mid_dir == 1``, never
+      treating unconfirmed ``0`` as bull).
+    - Returns status in ``{"none", "first_today", "subsequent", "unconfirmed_first"}``.
+    """
+    n = trend["mid_dir"].size
+    i = n + idx if idx < 0 else idx
+    if i < 0 or i >= n:
+        raise IndexError(f"bar index {idx} out of range for length {n}")
+    if dates is not None and len(dates) != n:
+        raise ValueError("dates length must match indicator arrays")
+    lookback_bars = _integer("lookback_bars", lookback_bars, 1)
+
+    win_start = max(0, i - lookback_bars + 1)
+    mid_dir = trend["mid_dir"]
+    panic = ext["panic_bottom"] & ext["live"]
+
+    # Most recent bull bar (mid_dir == 1) inside [win_start, i]
+    last_bull_idx: int | None = None
+    for k in range(i, win_start - 1, -1):
+        if int(mid_dir[k]) == 1:
+            last_bull_idx = k
+            break
+
+    search_start = (last_bull_idx + 1) if last_bull_idx is not None else win_start
+    panic_indices = [k for k in range(search_start, i + 1) if bool(panic[k])]
+    is_panic_today = bool(panic[i])
+
+    def _dt(bar_i: int | None) -> str | None:
+        if bar_i is None or dates is None:
+            return None
+        return str(dates[bar_i])
+
+    if not panic_indices:
+        status = "none"
+        first_idx = None
+    elif last_bull_idx is None:
+        status = "unconfirmed_first"
+        first_idx = panic_indices[0]
+    elif len(panic_indices) == 1 and panic_indices[0] == i:
+        status = "first_today"
+        first_idx = i
+    else:
+        status = "subsequent"
+        first_idx = panic_indices[0]
+
+    return {
+        "status": status,
+        "is_panic_today": is_panic_today,
+        "first_idx": first_idx,
+        "first_date": _dt(first_idx),
+        "count_in_wave": len(panic_indices),
+        "last_bull_idx": last_bull_idx,
+        "last_bull_date": _dt(last_bull_idx),
+    }
+
+
+def _detect_rail_crosses(ext: Mapping[str, np.ndarray], i: int) -> list[dict]:
+    """Detect Z crossing ±2.0σ / ±2.5σ dynamic rails between bar i-1 and bar i."""
+    if i <= 0 or not (bool(ext["live"][i]) and bool(ext["live"][i - 1])):
+        return []
+    z_prev = float(ext["z"][i - 1])
+    z_curr = float(ext["z"][i])
+    crosses: list[dict] = []
+    for label, key in (
+        ("+2.5σ", "z_up_ext"),
+        ("+2.0σ", "z_up_warn"),
+        ("-2.0σ", "z_dn_warn"),
+        ("-2.5σ", "z_dn_ext"),
+    ):
+        r_prev = float(ext[key][i - 1])
+        r_curr = float(ext[key][i])
+        if not (math.isfinite(r_prev) and math.isfinite(r_curr)):
+            continue
+        if z_prev < r_prev and z_curr >= r_curr:
+            crosses.append({"rail": label, "direction": "up"})
+        elif z_prev > r_prev and z_curr <= r_curr:
+            crosses.append({"rail": label, "direction": "down"})
+    return crosses
+
+
+def _detect_d_crosses(trend: Mapping[str, np.ndarray], i: int) -> list[dict]:
+    """Detect D percentile crossing high_pct (90%) or low_pct (10%) between i-1 and i."""
+    if i <= 0:
+        return []
+    p_prev = float(trend["d_pct"][i - 1])
+    p_curr = float(trend["d_pct"][i])
+    if not (math.isfinite(p_prev) and math.isfinite(p_curr)):
+        return []
+    hi = float(trend["high_pct"][0]) if "high_pct" in trend else 90.0
+    lo = float(trend["low_pct"][0]) if "low_pct" in trend else 10.0
+    crosses: list[dict] = []
+    if p_prev < hi <= p_curr:
+        crosses.append({"threshold": f"{hi:g}%", "direction": "up"})
+    elif p_prev >= hi > p_curr:
+        crosses.append({"threshold": f"{hi:g}%", "direction": "down"})
+    if p_prev > lo >= p_curr:
+        crosses.append({"threshold": f"{lo:g}%", "direction": "down"})
+    elif p_prev <= lo < p_curr:
+        crosses.append({"threshold": f"{lo:g}%", "direction": "up"})
+    return crosses
+
+
 def summarize_latest_bar(
     trend: Mapping[str, np.ndarray],
     ext: Mapping[str, np.ndarray],
     vol: Mapping[str, np.ndarray] | None = None,
     *,
     idx: int = -1,
+    bar_date: str | None = None,
+    dates: Sequence[str] | None = None,
 ) -> dict:
-    """Summarize latest closed bar events and state for daily morning screening."""
+    """Fail-closed summary of latest closed bar events & state for morning screening."""
     n = trend["st_dir"].size
     i = n + idx if idx < 0 else idx
     if i < 0 or i >= n:
         raise IndexError(f"bar index {idx} out of range for length {n}")
+    if dates is not None and len(dates) != n:
+        raise ValueError("dates length must match indicator arrays")
+
+    resolved_date = bar_date if bar_date is not None else (str(dates[i]) if dates is not None else None)
+
+    st_ready = bool(trend["st_ready"][i]) if "st_ready" in trend else math.isfinite(float(trend["st_val"][i]))
+    cow_ready = (
+        bool(trend["cow_ready"][i])
+        if "cow_ready" in trend
+        else (math.isfinite(float(trend["cow_upper"][i])) and math.isfinite(float(trend["cow_lower"][i])))
+    )
+    ext_warm = bool(ext["warm"][i])
+    ext_live = bool(ext["live"][i])
 
     trend_events: list[str] = []
-    if bool(trend["sync_flip_long"][i]):
-        trend_events.append("双多共振触发")
-    if bool(trend["sync_flip_short"][i]):
-        trend_events.append("双空共振触发")
-    if bool(trend["cow_flip_long"][i]):
-        trend_events.append("奶牛翻多")
-    if bool(trend["cow_flip_short"][i]):
-        trend_events.append("奶牛翻空")
-    if bool(trend["st_flip_long"][i]):
-        trend_events.append("ST翻多")
-    if bool(trend["st_flip_short"][i]):
-        trend_events.append("ST翻空")
+    if st_ready and cow_ready:
+        if bool(trend["sync_flip_long"][i]):
+            trend_events.append("双多共振触发")
+        if bool(trend["sync_flip_short"][i]):
+            trend_events.append("双空共振触发")
+    if cow_ready:
+        if bool(trend["cow_flip_long"][i]):
+            trend_events.append("奶牛翻多")
+        if bool(trend["cow_flip_short"][i]):
+            trend_events.append("奶牛翻空")
+    if st_ready:
+        if bool(trend["st_flip_long"][i]):
+            trend_events.append("ST翻多")
+        if bool(trend["st_flip_short"][i]):
+            trend_events.append("ST翻空")
 
-    code = int(ext["state_code"][i])
-    prev_code = int(ext["state_code"][i - 1]) if i > 0 else 0
     st_bull = bool(trend["st_bull"][i])
     cow_bull = bool(trend["cow_bull"][i])
     cow_bear = bool(trend["cow_bear"][i])
-    sync_state = "双多共振" if (st_bull and cow_bull) else ("双空共振" if (not st_bull and cow_bear) else "信号分歧")
+
+    st_dir = ("做多" if st_bull else "做空") if st_ready else None
+    cow_dir = ("做多" if cow_bull else ("做空" if cow_bear else "待确认")) if cow_ready else None
+    if st_ready and cow_ready:
+        sync_state: str | None = (
+            "双多共振" if (st_bull and cow_bull) else ("双空共振" if (not st_bull and cow_bear) else "信号分歧")
+        )
+    else:
+        sync_state = None
 
     def _f(arr: np.ndarray) -> float | None:
         v = float(arr[i])
         return v if math.isfinite(v) else None
 
-    out = {
+    if ext_live:
+        code: int | None = int(ext["state_code"][i])
+        prev_panic = i > 0 and bool(ext["live"][i - 1]) and int(ext["state_code"][i - 1]) == -3
+        ext_state_label: str | None = EXTREMITY_STATE_LABELS.get(code, "未知")
+        ext_is_active = code != 0
+        ext_new_panic = code == -3 and not prev_panic
+        z_cross = _detect_rail_crosses(ext, i)
+    else:
+        code = None
+        ext_state_label = None
+        ext_is_active = False
+        ext_new_panic = False
+        z_cross = []
+
+    d_cross = _detect_d_crosses(trend, i)
+
+    out: dict = {
+        "bar_date": resolved_date,
+        "st_ready": st_ready,
+        "cow_ready": cow_ready,
+        "ext_warm": ext_warm,
+        "ext_live": ext_live,
         "sync_state": sync_state,
-        "st_dir": "做多" if st_bull else "做空",
+        "st_dir": st_dir,
         "st_val": _f(trend["st_val"]),
-        "cow_dir": "做多" if cow_bull else ("做空" if cow_bear else "待确认"),
+        "st_lower": _f(trend["st_lower"]),
+        "st_upper": _f(trend["st_upper"]),
+        "cow_dir": cow_dir,
         "cow_upper": _f(trend["cow_upper"]),
         "cow_lower": _f(trend["cow_lower"]),
         "ema_mid": _f(trend["ema_mid"]),
         "d_val": _f(trend["d_val"]),
         "d_pct": _f(trend["d_pct"]),
+        "d_high_th": _f(trend["d_high_th"]),
+        "d_low_th": _f(trend["d_low_th"]),
+        "d_has_full_win": bool(trend["d_has_full_win"][i]),
+        "d_cross": d_cross,
         "trend_events": trend_events,
         "has_trend_event": bool(trend_events),
         "ext_state_code": code,
-        "ext_state_label": EXTREMITY_STATE_LABELS.get(code, "未知"),
-        "ext_is_active": code != 0,
-        "ext_is_new_state": code != 0 and code != prev_code,
+        "ext_state_label": ext_state_label,
+        "ext_is_active": ext_is_active,
+        "ext_new_panic": ext_new_panic,
+        "z_cross": z_cross,
+        "enter_dn_warn": bool(ext["enter_dn_warn"][i]) if ext_live else False,
+        "exit_dn_warn": bool(ext["exit_dn_warn"][i]) if ext_live else False,
+        "enter_dn_ext": bool(ext["enter_dn_ext"][i]) if ext_live else False,
+        "exit_dn_ext": bool(ext["exit_dn_ext"][i]) if ext_live else False,
+        "exit_up_ext": bool(ext["exit_up_ext"][i]) if ext_live else False,
+        "exit_up_warn": bool(ext["exit_up_warn"][i]) if ext_live else False,
         "z_val": _f(ext["z"]),
         "z_sigma_signed": _f(ext["z_sigma_signed"]),
         "z_rank": _f(ext["z_rank"]),
@@ -647,10 +972,16 @@ def summarize_latest_bar(
         "band_m25": _f(ext["z_dn_ext"]),
     }
     if vol is not None:
+        vol_ready = bool(vol["ready"][i]) if "ready" in vol else math.isfinite(float(vol["thresh_line"][i]))
         out.update({
+            "vol_ready": vol_ready,
             "vol_rvol": _f(vol["rvol"]),
             "vol_z_score": _f(vol["z_score"]),
-            "vol_is_spike": bool(vol["is_spike"][i]),
-            "vol_spike_dir": ("放量涨" if bool(vol["spike_up"][i]) else ("放量跌" if bool(vol["spike_down"][i]) else None)),
+            "vol_is_spike": bool(vol["is_spike"][i]) if vol_ready else None,
+            "vol_spike_dir": (
+                ("放量涨" if bool(vol["spike_up"][i]) else ("放量跌" if bool(vol["spike_down"][i]) else None))
+                if vol_ready
+                else None
+            ),
         })
     return out
