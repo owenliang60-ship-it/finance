@@ -584,6 +584,69 @@ class TestExtendedPriceFetcherSplitGuard:
         assert rows["2026-03-01"] == pytest.approx(100.0)
         assert rows["2026-03-21"] == pytest.approx(120.0)
 
+    def test_full_backfill_multi_symbol_drops_pre_ipo_all_nan_but_rejects_partial_nan_close(self, tmp_path):
+        from unittest.mock import patch
+        from src.data.extended_price_fetcher import _normalize_ohlcv, update_extended_prices
+        from src.data.market_store import MarketStore
+
+        store = MarketStore(db_path=tmp_path / "market.db")
+        # AESI listed earlier (3 days); AHR listed later (only 2 days)
+        _seed_store_prices(store, "AESI", [
+            ("2026-03-01", 20.0), ("2026-03-02", 21.0), ("2026-03-03", 22.0),
+        ])
+        _seed_store_prices(store, "AHR", [
+            ("2026-03-02", 40.0), ("2026-03-03", 42.0),
+        ])
+
+        dates = pd.to_datetime(["2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04"])
+        cols = pd.MultiIndex.from_tuples([
+            (f, s)
+            for f in ["Open", "High", "Low", "Close", "Volume"]
+            for s in ["AESI", "AHR"]
+        ])
+        # On 2026-03-01 (pre-IPO for AHR), all 5 OHLCV cols for AHR are NaN
+        batch_ok = pd.DataFrame(
+            [
+                [10.0, float("nan"), 11.0, float("nan"), 9.0, float("nan"), 10.0, float("nan"), 1000.0, float("nan")],
+                [10.5, 20.0,         11.5, 21.0,         9.5, 19.0,         10.5, 20.0,         1000.0, 2000.0],
+                [11.0, 21.0,         12.0, 22.0,         10.0, 20.0,        11.0, 21.0,         1000.0, 2000.0],
+                [11.5, 22.0,         12.5, 23.0,         10.5, 21.0,        11.5, 22.0,         1000.0, 2000.0],
+            ],
+            index=dates,
+            columns=cols,
+        )
+
+        # Case 1: partial-NaN close (OHLV present, Close is NaN on 2026-03-03 for AHR) -> MUST still reject!
+        batch_bad_close = batch_ok.copy()
+        batch_bad_close.loc[pd.Timestamp("2026-03-03"), ("Close", "AHR")] = float("nan")
+
+        def fake_dl_bad(symbols, period=None, start=None, *, drop_invalid_close=True):
+            return _normalize_ohlcv(batch_bad_close, symbols, drop_invalid_close=drop_invalid_close)
+
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.extended_price_fetcher._yf_download_ohlcv", side_effect=fake_dl_bad):
+            stats_bad = update_extended_prices(full_backfill=True, symbols=["AESI", "AHR"])
+
+        assert stats_bad["success"] == 1
+        assert stats_bad["failed"] == ["AHR"]
+        assert {r["date"]: r["close"] for r in store.get_daily_prices("AHR")} == {
+            "2026-03-02": 40.0, "2026-03-03": 42.0,
+        }
+
+        # Case 2: clean multi-symbol batch (AHR only has pre-IPO all-NaN row on 2026-03-01) -> MUST pass!
+        def fake_dl_ok(symbols, period=None, start=None, *, drop_invalid_close=True):
+            return _normalize_ohlcv(batch_ok, symbols, drop_invalid_close=drop_invalid_close)
+
+        with patch("src.data.market_store.get_store", return_value=store), \
+             patch("src.data.extended_price_fetcher._yf_download_ohlcv", side_effect=fake_dl_ok):
+            stats_ok = update_extended_prices(full_backfill=True, symbols=["AESI", "AHR"])
+
+        assert stats_ok["success"] == 2
+        assert stats_ok["failed"] == []
+        ahr_rows = {r["date"]: r["close"] for r in store.get_daily_prices("AHR")}
+        assert "2026-03-01" not in ahr_rows
+        assert ahr_rows == {"2026-03-02": 20.0, "2026-03-03": 21.0, "2026-03-04": 22.0}
+
 
 class TestFmpPriceFetcherSplitGuard:
     def test_fmp_3_to_1_split_beyond_5y_window_calls_range_api(self, tmp_path):

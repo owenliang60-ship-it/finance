@@ -124,6 +124,8 @@ def _normalize_ohlcv(
             df = pd.concat(parts, axis=1)
             if drop_invalid_close:
                 df = df.dropna(subset=["close"])
+            else:
+                df = df.dropna(how="all")
             if df.empty:
                 continue
 
