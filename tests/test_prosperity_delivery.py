@@ -186,15 +186,15 @@ class FakeSend:
         self.n += 1
         return self.n not in self.fail_on
 
-    def document(self, path, caption='', channel='group', max_retries=3, timeout=60):
-        assert channel == 'private'
+    def document(self, path, caption='', channel='private', max_retries=3, timeout=60):
+        assert channel == 'group'
         ok = self._ok()
         if ok:
             self.docs.append((Path(path).name, caption, timeout))
         return ok
 
     def message(self, text, channel='private', max_retries=3):
-        assert channel == 'private'
+        assert channel == 'group'
         ok = self._ok()
         if ok:
             self.msgs.append(text)

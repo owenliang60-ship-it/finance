@@ -195,16 +195,17 @@ def test_intraday_delisting_does_not_count_as_a_closed_daily_contract():
     assert result['history'][-2]['valid_count']==2
 
 
-def test_daily_runner_sends_trends_then_breadth_using_same_day(monkeypatch,tmp_path):
+def test_daily_runner_runs_breadth_only_without_trends(monkeypatch,tmp_path):
     from scripts import crypto_daily_rankings as daily
     from scripts import crypto_trend_rankings as trend
     calls=[]
     report={'as_of':str(ASOF.date())}
     monkeypatch.setattr(trend,'run',lambda *a,**kw:calls.append(('trend',kw)) or report)
-    monkeypatch.setattr(breadth,'run',lambda *a,**kw:calls.append(('breadth',kw)) or {})
+    monkeypatch.setattr(breadth,'run',lambda *a,**kw:calls.append(('breadth',kw)) or report)
     assert daily.run(tmp_path,tmp_path,dry_run=True) is report
-    assert [c[0] for c in calls]==['trend','breadth']
-    assert calls[1][1]=={'dry_run':True,'as_of':report['as_of']}
+    assert [c[0] for c in calls]==['breadth']
+    assert calls[0][1]['dry_run'] is True
+    assert list(tmp_path.glob('crypto_daily_status_*.json'))
 
 
 def test_retired_source_is_hash_checked_and_never_falls_back_silently(tmp_path):
@@ -265,15 +266,12 @@ def test_cli_runner_rejects_unclosed_daily_bar_before_network(tmp_path):
                     as_of=pd.Timestamp.now(tz='UTC').normalize())
 
 
-def test_trend_failure_still_runs_breadth_and_both_failures_are_reported(monkeypatch,tmp_path):
+def test_breadth_failure_writes_failed_status_and_raises(monkeypatch,tmp_path):
     from scripts import crypto_daily_rankings as daily
-    from scripts import crypto_trend_rankings as trend
     calls=[]
-    def bad_trend(*a,**k):raise ValueError('trend broken')
     def bad_breadth(*a,**k):calls.append(k);raise ValueError('breadth broken')
-    monkeypatch.setattr(trend,'run',bad_trend)
     monkeypatch.setattr(breadth,'run',bad_breadth)
-    with pytest.raises(RuntimeError,match='trend broken.*breadth broken'):
+    with pytest.raises(RuntimeError,match='breadth broken'):
         daily.run(tmp_path,tmp_path,dry_run=True)
     assert len(calls)==1
     assert list(tmp_path.glob('crypto_daily_status_*.json'))

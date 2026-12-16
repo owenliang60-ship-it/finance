@@ -578,7 +578,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 caption = web_caption(as_of=as_of, strict=sum(r.grade == 'STRICT' for r in ranked),
                                       full=sum(r.grade == 'FULL' for r in ranked),
                                       pool_count=None if members is None else len(members), size_bytes=size)
-                if not send_document(str(page), caption=caption, channel='private',
+                if not send_document(str(page), caption=caption, channel='group',
                                      timeout=UPLOAD_TIMEOUT_SECONDS):
                     raise RuntimeError('send_document returned False')
                 items['web'] = {'sent_at': _stamp(now), 'bytes': size, 'code_version': code_version}
@@ -598,7 +598,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 else:
                     text = pool_text(as_of=as_of, previous_as_of=None, added=[], removed=[], members=0,
                                      reason=pool_reason)
-                if not send_message(text, channel='private'):
+                if not send_message(text, channel='group'):
                     raise RuntimeError('send_message returned False')
                 items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version}
                 if members is not None:
@@ -619,7 +619,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     if latest_freeze is not None:      # never silent (code review #5)
                         notice = (f'*景气体检报告基线：冻结 {md_escape(latest_freeze)}*\n'
                                   f'本次只记起点、不发送；之后出现更新的季末冻结时自动发送 {md_escape(POOL_SCHEME_ID)} 体检报告')
-                        if not send_message(notice, channel='private'):
+                        if not send_message(notice, channel='group'):
                             raise RuntimeError('send_message returned False')
                         baseline = latest_freeze
                         sent.append('health_baseline')
@@ -636,7 +636,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     attachment = out / f'prosperity-health-{POOL_SCHEME_ID}-{latest_freeze.replace("-", "")}.html'
                     shutil.copyfile(report_dir / f'{POOL_SCHEME_ID}.html', attachment)
                     if not send_document(str(attachment), caption=f'{POOL_SCHEME_ID} 体检报告 · 冻结 {latest_freeze}',
-                                         channel='private', timeout=UPLOAD_TIMEOUT_SECONDS):
+                                         channel='group', timeout=UPLOAD_TIMEOUT_SECONDS):
                         raise RuntimeError('send_document returned False')
                     record['sent_at'] = _stamp(now)
                     sent.append('health')
@@ -685,7 +685,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     trusted = None
             if payload is not None and not _sent(items, 'momentum_text', code_version):
                 try:
-                    if not send_message(momentum_text(payload, trusted), channel='private'):
+                    if not send_message(momentum_text(payload, trusted), channel='group'):
                         raise RuntimeError('send_message returned False')
                     items['momentum_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
                                               'scoring': MOMENTUM_SCORING}
@@ -699,7 +699,7 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                         raise ValueError(pool_reason)
                     combo_pool = sorted(members) if members is not None else None
                     if not send_message(combo_text(payload, combo_pool, pool_reason,
-                                                   code_version=code_version), channel='private'):
+                                                   code_version=code_version), channel='group'):
                         raise RuntimeError('send_message returned False')
                     if combo_pool is None:
                         sent.append('combo_degraded')
