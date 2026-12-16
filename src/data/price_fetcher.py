@@ -4,16 +4,27 @@
 - 增量更新
 - 数据验证
 """
+from __future__ import annotations
+
 import pandas as pd
 import logging
-from datetime import datetime, timedelta
-from typing import Optional, List
+from datetime import date, datetime, timedelta
+from typing import Optional, List, Set
 
 import sys
 sys.path.insert(0, str(__file__).rsplit("/src", 1)[0])
 from config.settings import PRICE_HISTORY_YEARS
+try:
+    from config.settings import EXTENDED_PRICE_BACKFILL_START
+except ImportError:
+    EXTENDED_PRICE_BACKFILL_START = "2021-02-01"
 from src.data.fmp_client import fmp_client
 from src.data.pool_manager import get_symbols
+from src.data.price_split_guard import (
+    _normalize_date_str,
+    inspect_overlap,
+    validate_full_replacement,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -50,50 +61,197 @@ def get_cache_latest_date(symbol: str) -> Optional[datetime]:
     return pd.to_datetime(df["date"].iloc[0])
 
 
+def _raw_to_price_df(raw_data: list) -> pd.DataFrame:
+    """Convert raw FMP daily price dicts into a normalized DataFrame."""
+    df = pd.DataFrame(raw_data)
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    available_cols = [c for c in PRICE_COLUMNS if c in df.columns]
+    return df[available_cols]
+
+
+def _extract_valid_dates(df: Optional[pd.DataFrame]) -> Set[str]:
+    if df is None or df.empty or "date" not in df.columns:
+        return set()
+    return {
+        d for raw_d in df["date"]
+        if (d := _normalize_date_str(raw_d)) is not None
+    }
+
+
 def fetch_and_update_price(symbol: str, force_full: bool = False) -> Optional[pd.DataFrame]:
     """
     获取并更新量价数据
-    - 如果本地有缓存，增量更新
-    - 如果没有缓存或 force_full=True，全量获取
+    - 如果本地有缓存且 force_full=True，直接按全历史区间重拉并 fail-closed 校验后覆写
+    - 如果本地无缓存，全量获取
+    - 如果本地有缓存且非 force_full，先检测重叠日复权跳变/零重叠；触发时全历史重拉并 fail-closed 校验
     """
     cache_df = load_price_cache(symbol)
 
-    if cache_df is not None and not force_full:
-        # 增量更新：只获取缓存之后的数据
-        latest_date = get_cache_latest_date(symbol)
-        logger.info(f"{symbol}: 缓存最新日期 {latest_date.strftime('%Y-%m-%d') if latest_date else 'None'}")
-    else:
-        latest_date = None
+    # Path A: force_full=True with existing cache -> single-step range fetch + fail-closed gate
+    if cache_df is not None and force_full:
+        existing_dates = _extract_valid_dates(cache_df)
+        min_stored = min(existing_dates) if existing_dates else EXTENDED_PRICE_BACKFILL_START
+        max_stored = max(existing_dates) if existing_dates else None
+        from_date = min(min_stored, EXTENDED_PRICE_BACKFILL_START)
+        to_date = max(date.today().isoformat(), max_stored) if max_stored else date.today().isoformat()
 
-    # 从 API 获取数据
+        raw_full = fmp_client.get_historical_price_range(symbol, from_date, to_date)
+        if not raw_full:
+            logger.error(
+                "%s: force_full range fetch returned empty (%s..%s); keeping existing cache",
+                symbol, from_date, to_date,
+            )
+            return None
+
+        full_df = _raw_to_price_df(raw_full)
+        ok, reason = validate_full_replacement(
+            full_df,
+            existing_dates=existing_dates,
+            incoming_max_date=max_stored,
+        )
+        if not ok:
+            logger.error(
+                "%s: force_full replacement rejected (%s); keeping existing cache",
+                symbol, reason,
+            )
+            return None
+
+        full_df = (
+            full_df.drop_duplicates(subset=["date"])
+            .sort_values("date", ascending=False)
+            .reset_index(drop=True)
+        )
+        logger.info("%s: force_full 全量刷新 %d 条数据 (%s..%s)", symbol, len(full_df), from_date, to_date)
+        save_price_cache(symbol, full_df)
+        return full_df
+
+    # Path B: no existing cache -> initial fetch via default endpoint
+    if cache_df is None:
+        raw_data = fmp_client.get_historical_price(symbol)
+        if not raw_data:
+            logger.warning(f"{symbol}: API 返回空数据")
+            return None
+
+        new_df = _raw_to_price_df(raw_data)
+        new_df = new_df.sort_values("date", ascending=False).reset_index(drop=True)
+        logger.info(f"{symbol}: 全量获取 {len(new_df)} 条数据")
+        save_price_cache(symbol, new_df)
+        return new_df
+
+    # Path C: incremental update with retroactive rebase / zero-overlap guard
+    latest_date = pd.to_datetime(cache_df["date"]).max()
+    logger.info(
+        f"{symbol}: 缓存最新日期 {latest_date.strftime('%Y-%m-%d') if pd.notna(latest_date) else 'None'}"
+    )
+
     raw_data = fmp_client.get_historical_price(symbol)
     if not raw_data:
         logger.warning(f"{symbol}: API 返回空数据")
         return cache_df
 
-    # 转换为 DataFrame
-    new_df = pd.DataFrame(raw_data)
-    new_df["date"] = pd.to_datetime(new_df["date"])
+    new_df = _raw_to_price_df(raw_data)
+    check = inspect_overlap(cache_df, new_df, symbol=symbol)
+    needs_full = (
+        check.event is not None
+        or (check.stored_valid_count > 0 and not new_df.empty and check.overlap_count == 0)
+    )
 
-    # 选择需要的列
-    available_cols = [c for c in PRICE_COLUMNS if c in new_df.columns]
-    new_df = new_df[available_cols]
-
-    if cache_df is not None and not force_full:
-        # 合并：只添加新数据
-        new_df = new_df[new_df["date"] > latest_date]
-        if not new_df.empty:
-            combined_df = pd.concat([new_df, cache_df], ignore_index=True)
-            combined_df = combined_df.drop_duplicates(subset=["date"]).sort_values("date", ascending=False)
-            logger.info(f"{symbol}: 新增 {len(new_df)} 条数据")
+    if needs_full:
+        if check.event is not None:
+            logger.warning(
+                "%s: retroactive rebase detected on %s (stored=%.4f, incoming=%.4f, ratio=%.4f, log_diff=%.4f)",
+                symbol,
+                check.event.date,
+                check.event.stored_close,
+                check.event.incoming_close,
+                check.event.ratio,
+                check.event.log_diff,
+            )
         else:
-            combined_df = cache_df
-            logger.info(f"{symbol}: 无新数据")
-    else:
-        combined_df = new_df
-        logger.info(f"{symbol}: 全量获取 {len(combined_df)} 条数据")
+            logger.warning(
+                "%s: zero overlap detected (stored_valid=%d, incoming_rows=%d); triggering full refresh",
+                symbol,
+                check.stored_valid_count,
+                len(new_df),
+            )
 
-    # 保存
+        existing_dates = _extract_valid_dates(cache_df)
+        incoming_dates = _extract_valid_dates(new_df)
+        incoming_max_date = max(incoming_dates) if incoming_dates else None
+
+        # Recent listings (< 5y) may already be completely covered by new_df
+        ok_inline, _ = validate_full_replacement(
+            new_df,
+            existing_dates=existing_dates,
+            incoming_max_date=incoming_max_date,
+            incoming_df=new_df,
+        )
+        if ok_inline:
+            full_df = (
+                new_df.drop_duplicates(subset=["date"])
+                .sort_values("date", ascending=False)
+                .reset_index(drop=True)
+            )
+            logger.info("%s: 复用默认响应完成全历史自愈 (%d 条)", symbol, len(full_df))
+            save_price_cache(symbol, full_df)
+            return full_df
+
+        min_stored = min(existing_dates) if existing_dates else EXTENDED_PRICE_BACKFILL_START
+        from_date = min(min_stored, EXTENDED_PRICE_BACKFILL_START)
+        to_date = (
+            max(date.today().isoformat(), incoming_max_date)
+            if incoming_max_date
+            else date.today().isoformat()
+        )
+        raw_full = fmp_client.get_historical_price_range(symbol, from_date, to_date)
+        if not raw_full:
+            logger.error(
+                "%s: full-history range fetch returned empty (%s..%s); keeping existing cache",
+                symbol, from_date, to_date,
+            )
+            return None
+
+        full_df = _raw_to_price_df(raw_full)
+        ok_range, reason_range = validate_full_replacement(
+            full_df,
+            existing_dates=existing_dates,
+            incoming_max_date=incoming_max_date,
+            incoming_df=new_df,
+        )
+        if not ok_range:
+            logger.error(
+                "%s: full-history range replacement rejected (%s); keeping existing cache",
+                symbol, reason_range,
+            )
+            return None
+
+        full_df = (
+            full_df.drop_duplicates(subset=["date"])
+            .sort_values("date", ascending=False)
+            .reset_index(drop=True)
+        )
+        logger.info(
+            "%s: 全历史区间重拉自愈成功 (%d 条, %s..%s)",
+            symbol, len(full_df), from_date, to_date,
+        )
+        save_price_cache(symbol, full_df)
+        return full_df
+
+    # Normal incremental merge
+    added_df = new_df[new_df["date"] > latest_date]
+    if not added_df.empty:
+        combined_df = pd.concat([added_df, cache_df], ignore_index=True)
+        combined_df = (
+            combined_df.drop_duplicates(subset=["date"])
+            .sort_values("date", ascending=False)
+            .reset_index(drop=True)
+        )
+        logger.info(f"{symbol}: 新增 {len(added_df)} 条数据")
+    else:
+        combined_df = cache_df
+        logger.info(f"{symbol}: 无新数据")
+
     save_price_cache(symbol, combined_df)
     return combined_df
 

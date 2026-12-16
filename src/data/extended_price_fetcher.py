@@ -11,12 +11,21 @@ Usage:
     result = update_extended_prices()                # Incremental (daily)
     result = update_extended_prices(full_backfill=True)  # 5-year backfill
 """
+from __future__ import annotations
+
 import logging
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+
+from src.data.price_split_guard import (
+    OverlapCheckResult,
+    _normalize_date_str,
+    inspect_overlap,
+    validate_full_replacement,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +78,10 @@ def _extract_field_frame(
 
 
 def _normalize_ohlcv(
-    data: pd.DataFrame, symbols: List[str],
+    data: pd.DataFrame,
+    symbols: List[str],
+    *,
+    drop_invalid_close: bool = True,
 ) -> Dict[str, pd.DataFrame]:
     """Normalize yf.download result into {symbol: DataFrame(date, open, high, low, close, volume)}.
 
@@ -108,7 +120,9 @@ def _normalize_ohlcv(
             if len(parts) < 5:
                 continue
 
-            df = pd.concat(parts, axis=1).dropna(subset=["close"])
+            df = pd.concat(parts, axis=1)
+            if drop_invalid_close:
+                df = df.dropna(subset=["close"])
             if df.empty:
                 continue
 
@@ -128,6 +142,8 @@ def _yf_download_ohlcv(
     symbols: List[str],
     period: Optional[str] = None,
     start: Optional[str] = None,
+    *,
+    drop_invalid_close: bool = True,
 ) -> Dict[str, pd.DataFrame]:
     """Batch download OHLCV data via yfinance.
 
@@ -174,7 +190,9 @@ def _yf_download_ohlcv(
         for attempt in range(2):
             try:
                 data = yf.download(chunk, **download_kwargs)
-                chunk_frames = _normalize_ohlcv(data, chunk)
+                chunk_frames = _normalize_ohlcv(
+                    data, chunk, drop_invalid_close=drop_invalid_close,
+                )
                 all_frames.update(chunk_frames)
                 break
             except Exception as e:
@@ -258,6 +276,102 @@ STALE_PRICE_SKIP_DAYS = 30
 STALE_PRICE_RETRY_WEEKDAY = 0  # Monday
 
 
+def _max_valid_date(df: Optional[pd.DataFrame]) -> Optional[str]:
+    if df is None or df.empty or "date" not in df.columns:
+        return None
+    dates = [
+        d for raw in df["date"]
+        if (d := _normalize_date_str(raw)) is not None
+    ]
+    return max(dates) if dates else None
+
+
+def _refetch_and_replace_symbol(
+    store: Any,
+    sym: str,
+    incoming_df: pd.DataFrame,
+    check: OverlapCheckResult,
+) -> Tuple[bool, int]:
+    """Fail-closed full-history refetch and atomic overwrite for one symbol."""
+    try:
+        existing_rows = store.get_daily_prices(sym)
+    except Exception as e:
+        logger.error("Split guard failed reading existing rows for %s: %s", sym, e)
+        return False, 0
+
+    existing_dates = {
+        d for r in existing_rows
+        if (d := _normalize_date_str(r.get("date"))) is not None
+    }
+    if not existing_dates:
+        logger.error(
+            "Split guard aborted full refetch for %s: no valid existing dates in store",
+            sym,
+        )
+        return False, 0
+
+    refetch_start = min(min(existing_dates), EXTENDED_PRICE_BACKFILL_START)
+    if check.event is not None:
+        logger.warning(
+            "Retroactive rebase detected for %s on %s "
+            "(stored=%.4f, incoming=%.4f, ratio=%.4f, log_diff=%.4f); "
+            "refetching full history from %s",
+            sym,
+            check.event.date,
+            check.event.stored_close,
+            check.event.incoming_close,
+            check.event.ratio,
+            check.event.log_diff,
+            refetch_start,
+        )
+    else:
+        logger.warning(
+            "Zero overlap detected for %s (stored_valid=%d, incoming_rows=%d); "
+            "refetching full history from %s",
+            sym,
+            check.stored_valid_count,
+            len(incoming_df),
+            refetch_start,
+        )
+
+    try:
+        frames = _yf_download_ohlcv(
+            [sym], start=refetch_start, drop_invalid_close=False,
+        )
+    except Exception as e:
+        logger.error("Full-history download failed for %s: %s", sym, e)
+        return False, 0
+
+    full_df = frames.get(sym)
+    incoming_max_date = _max_valid_date(incoming_df)
+    ok, reason = validate_full_replacement(
+        full_df,
+        existing_dates=existing_dates,
+        incoming_max_date=incoming_max_date,
+        incoming_df=incoming_df,
+    )
+    if not ok:
+        logger.error(
+            "Full-history replacement rejected for %s (%s); keeping existing DB rows untouched",
+            sym,
+            reason,
+        )
+        return False, 0
+
+    try:
+        n = store.upsert_daily_prices_df(sym, full_df)
+        logger.info(
+            "Full-history self-heal succeeded for %s (%d rows from %s)",
+            sym,
+            n,
+            refetch_start,
+        )
+        return True, n
+    except Exception as e:
+        logger.error("Failed to upsert full-history replacement for %s: %s", sym, e)
+        return False, 0
+
+
 def update_extended_prices(
     full_backfill: bool = False,
     symbols: Optional[List[str]] = None,
@@ -292,6 +406,7 @@ def update_extended_prices(
     incremental_symbols = []
     stale_symbols = []
     retry_symbols = []
+    stored_recent: Dict[str, List[Dict[str, Any]]] = {}
     stale_before = None
     if start_date:
         from datetime import date, timedelta
@@ -302,16 +417,18 @@ def update_extended_prices(
         backfill_symbols = symbols
     else:
         for sym in symbols:
-            rows = store.get_daily_prices(sym, limit=1)
+            rows = store.get_daily_prices(sym, limit=15)
             if not rows:
                 backfill_symbols.append(sym)
             elif stale_before and str(rows[0].get("date", "")) < stale_before:
                 if retry_stale:
                     retry_symbols.append((sym, str(rows[0]["date"])))
+                    stored_recent[sym] = rows
                 else:
                     stale_symbols.append(sym)
             else:
                 incremental_symbols.append(sym)
+                stored_recent[sym] = rows
 
     logger.info(
         "Backfill: %d symbols, Incremental: %d symbols, Skipped stale: %d",
@@ -322,8 +439,14 @@ def update_extended_prices(
                        STALE_PRICE_SKIP_DAYS, len(stale_symbols), stale_symbols[:20])
 
     all_frames = {}
-    stats = {"total": len(symbols), "success": 0, "failed": [], "rows_inserted": 0,
-             "stale": stale_symbols}
+    stats = {
+        "total": len(symbols),
+        "success": 0,
+        "failed": [],
+        "rows_inserted": 0,
+        "stale": stale_symbols,
+        "refetched": [],
+    }
 
     # Backfill batch (5-year history)
     if backfill_symbols:
@@ -361,6 +484,26 @@ def update_extended_prices(
 
     # Upsert to market.db
     for sym, df in all_frames.items():
+        if sym in stored_recent:
+            check = inspect_overlap(stored_recent[sym], df, symbol=sym)
+            needs_refetch = (
+                check.event is not None
+                or (
+                    check.stored_valid_count > 0
+                    and df is not None
+                    and not df.empty
+                    and check.overlap_count == 0
+                )
+            )
+            if needs_refetch:
+                ok, n = _refetch_and_replace_symbol(store, sym, df, check)
+                if ok:
+                    stats["success"] += 1
+                    stats["rows_inserted"] += n
+                    stats["refetched"].append(sym)
+                else:
+                    stats["failed"].append(sym)
+                continue
         try:
             n = store.upsert_daily_prices_df(sym, df)
             stats["success"] += 1
