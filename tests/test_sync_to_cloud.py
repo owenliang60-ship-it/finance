@@ -270,3 +270,11 @@ def test_scheduled_pull_caffeinate_and_failure_telegram_alert(tmp_path):
     fake_ssh.write_text("#!/bin/bash\nexit 255\n")
     bad2 = subprocess.run(["bash", str(sched)], env=base_env, capture_output=True, text=True)
     assert bad2.returncode == 42
+
+
+def test_sync_to_cloud_retired_universe_json_merge():
+    """OWE-54: legacy Core pool universe.json sync/merge is retired."""
+    text = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "universe.json" not in text
+    assert "merge_universe" not in text
+    assert "pool_manager" not in text

@@ -5,7 +5,6 @@
 #   company.db    — 本地独占写入，push 到云端
 #   market.db     — 云端独占写入，pull 到本地
 #   prosperity.db + .state/ — 云端匹配快照，pull 到本地（未部署时显式跳过）
-#   universe.json — 双端各有新增，merge 取并集
 #   fundamental/  — 云端生成，pull 到本地
 #
 # 用法: ./sync_to_cloud.sh [--pull|--push|--sync|--status]
@@ -272,18 +271,7 @@ pull_from_cloud() {
     info "拉取 fundamental/..."
     rsync -avz --timeout=120 --delete "$REMOTE/data/fundamental/" "$LOCAL_DIR/data/fundamental/"
 
-    # 4. universe.json merge: 云端→本地
-    info "合并 universe.json (云端→本地)..."
-    scp "$REMOTE/data/pool/universe.json" "/tmp/universe_cloud.json"
-    cd "$LOCAL_DIR"
-    "$PYTHON" -c "
-from src.data.pool_manager import merge_universe
-added = merge_universe('/tmp/universe_cloud.json')
-print(f'合并完成: 新增 {added} 个 symbol')
-"
-    rm -f /tmp/universe_cloud.json
-
-    # 5. 本地健康检查
+    # 4. 本地健康检查
     health_check_local
 
     info "=== Pull 完成 ==="
@@ -344,27 +332,7 @@ conn.close()
 print('company.db atomic replace verified', actual)
 PY"
 
-    # 4. universe.json merge: 本地→云端
-    info "合并 universe.json (本地→云端)..."
-    scp "$LOCAL_DIR/data/pool/universe.json" "$REMOTE_HOST:/tmp/universe_local.json"
-    ssh "$REMOTE_HOST" "cd $REMOTE_DIR && python3 -c \"
-from src.data.pool_manager import merge_universe
-added = merge_universe('/tmp/universe_local.json')
-print(f'合并完成: 新增 {added} 个 symbol')
-\" && rm -f /tmp/universe_local.json"
-
-    # 5. 拉回合并后的 universe.json (通过 merge 确保只增不减)
-    info "拉回合并后的 universe.json..."
-    scp "$REMOTE/data/pool/universe.json" "/tmp/universe_merged_cloud.json"
-    cd "$LOCAL_DIR"
-    "$PYTHON" -c "
-from src.data.pool_manager import merge_universe
-added = merge_universe('/tmp/universe_merged_cloud.json')
-print(f'本地 merge 完成: 新增 {added} 个 symbol')
-"
-    rm -f /tmp/universe_merged_cloud.json
-
-    # 5. 云端验证
+    # 4. 云端验证
     info "云端验证..."
     ssh "$REMOTE_HOST" "cd $REMOTE_DIR && python3 -c \"
 import sqlite3
@@ -474,16 +442,15 @@ show_help() {
     echo ""
     echo "用法: ./sync_to_cloud.sh [--pull|--pull-prosperity|--push|--sync|--status]"
     echo ""
-    echo "  --pull             从云端拉取 market.db + fundamental/ + 合并 universe.json"
+    echo "  --pull             从云端拉取 market.db + fundamental/"
     echo "  --pull-prosperity  独立按需拉取周频 prosperity.db（不阻塞每日 pull）"
-    echo "  --push             推送 company.db + 合并 universe.json 到云端"
+    echo "  --push             推送 company.db 到云端"
     echo "  --sync             先 pull 再 push，完整双向同步"
     echo "  --status           显示双端状态 (池数量、market.db 日期)"
     echo ""
     echo "所有权规则:"
     echo "  company.db    本地 -> 云端 (push)"
     echo "  market.db     云端 -> 本地 (pull)"
-    echo "  universe.json 双向合并 (merge)"
     echo "  fundamental/  云端 -> 本地 (pull)"
     echo ""
     echo "代码同步已改用 git push + 云端 06:25 自动 git pull"
