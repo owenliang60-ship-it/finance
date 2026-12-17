@@ -165,47 +165,27 @@ class TestGetExtendedSymbols:
 
 
 class TestGetExtendedOnlySymbols:
-    """Deprecated forwarder (matrix #8). The extended−core formula it used to
-    own now lives in the yfinance line's pre-bootstrap fallback, so these cases
-    pin the pre-bootstrap window explicitly instead of relying on whatever
-    `extended_membership` happens to hold."""
+    """Deprecated forwarder (matrix #8): delegates directly to
+    `extended_price_fetcher.get_yfinance_price_targets()` with DeprecationWarning."""
 
-    @staticmethod
-    def _pre_bootstrap():
-        return patch(
-            "src.data.universe_resolver.current_base_universe",
-            side_effect=RuntimeError("extended_membership empty — run bootstrap first"),
-        )
-
-    def test_excludes_pool_symbols(self, tmp_cache):
-        tmp_cache.write_text(json.dumps({
-            "updated": "2026-03-28",
-            "count": 3,
-            "symbols": ["AAPL", "NVDA", "XOM"],
-        }))
-
-        with self._pre_bootstrap(), patch(
-            "src.data.pool_manager.get_symbols",
-            return_value=["AAPL", "NVDA"],
-        ):
-            result = get_extended_only_symbols()
-
-        assert result == ["XOM"]
-
-    def test_returns_all_when_pool_empty(self, tmp_cache):
-        tmp_cache.write_text(json.dumps({
-            "updated": "2026-03-28",
-            "count": 2,
-            "symbols": ["XOM", "CVX"],
-        }))
-
-        with self._pre_bootstrap(), patch(
-            "src.data.pool_manager.get_symbols",
-            return_value=[],
-        ):
-            result = get_extended_only_symbols()
+    def test_forwards_to_yfinance_price_targets(self):
+        with patch(
+            "src.data.extended_price_fetcher.get_yfinance_price_targets",
+            return_value=["CVX", "XOM"],
+        ) as mock_targets:
+            with pytest.warns(DeprecationWarning):
+                result = get_extended_only_symbols()
 
         assert result == ["CVX", "XOM"]
+        assert mock_targets.called
+
+    def test_propagates_pre_bootstrap_error(self):
+        with patch(
+            "src.data.universe_resolver.current_base_universe",
+            side_effect=RuntimeError("extended_membership empty — run bootstrap first"),
+        ):
+            with pytest.warns(DeprecationWarning), pytest.raises(RuntimeError, match="bootstrap"):
+                get_extended_only_symbols()
 
 
 class TestRefreshFloorGuard:

@@ -214,61 +214,31 @@ def _yf_download_ohlcv(
     return all_frames
 
 
-def _legacy_extended_only_targets() -> List[str]:
-    """Pre-bootstrap fallback list: extended cache − core pool.
-
-    The formula is spelled out here rather than delegating to
-    `extended_universe_manager.get_extended_only_symbols()` for two reasons:
-    that function forwards to `get_yfinance_price_targets()` from matrix #8
-    onward (delegating would recurse), and Stop G phase 2 deletes it — the
-    fallback must not disappear with it.
-    """
-    from src.data.extended_universe_manager import get_extended_symbols
-    from src.data.pool_manager import get_symbols as get_pool_symbols
-
-    return sorted(set(get_extended_symbols()) - set(get_pool_symbols()))
-
-
 def get_yfinance_price_targets(store=None) -> List[str]:
     """yfinance daily-price targets = current base universe − FMP tier (matrix #7).
 
     The complement of `price_fetcher.get_fmp_price_targets()` (matrix #6, P1):
     together the two legs cover the whole base universe, with FMP credits spent
-    only on the overlay tier.
-
-    Pre-bootstrap (`extended_membership` still empty between the Stop B merge
-    and the Stop C bootstrap run) the FMP leg is itself still on its legacy
-    Core targets, so this degrades to the pre-migration `extended − core` list
-    with a logged warning. Semantics switch by themselves once membership
-    exists.
+    only on the overlay tier. Fails loud if the base universe is unavailable,
+    empty, or if strict holdings resolution fails.
 
     Args:
         store: **MarketStore** — forwarded to the resolver and to
             `get_fmp_price_targets()`. The overlay loaders behind the FMP tier
-            read company.db through their own default store; do not pass a
-            CompanyStore here.
+            read Google Sheet / company.db through their own default store;
+            do not pass a CompanyStore here.
     """
     from src.data.universe_resolver import current_base_universe
 
-    try:
-        base = current_base_universe(store=store)
-    except Exception as e:
-        from src.data.universe_resolver import is_prebootstrap_universe_error
-        if not is_prebootstrap_universe_error(e):
-            raise
-        logger.warning(
-            "current_base_universe unavailable, yfinance price targets stay on "
-            "the legacy extended-minus-core list: %s", e
-        )
-        return _legacy_extended_only_targets()
+    base = current_base_universe(store=store)
+    if not base:
+        raise RuntimeError("current_base_universe returned empty")
 
     from src.data.price_fetcher import get_fmp_price_targets
 
     fmp_tier = {s.upper() for s in get_fmp_price_targets(
         store=store, base_symbols=base)}
-    from src.data.pool_manager import get_symbols as get_pool_symbols
-    legacy_core = {s.upper() for s in get_pool_symbols()}
-    return sorted(({s.upper() for s in base} | legacy_core) - fmp_tier)
+    return sorted({s.upper() for s in base} - fmp_tier)
 
 
 # Incremental runs skip symbols whose newest price is older than this; they are

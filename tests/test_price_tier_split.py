@@ -47,18 +47,21 @@ class TestFmpPriceTargets:
         # Strictly smaller than the legacy Core pool — that is the credit saving.
         assert len(targets) < len(LEGACY_CORE)
 
-    def test_falls_back_to_legacy_core_pool_pre_bootstrap(self):
-        """Between the Stop B merge and the Stop C bootstrap run membership is
-        empty; narrowing FMP then would strand the Core pool with no price
-        source, so the legacy targets must survive that window."""
+    def test_pre_bootstrap_runtime_error_propagates(self):
+        """Legacy Core pool is retired: pre-bootstrap RuntimeError must fail loud."""
         from src.data.price_fetcher import get_fmp_price_targets
 
         with patch("src.data.universe_resolver.current_base_universe",
-                   side_effect=RuntimeError("extended_membership empty — run bootstrap first")), \
-             patch("src.data.price_fetcher.get_symbols", return_value=list(LEGACY_CORE)):
-            targets = get_fmp_price_targets()
+                   side_effect=RuntimeError("extended_membership empty — run bootstrap first")):
+            with pytest.raises(RuntimeError, match="bootstrap"):
+                get_fmp_price_targets()
 
-        assert targets == LEGACY_CORE
+    def test_empty_base_universe_raises(self):
+        from src.data.price_fetcher import get_fmp_price_targets
+
+        with patch("src.data.universe_resolver.current_base_universe", return_value=[]):
+            with pytest.raises(RuntimeError, match="empty"):
+                get_fmp_price_targets()
 
     def test_database_corruption_does_not_fall_back_to_core(self):
         from src.data.price_fetcher import get_fmp_price_targets
@@ -66,6 +69,20 @@ class TestFmpPriceTargets:
         with patch("src.data.universe_resolver.current_base_universe",
                    side_effect=sqlite3.DatabaseError("database disk image malformed")):
             with pytest.raises(sqlite3.DatabaseError):
+                get_fmp_price_targets()
+
+    def test_google_sheet_failure_propagates(self):
+        """Price target resolution must fail loud if Google Sheet holdings fail."""
+        import portfolio.holdings.sheet_book as sb
+        from src.data.price_fetcher import get_fmp_price_targets
+
+        with patch("src.data.universe_resolver.current_base_universe",
+                   return_value=list(BASE_UNIVERSE)), \
+             patch.object(sb, "load_sheet_book",
+                          side_effect=sb.SheetBookError("network down")), \
+             patch("src.data.overlays.load_watchlist", return_value=list(WATCHLIST)), \
+             patch("src.data.overlays.load_benchmarks", return_value=list(BENCHMARK_SYMBOLS)):
+            with pytest.raises(sb.SheetBookError, match="network down"):
                 get_fmp_price_targets()
 
     def test_update_all_prices_default_only_calls_fmp_for_the_tier(self):

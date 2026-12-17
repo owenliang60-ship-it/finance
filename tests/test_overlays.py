@@ -71,3 +71,44 @@ def test_load_watchlist_reads_existing_table(tmp_company_store):
 def test_load_benchmarks_returns_settings_symbols():
     from config import settings
     assert load_benchmarks() == list(settings.BENCHMARK_SYMBOLS)
+
+
+def test_load_holdings_strict_raises_on_sheet_failure(monkeypatch):
+    import portfolio.holdings.sheet_book as sb
+
+    def boom():
+        raise sb.SheetBookError("sheet unreachable")
+
+    monkeypatch.setattr(sb, "load_sheet_book", boom)
+    with pytest.raises(sb.SheetBookError, match="sheet unreachable"):
+        load_holdings(strict=True)
+
+
+def test_load_overlay_tier_strict_holdings_raises_on_sheet_failure(monkeypatch, tmp_company_store):
+    import portfolio.holdings.sheet_book as sb
+    from src.data.overlays import load_overlay_tier
+
+    def boom():
+        raise sb.SheetBookError("sheet timeout")
+
+    monkeypatch.setattr(sb, "load_sheet_book", boom)
+    with pytest.raises(sb.SheetBookError, match="sheet timeout"):
+        load_overlay_tier(store=tmp_company_store, strict_holdings=True)
+
+
+def test_load_overlay_tier_default_non_strict_compatible_with_one_arg_mock(monkeypatch, tmp_company_store):
+    import src.data.overlays as overlays
+
+    calls = []
+
+    def one_arg_holdings(store=None):
+        calls.append(store)
+        return ["AAPL"]
+
+    monkeypatch.setattr(overlays, "load_holdings", one_arg_holdings)
+    monkeypatch.setattr(overlays, "load_watchlist", lambda store=None: ["NVDA"])
+    monkeypatch.setattr(overlays, "load_benchmarks", lambda store=None: ["SPY"])
+
+    result = overlays.load_overlay_tier(store=tmp_company_store)
+    assert result == ["AAPL", "NVDA", "SPY"]
+    assert calls == [tmp_company_store]

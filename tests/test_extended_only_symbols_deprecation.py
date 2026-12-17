@@ -35,18 +35,9 @@ def test_warning_names_the_replacement():
             get_extended_only_symbols()
 
 
-def test_return_is_equivalent_to_the_legacy_list_pre_bootstrap():
-    """Until membership is bootstrapped the forwarder still yields exactly the
-    pre-migration extended−core list, so no caller changes behaviour on merge."""
-    extended = ["AAPL", "AMD", "CVX", "MSFT", "XOM"]
-    core = ["AAPL", "MSFT"]
-
+def test_propagates_pre_bootstrap_runtime_error():
+    """Pre-bootstrap fallback is retired: RuntimeError propagates through the forwarder."""
     with patch("src.data.universe_resolver.current_base_universe",
-               side_effect=RuntimeError("extended_membership empty — run bootstrap first")), \
-         patch("src.data.extended_universe_manager.get_extended_symbols",
-               return_value=list(extended)), \
-         patch("src.data.pool_manager.get_symbols", return_value=list(core)):
-        with pytest.warns(DeprecationWarning):
-            result = get_extended_only_symbols()
-
-    assert result == sorted(set(extended) - set(core))
+               side_effect=RuntimeError("extended_membership empty — run bootstrap first")):
+        with pytest.warns(DeprecationWarning), pytest.raises(RuntimeError, match="bootstrap"):
+            get_extended_only_symbols()

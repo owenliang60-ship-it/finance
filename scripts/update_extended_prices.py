@@ -67,22 +67,22 @@ def main() -> None:
         get_yfinance_price_targets,
         update_extended_prices,
     )
-    from src.data.pool_manager import get_symbols as get_pool_symbols
+    from src.data.price_fetcher import get_fmp_price_targets
 
     if args.universe == "broad":
-        pool_symbols = set(get_pool_symbols())
+        fmp_tier = {s.upper() for s in get_fmp_price_targets()}
         if args.incremental_new_symbols:
-            symbols = sorted(set(get_new_symbols_vs_price()) - pool_symbols)
+            symbols = sorted({s.upper() for s in get_new_symbols_vs_price()} - fmp_tier)
             if not symbols:
                 logger.info("No new broad symbols to backfill")
                 return
             result = update_extended_prices(full_backfill=True, symbols=symbols)
         else:
-            broad = set(get_broad_symbols())
+            broad = {s.upper() for s in get_broad_symbols()}
             if not broad:
                 logger.error("No broad universe found. Run broad_universe_manager --finalize first.")
                 sys.exit(1)
-            symbols = sorted(broad - pool_symbols)
+            symbols = sorted(broad - fmp_tier)
             start_date = None
             if args.incremental:
                 start_date = (date.today() - timedelta(days=args.incremental_days)).isoformat()
@@ -92,14 +92,10 @@ def main() -> None:
                 start_date=start_date,
             )
     else:
-        # matrix #7: targets = current base universe − FMP tier (falls back to
-        # the legacy extended−core list while membership is still unbootstrapped)
+        # matrix #7: targets = current base universe − FMP tier
         yf_targets = get_yfinance_price_targets()
         if not yf_targets:
-            logger.error(
-                "No yfinance price targets. Bootstrap extended_membership, or run "
-                "with --refresh-universe to rebuild the legacy extended cache."
-            )
+            logger.error("No yfinance price targets resolved from current_base_universe.")
             sys.exit(1)
         logger.info("yfinance price targets: %d symbols", len(yf_targets))
         start_date = None
