@@ -88,3 +88,37 @@ class TestValidateAllDataPoolCount:
         assert any(
             "current_base_universe unavailable" in rec.message for rec in caplog.records
         )
+
+
+class TestCheckDataFreshnessNoPoolFile:
+    """OWE-54: universe.json mtime is no longer checked in check_data_freshness."""
+
+    def test_missing_or_stale_universe_json_ignored(self, tmp_path, monkeypatch):
+        import json
+        from datetime import datetime
+
+        profiles_file = tmp_path / "profiles.json"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profiles_file.write_text(json.dumps({"_meta": {"updated_at": now_str}}))
+
+        monkeypatch.setattr(dv, "PROFILES_FILE", profiles_file)
+        monkeypatch.setattr(dv, "current_base_universe", lambda: ["AAPL", "MSFT"])
+        monkeypatch.setattr(
+            dv, "_get_market_db_freshness",
+            lambda table: {"updated_at": "2026-12-16", "age_days": 1, "is_fresh": True},
+        )
+        monkeypatch.setattr(
+            dv, "validate_price_data",
+            lambda symbol: {"valid": True, "latest_date": "2026-12-16", "issues": []},
+        )
+        monkeypatch.setattr(dv, "get_profile", lambda symbol: {"symbol": symbol})
+        monkeypatch.setattr(dv, "get_ratios", lambda symbol: {"symbol": symbol})
+
+        assert not hasattr(dv, "UNIVERSE_FILE")
+
+        result = dv.check_data_freshness(max_days=5)
+        assert result["is_fresh"] is True
+        assert "pool" not in result["details"]
+
+        report = dv.generate_data_report()
+        assert "| pool |" not in report

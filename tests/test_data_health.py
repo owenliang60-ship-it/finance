@@ -15,17 +15,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 def mock_healthy_data(tmp_path, monkeypatch):
     """创建一个健康的 data/ 目录，所有检查都应 PASS。"""
     fundamental_dir = tmp_path / "fundamental"
-    pool_dir = tmp_path / "pool"
-
     fundamental_dir.mkdir()
-    pool_dir.mkdir()
 
     # 100 只股票
     symbols = [f"SYM{i:03d}" for i in range(100)]
-
-    # universe.json
-    universe = [{"symbol": s} for s in symbols]
-    (pool_dir / "universe.json").write_text(json.dumps(universe))
 
     today = datetime.now().strftime("%Y-%m-%d")
 
@@ -60,8 +53,8 @@ def mock_healthy_data(tmp_path, monkeypatch):
         mconn.execute("INSERT INTO income_quarterly VALUES (?, ?, ?)", (s, today, 1000.0))
         mconn.execute("INSERT INTO balance_sheet_quarterly VALUES (?, ?, ?)", (s, today, 5000.0))
         mconn.execute("INSERT INTO cash_flow_quarterly VALUES (?, ?, ?)", (s, today, 200.0))
-    # 插入 IV 数据 (60% 覆盖 → 超过 50% 阈值 → PASS)
-    for s in symbols[:60]:
+    # 插入 IV 数据 (含 BENCHMARK_SYMBOLS SPY/QQQ → 100% 覆盖 → PASS)
+    for s in (*symbols[:60], "SPY", "QQQ"):
         mconn.execute("INSERT INTO iv_daily VALUES (?, ?, ?)", (s, today, 0.35))
     mconn.commit()
     mconn.close()
@@ -70,13 +63,8 @@ def mock_healthy_data(tmp_path, monkeypatch):
     import src.data.data_health as health
     monkeypatch.setattr(health, "DATA_DIR", tmp_path)
     monkeypatch.setattr(health, "FUNDAMENTAL_DIR", fundamental_dir)
-    monkeypatch.setattr(health, "POOL_DIR", pool_dir)
-    monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
     monkeypatch.setattr(health, "COMPANY_DB", db_path)
     monkeypatch.setattr(health, "MARKET_DB", market_db_path)
-    # _check_extended_coverage's denominator is current_base_universe(), not the pool
-    # symbols above — the same 100 symbols are fully covered across the 3 quarterly
-    # tables, so this check also PASSes in the "all-healthy" scenario.
     monkeypatch.setattr(health, "current_base_universe", lambda: list(symbols))
 
     # 主题篮子：最小主池表 + 3 篮子迷你字典 + 100 只健康分类行（_check_theme_baskets PASS）
@@ -140,19 +128,9 @@ def _seed_theme_store(db_path, symbols, *, now=None, min_members=5):
 def mock_unhealthy_data(tmp_path, monkeypatch):
     """创建一个有问题的 data/ 目录，应触发 WARN/FAIL。"""
     fundamental_dir = tmp_path / "fundamental"
-    pool_dir = tmp_path / "pool"
-
     fundamental_dir.mkdir()
-    pool_dir.mkdir()
 
-    # 只有 50 只股票 (偏少)
     symbols = [f"SYM{i:03d}" for i in range(50)]
-    universe = [{"symbol": s} for s in symbols]
-    (pool_dir / "universe.json").write_text(json.dumps(universe))
-    # 设置 mtime 为 25 天前
-    import os
-    old_time = (datetime.now() - timedelta(days=25)).timestamp()
-    os.utime(pool_dir / "universe.json", (old_time, old_time))
 
     # 基本面: 40天前更新
     old_str = (datetime.now() - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
@@ -167,12 +145,10 @@ def mock_unhealthy_data(tmp_path, monkeypatch):
     import src.data.data_health as health
     monkeypatch.setattr(health, "DATA_DIR", tmp_path)
     monkeypatch.setattr(health, "FUNDAMENTAL_DIR", fundamental_dir)
-    monkeypatch.setattr(health, "POOL_DIR", pool_dir)
-    monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
     monkeypatch.setattr(health, "COMPANY_DB", tmp_path / "company.db")
     monkeypatch.setattr(health, "MARKET_DB", tmp_path / "market.db")
 
-    # Simulates a deployment before bootstrap has run — must WARN, not raise.
+    # Simulates a deployment before bootstrap has run — must not raise.
     def _raise_bootstrap():
         raise RuntimeError("extended_membership empty — run bootstrap first")
     monkeypatch.setattr(health, "current_base_universe", _raise_bootstrap)
@@ -203,68 +179,139 @@ class TestHealthCheck:
         summary = report.summary()
 
         assert "PASS" in summary
-        assert "池完整性" in summary
+        assert "扩展覆盖率" in summary
+        assert "mdb IV覆盖率" in summary
         assert "基本面覆盖率" in summary
+        assert "池完整性" not in summary
+        assert "池新鲜度" not in summary
 
+    def test_stale_or_missing_universe_json_still_passes(self, mock_healthy_data):
+        import os
+        from src.data.data_health import health_check
 
-class TestCheckPoolIntegrity:
-    def test_normal_pool(self, mock_healthy_data):
-        from src.data.data_health import _check_pool_integrity
-        result = _check_pool_integrity()
-        assert result.status == "PASS"
-        assert "100" in result.detail
+        # Missing universe.json already passes
+        assert health_check().level == "PASS"
 
-    def test_empty_pool(self, tmp_path, monkeypatch):
+        # 90-day-old stale universe.json must be completely ignored
+        pool_dir = mock_healthy_data / "pool"
+        pool_dir.mkdir(exist_ok=True)
+        stale_file = pool_dir / "universe.json"
+        stale_file.write_text("[]")
+        old_time = (datetime.now() - timedelta(days=90)).timestamp()
+        os.utime(stale_file, (old_time, old_time))
+
+        report = health_check()
+        assert report.level == "PASS"
+        assert all(c.status == "PASS" for c in report.checks)
+
+    def test_base_universe_runtime_error_fails_gracefully(self, mock_healthy_data, monkeypatch):
         import src.data.data_health as health
-        pool_dir = tmp_path / "pool"
-        pool_dir.mkdir()
-        (pool_dir / "universe.json").write_text("[]")
-        monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
 
-        from src.data.data_health import _check_pool_integrity
-        result = _check_pool_integrity()
-        assert result.status == "FAIL"
+        calls = 0
 
-    def test_below_pool_size_range_fails(self, tmp_path, monkeypatch):
-        """Below settings.POOL_SIZE_RANGE[0] (70) → FAIL, not the old 90-150 WARN band."""
+        def _raise_bootstrap():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("extended_membership empty — run bootstrap first")
+
+        monkeypatch.setattr(health, "current_base_universe", _raise_bootstrap)
+        report = health.health_check()
+
+        assert calls == 1
+        assert report.level == "FAIL"
+        by_name = {c.name: c for c in report.checks}
+        assert by_name["基本面覆盖率"].status == "FAIL"
+        assert by_name["mdb价格覆盖率"].status == "FAIL"
+        assert by_name["mdb基本面覆盖率"].status == "FAIL"
+        assert by_name["扩展覆盖率"].status == "WARN"
+
+    def test_base_universe_db_error_fails_gracefully(self, mock_healthy_data, monkeypatch):
         import src.data.data_health as health
-        pool_dir = tmp_path / "pool"
-        pool_dir.mkdir()
-        universe = [{"symbol": f"S{i}"} for i in range(50)]
-        (pool_dir / "universe.json").write_text(json.dumps(universe))
-        monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
 
-        from src.data.data_health import _check_pool_integrity
-        result = _check_pool_integrity()
-        assert result.status == "FAIL"
+        def _raise_db_err():
+            raise sqlite3.DatabaseError("database disk image is malformed")
 
-    def test_209_pool_passes(self, tmp_path, monkeypatch):
-        """R9/R14: today's real Core pool is 209 — must PASS under the widened
-        Boss-decided POOL_SIZE_RANGE=(70, 260), not FAIL the old >200 bound."""
+        monkeypatch.setattr(health, "current_base_universe", _raise_db_err)
+        report = health.health_check()
+
+        assert report.level == "FAIL"
+        by_name = {c.name: c for c in report.checks}
+        assert by_name["基本面覆盖率"].status == "FAIL"
+        assert by_name["mdb价格覆盖率"].status == "FAIL"
+        assert by_name["mdb基本面覆盖率"].status == "FAIL"
+        assert by_name["扩展覆盖率"].status in ("FAIL", "WARN")
+        assert "查询失败" in by_name["扩展覆盖率"].detail
+
+    def test_base_universe_empty_fails_gracefully(self, mock_healthy_data, monkeypatch):
         import src.data.data_health as health
-        pool_dir = tmp_path / "pool"
-        pool_dir.mkdir()
-        universe = [{"symbol": f"S{i}"} for i in range(209)]
-        (pool_dir / "universe.json").write_text(json.dumps(universe))
-        monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
 
-        from src.data.data_health import _check_pool_integrity
-        result = _check_pool_integrity()
-        assert result.status == "PASS"
-        assert "209" in result.detail
+        monkeypatch.setattr(health, "current_base_universe", lambda: [])
+        report = health.health_check()
 
-    def test_above_pool_size_range_fails(self, tmp_path, monkeypatch):
-        """Above settings.POOL_SIZE_RANGE[1] (260) still FAILs."""
+        assert report.level == "FAIL"
+        by_name = {c.name: c for c in report.checks}
+        assert by_name["基本面覆盖率"].status == "FAIL"
+        assert by_name["mdb价格覆盖率"].status == "FAIL"
+        assert by_name["mdb基本面覆盖率"].status == "FAIL"
+        assert by_name["扩展覆盖率"].status == "WARN"
+
+
+class TestLoadIvTargetSymbols:
+    def test_unions_watchlist_and_benchmarks_without_network_overlay(self, tmp_path, monkeypatch):
         import src.data.data_health as health
-        pool_dir = tmp_path / "pool"
-        pool_dir.mkdir()
-        universe = [{"symbol": f"S{i}"} for i in range(261)]
-        (pool_dir / "universe.json").write_text(json.dumps(universe))
-        monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
+        import src.data.overlays as overlays
 
-        from src.data.data_health import _check_pool_integrity
-        result = _check_pool_integrity()
-        assert result.status == "FAIL"
+        db_path = tmp_path / "company.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE watchlist (symbol TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO watchlist VALUES ('aapl')")
+        conn.execute("INSERT INTO watchlist VALUES ('NVDA')")
+        conn.execute("INSERT INTO watchlist VALUES ('spy')")
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(health, "COMPANY_DB", db_path)
+        monkeypatch.setattr(health, "BENCHMARK_SYMBOLS", ["SPY", "QQQ"])
+
+        def _forbid(*args, **kwargs):
+            raise AssertionError("IV target resolution must not touch network overlays")
+
+        monkeypatch.setattr(overlays, "load_holdings", _forbid)
+        monkeypatch.setattr(overlays, "load_overlay_tier", _forbid)
+
+        assert health._load_iv_target_symbols() == ["AAPL", "NVDA", "QQQ", "SPY"]
+
+    def test_falls_back_to_benchmarks_when_db_missing(self, tmp_path, monkeypatch):
+        import src.data.data_health as health
+
+        monkeypatch.setattr(health, "COMPANY_DB", tmp_path / "missing.db")
+        monkeypatch.setattr(health, "BENCHMARK_SYMBOLS", ["SPY", "QQQ"])
+
+        assert health._load_iv_target_symbols() == ["QQQ", "SPY"]
+
+    def test_falls_back_to_benchmarks_when_watchlist_table_missing(self, tmp_path, monkeypatch):
+        import src.data.data_health as health
+
+        db_path = tmp_path / "company.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE companies (symbol TEXT PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(health, "COMPANY_DB", db_path)
+        monkeypatch.setattr(health, "BENCHMARK_SYMBOLS", ["SPY", "QQQ"])
+
+        assert health._load_iv_target_symbols() == ["QQQ", "SPY"]
+
+    def test_falls_back_to_benchmarks_when_db_corrupted(self, tmp_path, monkeypatch):
+        import src.data.data_health as health
+
+        db_path = tmp_path / "company.db"
+        db_path.write_text("not a sqlite file")
+        monkeypatch.setattr(health, "COMPANY_DB", db_path)
+        monkeypatch.setattr(health, "BENCHMARK_SYMBOLS", ["SPY", "QQQ"])
+
+        assert health._load_iv_target_symbols() == ["QQQ", "SPY"]
 
 
 
@@ -351,15 +398,8 @@ def mock_market_db(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
 
-    # 也要有 universe.json 以便加载 symbols
-    pool_dir = tmp_path / "pool"
-    pool_dir.mkdir()
-    universe = [{"symbol": s} for s in symbols]
-    (pool_dir / "universe.json").write_text(json.dumps(universe))
-
     import src.data.data_health as health
     monkeypatch.setattr(health, "MARKET_DB", db_path)
-    monkeypatch.setattr(health, "UNIVERSE_FILE", pool_dir / "universe.json")
 
     return {"db_path": db_path, "symbols": symbols, "today": today, "tmp_path": tmp_path}
 
@@ -410,9 +450,8 @@ class TestCheckMarketDb:
 
 class TestCheckMdbPriceCoverage:
     def test_full_coverage(self, mock_market_db):
-        from src.data.data_health import _check_mdb_price_coverage, _load_universe_symbols
-        symbols = _load_universe_symbols()
-        result = _check_mdb_price_coverage(symbols)
+        from src.data.data_health import _check_mdb_price_coverage
+        result = _check_mdb_price_coverage(mock_market_db["symbols"])
         assert result.status == "PASS"
         assert "100/100" in result.detail
 
@@ -478,9 +517,8 @@ class TestCheckMdbPriceFreshness:
 
 class TestCheckMdbFundamentalCoverage:
     def test_full_coverage(self, mock_market_db):
-        from src.data.data_health import _check_mdb_fundamental_coverage, _load_universe_symbols
-        symbols = _load_universe_symbols()
-        result = _check_mdb_fundamental_coverage(symbols)
+        from src.data.data_health import _check_mdb_fundamental_coverage
+        result = _check_mdb_fundamental_coverage(mock_market_db["symbols"])
         assert result.status == "PASS"
 
     def test_partial_coverage(self, tmp_path, monkeypatch):
@@ -504,9 +542,8 @@ class TestCheckMdbFundamentalCoverage:
 
 class TestCheckMdbIvCoverage:
     def test_good_coverage(self, mock_market_db):
-        from src.data.data_health import _check_mdb_iv_coverage, _load_universe_symbols
-        symbols = _load_universe_symbols()
-        result = _check_mdb_iv_coverage(symbols)
+        from src.data.data_health import _check_mdb_iv_coverage
+        result = _check_mdb_iv_coverage(mock_market_db["symbols"])
         # 60% >= 50% → PASS
         assert result.status == "PASS"
 

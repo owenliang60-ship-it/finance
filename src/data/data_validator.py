@@ -13,8 +13,8 @@ from typing import Dict, List, Any, Tuple
 import sys
 sys.path.insert(0, str(__file__).rsplit("/src", 1)[0])
 
-from config.settings import POOL_DIR, FUNDAMENTAL_DIR
-from src.data.pool_manager import load_universe, get_symbols
+from config.settings import FUNDAMENTAL_DIR
+from src.data.pool_manager import get_symbols
 from src.data.price_fetcher import load_price_cache, validate_price_data
 from src.data.fundamental_fetcher import get_profile, get_ratios, get_income
 from src.data.universe_resolver import current_base_universe
@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 # 文件路径
 PROFILES_FILE = FUNDAMENTAL_DIR / "profiles.json"
-UNIVERSE_FILE = POOL_DIR / "universe.json"
 
 
 def _load_json_meta(path: Path) -> Dict:
@@ -90,7 +89,6 @@ def check_data_freshness(max_days: int = 5) -> Dict[str, Any]:
     {
         "is_fresh": True/False,
         "details": {
-            "pool": {"updated_at": "...", "age_days": 2, "is_fresh": True},
             "profiles": {...},
             "ratios": {...},
             "income": {...},
@@ -104,19 +102,7 @@ def check_data_freshness(max_days: int = 5) -> Dict[str, Any]:
         "details": {}
     }
 
-    # 1. 检查股票池
-    if UNIVERSE_FILE.exists():
-        mtime = datetime.fromtimestamp(UNIVERSE_FILE.stat().st_mtime)
-        age_days = (now - mtime).days
-        results["details"]["pool"] = {
-            "updated_at": mtime.strftime("%Y-%m-%d %H:%M:%S"),
-            "age_days": age_days,
-            "is_fresh": age_days <= max_days
-        }
-        if age_days > max_days:
-            results["is_fresh"] = False
-
-    # 2. 检查基本面数据
+    # 1. 检查基本面数据
     # Profiles: still JSON
     if PROFILES_FILE.exists():
         meta = _load_json_meta(PROFILES_FILE)
@@ -296,7 +282,7 @@ def generate_data_report() -> str:
     report_lines.append("| 数据类型 | 更新时间 | 年龄 (天) | 状态 |")
     report_lines.append("|----------|----------|-----------|------|")
 
-    for key in ["pool", "profiles", "ratios", "income"]:
+    for key in ["profiles", "ratios", "income"]:
         detail = freshness["details"].get(key, {})
         updated_at = detail.get("updated_at", "N/A")
         age_days = detail.get("age_days", -1)

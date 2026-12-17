@@ -15,19 +15,18 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import sys
 sys.path.insert(0, str(__file__).rsplit("/src", 1)[0])
 from config.settings import (
-    DATA_DIR, POOL_DIR, FUNDAMENTAL_DIR, MARKET_DB_PATH,
-    POOL_SIZE_RANGE, EXTENDED_COVERAGE_ENFORCE,
+    DATA_DIR, FUNDAMENTAL_DIR, MARKET_DB_PATH,
+    BENCHMARK_SYMBOLS, EXTENDED_COVERAGE_ENFORCE,
 )
 from src.data.universe_resolver import current_base_universe
 
 logger = logging.getLogger(__name__)
 
-UNIVERSE_FILE = POOL_DIR / "universe.json"
 COMPANY_DB = DATA_DIR / "company.db"
 MARKET_DB = MARKET_DB_PATH
 
@@ -93,16 +92,39 @@ class HealthReport:
         return "\n".join(lines)
 
 
-def _load_universe_symbols() -> List[str]:
-    """加载股票池 symbols，不依赖 pool_manager 避免循环导入。"""
-    if not UNIVERSE_FILE.exists():
-        return []
+def _load_base_symbols() -> Tuple[List[str], Optional[BaseException]]:
+    """加载当前活跃 Extended 主池 symbols，捕获 pre-bootstrap 与 DB 损坏异常。"""
     try:
-        with open(UNIVERSE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return [s.get("symbol") for s in data if s.get("symbol")]
-    except (json.JSONDecodeError, IOError):
-        return []
+        return list(current_base_universe()), None
+    except (RuntimeError, sqlite3.DatabaseError) as exc:
+        return [], exc
+
+
+def _load_iv_target_symbols() -> List[str]:
+    """本地只读加载 IV 覆盖率分母：company.db:watchlist ∪ BENCHMARK_SYMBOLS。
+
+    严禁调用 load_overlay_tier() / load_holdings()（避免触发 Google Sheet 外网下载）。
+    """
+    targets = {s.upper() for s in BENCHMARK_SYMBOLS}
+    if not COMPANY_DB.exists():
+        return sorted(targets)
+
+    uri = Path(COMPANY_DB).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='watchlist'"
+            ).fetchone()
+            if exists:
+                rows = conn.execute("SELECT symbol FROM watchlist").fetchall()
+                for row in rows:
+                    if row and row[0]:
+                        sym = str(row[0]).strip().upper()
+                        if sym:
+                            targets.add(sym)
+    except (sqlite3.DatabaseError, OSError):
+        return sorted(targets)
+    return sorted(targets)
 
 
 def _business_days_ago(n: int) -> datetime:
@@ -114,25 +136,6 @@ def _business_days_ago(n: int) -> datetime:
         if dt.weekday() < 5:  # Mon-Fri
             count += 1
     return dt
-
-
-def _check_pool_integrity() -> CheckResult:
-    """检查池完整性: universe.json 中股票数量 vs settings.POOL_SIZE_RANGE。
-
-    临时闸门（Stop G 阶段 2 删除，届时由 Extended 覆盖率检查取代 Core 分母语义）。
-    """
-    symbols = _load_universe_symbols()
-    count = len(symbols)
-    low, high = POOL_SIZE_RANGE
-
-    if count == 0:
-        return CheckResult("池完整性", "FAIL", "股票池为空")
-    elif count < low:
-        return CheckResult("池完整性", "FAIL", f"股票池仅 {count} 只 (<{low})")
-    elif count > high:
-        return CheckResult("池完整性", "FAIL", f"股票池 {count} 只 (>{high}, 异常)")
-    else:
-        return CheckResult("池完整性", "PASS", f"股票池 {count} 只")
 
 
 
@@ -197,25 +200,6 @@ def _check_fundamental_freshness() -> CheckResult:
         return CheckResult("基本面新鲜度", "WARN", f"更新于 {updated_at} ({age_days} 天前)")
     else:
         return CheckResult("基本面新鲜度", "FAIL", f"更新于 {updated_at} ({age_days} 天前)")
-
-
-def _check_pool_freshness() -> CheckResult:
-    """检查池新鲜度: universe.json 的 mtime。"""
-    if not UNIVERSE_FILE.exists():
-        return CheckResult("池新鲜度", "FAIL", "universe.json 不存在")
-
-    mtime = datetime.fromtimestamp(UNIVERSE_FILE.stat().st_mtime)
-    age_days = (datetime.now() - mtime).days
-
-    if age_days <= 10:
-        return CheckResult("池新鲜度", "PASS",
-                           f"更新于 {mtime.strftime('%Y-%m-%d')} ({age_days} 天前)")
-    elif age_days <= 20:
-        return CheckResult("池新鲜度", "WARN",
-                           f"更新于 {mtime.strftime('%Y-%m-%d')} ({age_days} 天前)")
-    else:
-        return CheckResult("池新鲜度", "FAIL",
-                           f"更新于 {mtime.strftime('%Y-%m-%d')} ({age_days} 天前)")
 
 
 def _check_company_db() -> CheckResult:
@@ -440,12 +424,15 @@ def _check_mdb_iv_freshness() -> CheckResult:
                            f"最新: {date_str}, ~{trading_days} 交易日前")
 
 
-def _check_extended_coverage() -> CheckResult:
+def _check_extended_coverage(
+    symbols: Optional[List[str]] = None,
+    base_error: Optional[BaseException] = None,
+) -> CheckResult:
     """检查 Extended Primary Universe 三表覆盖率 (R3-P1-1)。
 
     分母 = current_base_universe()（当前 active Extended membership ∩ SM eligible，
-    不含历史/退市身份），与 Core 分母（universe.json 股票池）是两条独立的检查线，
-    Core 分母的检查全部保留（Stop G 阶段 2 才删）。
+    不含历史/退市身份）。支持 health_check() 透传首次查询结果避免重复读库，
+    也支持无参直接调用。
 
     SM/membership 尚未 bootstrap 时 current_base_universe() fail-loud 抛
     RuntimeError（消息含 "bootstrap"）——此处捕获转 WARN，绝不向上抛异常，
@@ -454,10 +441,13 @@ def _check_extended_coverage() -> CheckResult:
     settings.EXTENDED_COVERAGE_ENFORCE=False（初始值）时低于阈值只 WARN，不 FAIL，
     防止生产回填完成前触发验收 gate 的假失败；Stop F 后翻 True 恢复 FAIL 熔断。
     """
-    try:
-        symbols = current_base_universe()
-    except RuntimeError as e:
-        return CheckResult("扩展覆盖率", "WARN", str(e))
+    if symbols is None and base_error is None:
+        symbols, base_error = _load_base_symbols()
+
+    if base_error is not None:
+        if isinstance(base_error, sqlite3.DatabaseError):
+            return CheckResult("扩展覆盖率", "FAIL", f"查询失败: {base_error}")
+        return CheckResult("扩展覆盖率", "WARN", str(base_error))
 
     if not symbols:
         return CheckResult("扩展覆盖率", "WARN",
@@ -584,22 +574,21 @@ def health_check(verbose: bool = False) -> HealthReport:
         HealthReport with level (PASS/WARN/FAIL) and list of CheckResult
     """
     report = HealthReport()
-    symbols = _load_universe_symbols()
+    base_symbols, base_error = _load_base_symbols()
+    iv_symbols = _load_iv_target_symbols()
 
-    report.add(_check_pool_integrity())
-    report.add(_check_fundamental_coverage(symbols))
+    report.add(_check_fundamental_coverage(base_symbols))
     report.add(_check_fundamental_freshness())
-    report.add(_check_pool_freshness())
     report.add(_check_company_db())
 
     # market.db 检查
     report.add(_check_market_db())
-    report.add(_check_mdb_price_coverage(symbols))
+    report.add(_check_mdb_price_coverage(base_symbols))
     report.add(_check_mdb_price_freshness())
-    report.add(_check_mdb_fundamental_coverage(symbols))
-    report.add(_check_mdb_iv_coverage(symbols))
+    report.add(_check_mdb_fundamental_coverage(base_symbols))
+    report.add(_check_mdb_iv_coverage(iv_symbols))
     report.add(_check_mdb_iv_freshness())
-    report.add(_check_extended_coverage())
+    report.add(_check_extended_coverage(base_symbols, base_error))
     report.add(_check_theme_baskets())
 
     if verbose:
