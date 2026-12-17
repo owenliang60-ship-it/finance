@@ -16,7 +16,6 @@ from typing import Optional, List, Dict
 import sys
 sys.path.insert(0, str(__file__).rsplit("/src", 1)[0])
 from config.settings import FUNDAMENTAL_DIR
-from src.data.pool_manager import get_symbols
 
 # Use tool registry instead of direct fmp_client (Phase 1 migration)
 try:
@@ -280,7 +279,7 @@ def update_all_fundamentals(symbols: List[str] = None):
 def ensure_fundamentals_cached(symbol: str) -> bool:
     """
     确保该股票的基本面数据已缓存。如果没有，立即从 FMP API 获取并写入。
-    配合 pool_manager.ensure_in_pool() 使用，分析即建库。
+    分析即建库：按需拉取并缓存基本面数据。
 
     Returns:
         True if data was fetched (or already cached), False on failure.

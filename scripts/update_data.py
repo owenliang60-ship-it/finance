@@ -2,28 +2,26 @@
 数据更新统一入口
 用法:
     python scripts/update_data.py --all          # 更新所有数据
-    python scripts/update_data.py --pool         # 只更新股票池
     python scripts/update_data.py --price        # 只更新量价数据（FMP tier + yfinance batch）
-    python scripts/update_data.py --fundamental  # 只更新基本面数据
+    python scripts/update_data.py --fundamental  # 只更新基本面数据（默认 --scope overlay）
     python scripts/update_data.py --price --symbols AAPL,NVDA  # 指定股票
     python scripts/update_data.py --check        # 仅运行健康检查
     python scripts/update_data.py --fundamental --scope base    # 手动/维修，current_base_universe
     python scripts/update_data.py --fundamental --scope events  # 财报窗口增量 (R6)
 
-行为变更 (T11, R6): `--fundamental` 不再直连 `update_all_fundamentals`（该函数
+行为变更 (T11, R6, OWE-54): `--fundamental` 不再直连 `update_all_fundamentals`（该函数
 仍保留，仅不再被本脚本调用），一律经 T8 共享采集内核
 (`src.data.fundamental_collector.collect_fundamentals_for_symbol`) 逐票写入。
-`--scope core`（默认）目标不变（`pool_manager.get_symbols()`），但内核路径会
-额外产出 `fundamental_vintage` 历史 + `coverage_status` 覆盖记录 —— 这是本次
-新增的副作用，此前的直连路径不写这两张表。`--scope base`/`events` 是 T11 新
-增的两个 scope：`base` 仅供手动/维修用（cron 不用它，P1-5），`events` 由
+`--scope overlay`（默认）覆盖 overlay tier（`price_fetcher.get_fmp_price_targets()`），
+并产出 `fundamental_vintage` 历史 + `coverage_status` 覆盖记录。`--scope base`/`events`
+中 `base` 仅供手动/维修用（cron 不用它，P1-5），`events` 由
 `src.data.fundamental_events.detect_earnings_targets` 驱动，0 个目标是正常
 结果（exit 0），不是失败。
 
 行为变更 (矩阵 #6, Boss 拍板 P1): `--price` 的 FMP 腿只覆盖 overlay tier
 （holdings ∪ watchlist ∪ benchmarks，`price_fetcher.get_fmp_price_targets()`），
 基础池其余部分由同一步内新增的 yfinance batch 腿覆盖；`daily_price` 表 schema
-不变，两腿合计覆盖率 ≥ 迁移前。显式 `--symbols` 只跑 FMP 腿（调用方点名了目标）。
+不变。显式 `--symbols` 只跑 FMP 腿（调用方点名了目标）。
 """
 import argparse
 import logging
@@ -35,7 +33,6 @@ from datetime import datetime, timezone
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.pool_manager import refresh_universe, get_symbols, print_universe_summary
 from src.data.price_fetcher import update_all_prices
 # NOTE: update_all_fundamentals stays importable (other callers may still use
 # it), but --fundamental no longer calls it (P1-3) — see run_fundamental_update.
@@ -47,28 +44,29 @@ from src.data.fundamental_collector import (
 )
 from config.settings import ADANOS_REQUEST_DAYS, ADANOS_TRENDING_LIMIT
 
-FUNDAMENTAL_SCOPE_CHOICES = ("core", "extended", "all", "base", "events")
+FUNDAMENTAL_SCOPE_CHOICES = ("overlay", "extended", "all", "base", "events")
 logger = logging.getLogger(__name__)
 
 
 def _resolve_target_symbols(scope: str, symbols, *, store=None, as_of=None):
-    """Resolve target symbols for --forward-estimates / --fundamental based on scope.
+    """Resolve target symbols for --forward-estimates / --fundamental / --social-sentiment.
 
     Args:
-        scope: "core" / "extended" / "all" / "base" / "events"
+        scope: "overlay" / "extended" / "all" / "base" / "events"
         symbols: explicit symbol list (overrides scope) or None/empty
-        store: MarketStore, only consulted by "base"/"events" (lazily opens
-            the default store via `get_store()` when omitted).
+        store: MarketStore, forwarded to base/overlay/extended/all/events resolvers
+            (lazily opens the default store when omitted).
         as_of: "YYYY-MM-DD", only consulted by "events" (defaults to today
             UTC when omitted).
 
     Returns:
-        List of symbols. scope='all' returns deduped + sorted union; 'core' /
-        'extended' return the source list as-is (no dedup or normalization);
-        'base' returns `current_base_universe()` (active Extended membership
-        ∩ SM eligible — manual/repair use only, T11 P1-5: cron never passes
-        this scope); 'events' returns `detect_earnings_targets()`; explicit
-        ``symbols`` arg is returned as a shallow copy unchanged.
+        List of symbols. 'overlay' returns `get_fmp_price_targets(store=store)`;
+        'extended' returns `get_yfinance_price_targets(store=store)`;
+        'all' returns deduped + sorted union of `current_base_universe(store=store)`
+        and `get_fmp_price_targets(store=store, base_symbols=base)`;
+        'base' returns `current_base_universe(store=store)` (manual/repair only);
+        'events' returns `detect_earnings_targets()`; explicit ``symbols`` arg is
+        returned as a shallow copy unchanged.
 
     Raises:
         ValueError: scope not recognized when symbols is empty (validation is
@@ -77,23 +75,22 @@ def _resolve_target_symbols(scope: str, symbols, *, store=None, as_of=None):
     if symbols:
         return list(symbols)
 
-    if scope == "core":
-        from src.data.pool_manager import get_symbols
-        return get_symbols()
+    if scope == "overlay":
+        from src.data.price_fetcher import get_fmp_price_targets
+        return get_fmp_price_targets(store=store)
 
     if scope == "extended":
-        from src.data.extended_universe_manager import get_extended_only_symbols
-        return get_extended_only_symbols()
+        from src.data.extended_price_fetcher import get_yfinance_price_targets
+        return get_yfinance_price_targets(store=store)
 
     if scope == "all":
-        from src.data.pool_manager import get_symbols
-        from src.data.extended_universe_manager import get_extended_only_symbols
-        from src.data.overlays import load_overlay_tier
-        return sorted(
-            set(get_symbols())
-            | set(get_extended_only_symbols())
-            | set(load_overlay_tier())
-        )
+        from src.data.universe_resolver import current_base_universe
+        from src.data.price_fetcher import get_fmp_price_targets
+        base = current_base_universe(store=store)
+        if not base:
+            raise RuntimeError("current_base_universe returned empty")
+        overlay = get_fmp_price_targets(store=store, base_symbols=base)
+        return sorted({s.upper() for s in base} | {s.upper() for s in overlay})
 
     if scope == "base":
         from src.data.universe_resolver import current_base_universe
@@ -126,85 +123,52 @@ def _should_run_price_yfinance_leg(args, symbols) -> bool:
 
 
 def _yfinance_price_leg_targets(
-        fmp_targets, *, store=None, base_symbols=None,
-        legacy_core_symbols=None):
+        fmp_targets, *, store=None, base_symbols=None):
     """基础池里 FMP tier 没覆盖到的部分，交给 yfinance batch（矩阵 #6, P1）。
 
     Args:
         fmp_targets: 本次 FMP 腿实际抓取的名单（`get_fmp_price_targets()` 或
             显式 --symbols）。
         store: MarketStore，省略时 resolver 自行打开默认 store。
+        base_symbols: 可选，由调用方传入已解析的基础池快照，避免重复读库。
 
     Returns:
-        排序去重后的 yfinance 目标列表。基础池尚不可用（bootstrap 之前）时返回
-        `[]` —— 那个窗口里 FMP tier 本身还停在 legacy Core 名单上，当天覆盖率
-        与现状一致，不该再补一条无源可跑的腿。
+        排序去重后的 yfinance 目标列表。基础池不可用或返回空集时 fail-loud。
     """
     from src.data.universe_resolver import current_base_universe
 
     if base_symbols is None:
-        try:
-            base_symbols = current_base_universe(store=store)
-        except Exception as e:
-            from src.data.universe_resolver import is_prebootstrap_universe_error
-            if not is_prebootstrap_universe_error(e):
-                raise
-            logger.warning("yfinance price leg is pre-bootstrap: %s", e)
-            return []
-
-    if legacy_core_symbols is None:
-        legacy_core_symbols = []
+        base_symbols = current_base_universe(store=store)
+    if not base_symbols:
+        raise RuntimeError("current_base_universe returned empty")
 
     covered = {s.upper() for s in fmp_targets}
-    required = (
-        {s.upper() for s in base_symbols}
-        | {s.upper() for s in legacy_core_symbols}
-    )
+    required = {s.upper() for s in base_symbols}
     return sorted(required - covered)
 
 
-def _resolve_price_leg_targets(*, store=None, legacy_core_loader=None,
-                               legacy_extended_loader=None):
-    """Resolve both daily-price legs from one base snapshot.
-
-    Until matrix #22 migrates manual/analysis Core names to the watchlist,
-    the yfinance complement deliberately includes legacy Core.  A fail-loud
-    coverage assertion prevents the two individually-successful legs from
-    silently stranding those names.
-    """
-    from src.data.pool_manager import get_symbols as get_pool_symbols
-    from src.data.extended_universe_manager import get_extended_symbols
+def _resolve_price_leg_targets(*, store=None):
+    """Resolve both daily-price legs from one base snapshot (fail-loud)."""
     from src.data.universe_resolver import current_base_universe
-    from src.data.universe_resolver import is_prebootstrap_universe_error
     from src.data.price_fetcher import get_fmp_price_targets
 
-    load_legacy = legacy_core_loader or get_pool_symbols
-    legacy_core = sorted({s.upper() for s in load_legacy()})
-    load_legacy_extended = legacy_extended_loader or get_extended_symbols
-
-    try:
-        base = current_base_universe(store=store)
-    except Exception as e:
-        if not is_prebootstrap_universe_error(e):
-            raise
-        legacy_extended = {s.upper() for s in load_legacy_extended()}
-        logger.warning(
-            "current_base_universe is pre-bootstrap; daily price legs preserve "
-            "legacy Core + Extended coverage: %s", e)
-        return legacy_core, sorted(legacy_extended - set(legacy_core))
+    base = current_base_universe(store=store)
+    if not base:
+        raise RuntimeError("current_base_universe returned empty")
 
     fmp_targets = get_fmp_price_targets(store=store, base_symbols=base)
     yf_targets = _yfinance_price_leg_targets(
         fmp_targets,
         store=store,
         base_symbols=base,
-        legacy_core_symbols=legacy_core,
     )
-    missing_legacy = set(legacy_core) - set(fmp_targets) - set(yf_targets)
-    if missing_legacy:
+    missing_base = {s.upper() for s in base} - (
+        {s.upper() for s in fmp_targets} | {s.upper() for s in yf_targets}
+    )
+    if missing_base:
         raise RuntimeError(
-            "daily price target split strands legacy Core symbols: %s"
-            % sorted(missing_legacy)
+            "daily price target split strands base universe symbols: %s"
+            % sorted(missing_base)
         )
     return sorted(set(fmp_targets)), sorted(set(yf_targets))
 
@@ -248,13 +212,13 @@ def run_fundamental_update(*, scope: str, symbols=None, store=None, client=None,
     real `market.db`; `main()` passes the production store/client.
 
     Target resolution is `_resolve_target_symbols` (same helper
-    `--forward-estimates` uses), so "core"/"base"/"events" mean exactly what
+    `--forward-estimates` uses), so "overlay"/"base"/"events" mean exactly what
     they mean there:
-      - core:   `pool_manager.get_symbols()` — unchanged Core 209 targets.
-      - base:   `current_base_universe()` — manual/repair use only (P1-5:
-                cron never passes this scope).
-      - events: `detect_earnings_targets()` — 0 targets is a normal outcome
-                (nothing announced in the window), not a failure.
+      - overlay: `get_fmp_price_targets()` — holdings ∪ watchlist ∪ benchmarks.
+      - base:    `current_base_universe()` — manual/repair use only (P1-5:
+                 cron never passes this scope).
+      - events:  `detect_earnings_targets()` — 0 targets is a normal outcome
+                 (nothing announced in the window), not a failure.
 
     observed_at is always a FULL UTC timestamp computed here (CONTROLLER
     RULING #11) — `as_of` (a pure date) is only ever used for the "events"
@@ -319,7 +283,8 @@ def run_fundamental_update(*, scope: str, symbols=None, store=None, client=None,
 def main():
     parser = argparse.ArgumentParser(description="Finance 数据更新")
     parser.add_argument("--all", action="store_true", help="更新所有数据")
-    parser.add_argument("--pool", action="store_true", help="更新股票池")
+    parser.add_argument("--pool", action="store_true",
+                        help="已退役：旧 Core 股票池不再维护，请改用 broad_universe_cron_wrapper.sh weekly_refresh")
     parser.add_argument("--price", action="store_true", help="更新量价数据")
     parser.add_argument("--fundamental", action="store_true", help="更新基本面数据")
     parser.add_argument("--symbols", type=str, help="指定股票代码，逗号分隔")
@@ -337,10 +302,10 @@ def main():
     parser.add_argument(
         "--scope",
         choices=list(FUNDAMENTAL_SCOPE_CHOICES),
-        default="core",
+        default="overlay",
         help="Symbol scope for --forward-estimates / --fundamental: "
-             "core=pool (default; --fundamental's legacy target set), "
-             "extended=$10B+ ex-pool, all=union, "
+             "overlay=holdings ∪ watchlist ∪ benchmarks (default), "
+             "extended=base universe ex-overlay, all=base ∪ overlay, "
              "base=current_base_universe (manual/repair only, --fundamental), "
              "events=earnings-window targets (--fundamental)",
     )
@@ -372,18 +337,13 @@ def main():
         symbols = [s.strip().upper() for s in args.symbols.split(",")]
         print(f"指定股票: {symbols}\n")
 
-    # 更新股票池
-    if args.all or args.pool:
-        print("=" * 40)
-        print("Step 1: 更新股票池")
-        print("=" * 40)
-        stocks, entered, exited = refresh_universe()
-        if entered:
-            print(f"\n✨ 新进入: {entered}")
-        if exited:
-            print(f"\n👋 退出: {exited}")
-        print_universe_summary()
-        print()
+    # 旧 Core 股票池已退役（主池改由 broad_universe_cron_wrapper.sh weekly_refresh 维护）
+    if args.pool:
+        print(
+            "ERROR: --pool 已退役（旧 Core 池不再维护）。"
+            "主池更新请改用 scripts/broad_universe_cron_wrapper.sh weekly_refresh"
+        )
+        sys.exit(1)
 
     price_yf_targets = None
 
@@ -454,7 +414,7 @@ def main():
         from src.data.market_store import get_store
 
         store = get_store()
-        target_symbols = _resolve_target_symbols(args.scope, symbols)
+        target_symbols = _resolve_target_symbols(args.scope, symbols, store=store)
         if not symbols:
             # ETFs/funds have no forward EPS on Yahoo; each one only logs a 404.
             funds = _fund_symbols(store)
@@ -494,7 +454,7 @@ def main():
         from src.data.market_store import get_store
 
         store = get_store()
-        target_symbols = symbols or get_symbols()
+        target_symbols = symbols or _resolve_target_symbols(args.scope, None, store=store)
         market_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         success = 0
         failed = []

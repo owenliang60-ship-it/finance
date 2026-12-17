@@ -50,6 +50,9 @@ exit 99''')
     assert result.returncode == expected_rc
     lines = trace.read_text().splitlines()
     assert [line.split()[0] for line in lines] == steps
+    fundamental_args = lines[0].split()
+    assert "--fundamental" in fundamental_args
+    assert "--scope=overlay" in fundamental_args
     if 'quality' in steps:
         args = lines[1].split()
         assert args[:8] == [

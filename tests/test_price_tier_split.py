@@ -107,10 +107,10 @@ class TestFmpPriceTargets:
 
 
 class TestYfinanceLeg:
-    def test_post_bootstrap_preserves_legacy_core_and_resolves_base_once(self):
-        """B2 review C1/I4: the two price legs share one base snapshot and
-        preserve sub-$10B legacy Core names until matrix #22 migrates them to
-        the watchlist overlay."""
+    def test_resolves_base_once_and_excludes_legacy_core_only_symbols(self):
+        """OWE-54: legacy Core pool is retired; the two price legs resolve
+        `base` once and cover `overlay` + `base - overlay` without adding
+        legacy Core-only names (`GOOG`/`META`)."""
         from scripts.update_data import _resolve_price_leg_targets
 
         with patch("src.data.universe_resolver.current_base_universe",
@@ -118,12 +118,16 @@ class TestYfinanceLeg:
              patch("src.data.overlays.load_holdings", return_value=list(HOLDINGS)), \
              patch("src.data.overlays.load_watchlist", return_value=list(WATCHLIST)), \
              patch("src.data.overlays.load_benchmarks", return_value=list(BENCHMARK_SYMBOLS)), \
-             patch("src.data.pool_manager.get_symbols", return_value=list(LEGACY_CORE)):
+             patch("src.data.pool_manager.get_symbols",
+                   side_effect=AssertionError("pool_manager must not be called")):
             fmp_targets, yf_targets = _resolve_price_leg_targets()
 
+        expected_overlay = sorted(set(HOLDINGS) | set(WATCHLIST) | set(BENCHMARK_SYMBOLS))
         assert mock_base.call_count == 1
-        assert set(LEGACY_CORE) <= set(fmp_targets) | set(yf_targets)
-        assert {"GOOG", "META"} <= set(yf_targets)
+        assert fmp_targets == expected_overlay
+        assert yf_targets == sorted(set(BASE_UNIVERSE) - set(expected_overlay))
+        assert "GOOG" not in yf_targets
+        assert "META" not in yf_targets
 
     def test_leg_targets_are_the_base_universe_minus_the_fmp_tier(self):
         from scripts.update_data import _yfinance_price_leg_targets
@@ -164,35 +168,30 @@ class TestYfinanceLeg:
         args = Namespace(all=False, price=True, extended_prices=False)
         assert _should_run_price_yfinance_leg(args, symbols=["AAPL"]) is False
 
-    def test_leg_is_empty_pre_bootstrap(self):
-        """Pre-bootstrap the FMP tier is still the legacy Core pool, so the
-        yfinance leg has nothing to add and must not raise."""
+    def test_leg_propagates_pre_bootstrap_error(self):
         from scripts.update_data import _yfinance_price_leg_targets
 
         with patch("src.data.universe_resolver.current_base_universe",
                    side_effect=RuntimeError("extended_membership empty — run bootstrap first")):
-            assert _yfinance_price_leg_targets(LEGACY_CORE) == []
+            with pytest.raises(RuntimeError, match="bootstrap"):
+                _yfinance_price_leg_targets(HOLDINGS)
 
-    def test_combined_targets_preserve_legacy_extended_pre_bootstrap(self):
+    def test_combined_targets_propagate_pre_bootstrap_and_empty_base(self):
         from scripts.update_data import _resolve_price_leg_targets
 
-        legacy_extended = LEGACY_CORE + ["EXT1", "EXT2"]
         with patch("src.data.universe_resolver.current_base_universe",
-                   side_effect=RuntimeError(
-                       "extended_membership empty — run bootstrap first")), \
-             patch("src.data.pool_manager.get_symbols", return_value=list(LEGACY_CORE)), \
-             patch("src.data.extended_universe_manager.get_extended_symbols",
-                   return_value=legacy_extended):
-            fmp_targets, yf_targets = _resolve_price_leg_targets()
+                   side_effect=RuntimeError("extended_membership empty — run bootstrap first")):
+            with pytest.raises(RuntimeError, match="bootstrap"):
+                _resolve_price_leg_targets()
 
-        assert set(fmp_targets) == set(LEGACY_CORE)
-        assert set(yf_targets) == {"EXT1", "EXT2"}
+        with patch("src.data.universe_resolver.current_base_universe", return_value=[]):
+            with pytest.raises(RuntimeError, match="empty"):
+                _resolve_price_leg_targets()
 
     def test_combined_targets_propagate_database_corruption(self):
         from scripts.update_data import _resolve_price_leg_targets
 
         with patch("src.data.universe_resolver.current_base_universe",
-                   side_effect=sqlite3.DatabaseError("database disk image malformed")), \
-             patch("src.data.pool_manager.get_symbols", return_value=list(LEGACY_CORE)):
+                   side_effect=sqlite3.DatabaseError("database disk image malformed")):
             with pytest.raises(sqlite3.DatabaseError):
                 _resolve_price_leg_targets()

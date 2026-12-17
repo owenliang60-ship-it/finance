@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Saturday sequence: Core fundamental refresh -> quality repair/re-audit.
+# Saturday sequence: Overlay fundamental refresh -> quality repair/re-audit.
 # OWE-53 (2026-12-16): Retired legacy Premium 🔴 pool builder (build_premium_pool.py);
 # unified morning report uses Prosperity Pool + Momentum2 exclusively.
 set -euo pipefail
@@ -18,7 +18,7 @@ if [ ! -x "$PYTHON" ]; then
 fi
 
 cd "$PROJECT_DIR"
-"$RUN_UPDATE_DATA" --fundamental
+"$RUN_UPDATE_DATA" --fundamental --scope=overlay
 quality_rc=0
 "$PYTHON" "$QUALITY_CHECKER" --repair --no-lock --max-targets 1000 --call-interval 1 \
   --deadline-epoch "$REPAIR_DEADLINE_EPOCH" --report "$QUALITY_REPORT" || quality_rc=$?
