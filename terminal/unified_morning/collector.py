@@ -96,10 +96,9 @@ def load_split_table_context(conn: sqlite3.Connection) -> SplitTableContext:
         return SplitTableContext(available=False, synced_through=None, records_by_symbol={})
 
     row = conn.execute(
-        "SELECT MAX(date), MAX(substr(fetched_at, 1, 10)) FROM fmp_stock_splits"
+        "SELECT MAX(substr(fetched_at, 1, 10)) FROM fmp_stock_splits"
     ).fetchone()
-    candidates = [d for d in (_valid_iso_date(row[0]), _valid_iso_date(row[1])) if d] if row else []
-    synced_through = max(candidates) if candidates else None
+    synced_through = _valid_iso_date(row[0]) if row else None
 
     by_sym: dict[str, list[tuple[str, float, float, str]]] = {}
     for sym, dt, num, den, stype in conn.execute(
@@ -236,7 +235,7 @@ def classify_unadjusted_split_bar(
         and low is not None
         and math.isfinite(high)
         and math.isfinite(low)
-        and high >= low
+        and high >= low > 0.0
     ):
         intraday_range = (high - low) / open_price
         intraday_ok = intraday_ok and (intraday_range <= SPLIT_INTRADAY_RANGE_MAX)

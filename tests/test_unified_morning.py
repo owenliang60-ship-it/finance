@@ -197,6 +197,53 @@ def test_split_gap_plan_a_cross_checks_table_and_overnight_signature():
     )
     assert flagged_cabo is False
 
+    # 6. Overnight gap >= 1.85x but wild intraday swing (>22% range) -> genuine event, MUST pass
+    flagged_gap_wild, _ = detect_unadjusted_split_gap(
+        ["2026-10-10", "2026-10-11"],
+        [50.0, 105.0],
+        opens=[49.5, 100.0],
+        highs=[51.0, 128.0],
+        lows=[49.0, 95.0],
+        symbol="BIOX",
+        split_ctx=split_ctx,
+    )
+    assert flagged_gap_wild is False
+
+    # 7. Malformed low=0.0 on a real 2:1 mechanical split MUST NOT bypass intraday range check
+    flagged_bad_low, _ = detect_unadjusted_split_gap(
+        ["2026-10-10", "2026-10-11"],
+        [100.0, 50.0],
+        opens=[99.0, 50.0],
+        highs=[101.0, 52.0],
+        lows=[98.0, 0.0],
+        symbol="BADLOW",
+        split_ctx=split_ctx,
+    )
+    assert flagged_bad_low is True
+
+    # 8. Future split event date in fmp_stock_splits MUST NOT push synced_through into future
+    mem_conn = sqlite3.connect(":memory:")
+    mem_conn.execute(
+        "CREATE TABLE fmp_stock_splits (symbol TEXT, date TEXT, numerator REAL, denominator REAL, split_type TEXT, source TEXT, fetched_at TEXT)"
+    )
+    mem_conn.execute(
+        "INSERT INTO fmp_stock_splits VALUES ('OTHER', '2027-02-01', 2.0, 1.0, 'stock-split', 'fmp', '2026-12-12T04:00:00Z')"
+    )
+    from terminal.unified_morning.collector import load_split_table_context
+    loaded_ctx = load_split_table_context(mem_conn)
+    mem_conn.close()
+    assert loaded_ctx.synced_through == "2026-12-12"
+    flagged_future_guard, _ = detect_unadjusted_split_gap(
+        ["2026-12-15", "2026-12-16"],
+        [100.0, 40.5],
+        opens=[99.5, 40.0],
+        highs=[101.0, 41.0],
+        lows=[99.0, 39.2],
+        symbol="NEWSP",
+        split_ctx=loaded_ctx,
+    )
+    assert flagged_future_guard is True
+
 
 def test_theme_bubbles_preserves_genuine_rally_while_filtering_unadjusted_split(tmp_path: Path):
     db = tmp_path / "market.db"
