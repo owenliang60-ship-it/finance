@@ -17,6 +17,7 @@ from terminal.unified_morning.bubble_layout import (
 )
 from terminal.unified_morning.collector import (
     CROWDING_STATE_LABELS,
+    SplitTableContext,
     collect_crypto_breadth,
     collect_prosperity_momentum,
     collect_theme_bubbles,
@@ -116,6 +117,135 @@ def test_detect_unadjusted_split_gap_catches_soxx_like_drop_and_respects_window(
 
     flagged_ok, _ = detect_unadjusted_split_gap(dates[:4], [100.0, 112.0, 105.0, 115.0])
     assert flagged_ok is False
+
+
+def test_split_gap_plan_a_cross_checks_table_and_overnight_signature():
+    split_ctx = SplitTableContext(
+        available=True,
+        synced_through="2026-12-12",
+        records_by_symbol={
+            "CTVA": [("2026-10-01", 1333.0, 200.0, "spin-off")],
+        },
+    )
+
+    # 1. MRNA real biotech rally (2026-08-19: 62.96 -> O=116.02, H=176.66, L=114.46, C=174.38)
+    #    Not in fmp_stock_splits + huge intraday rally -> MUST NOT be quarantined
+    flagged_mrna, detail_mrna = detect_unadjusted_split_gap(
+        ["2026-08-18", "2026-08-19", "2026-08-20"],
+        [62.96, 174.38, 133.32],
+        opens=[63.04, 116.02, 150.14],
+        highs=[64.46, 176.66, 155.00],
+        lows=[62.13, 114.46, 128.61],
+        symbol="MRNA",
+        split_ctx=split_ctx,
+    )
+    assert flagged_mrna is False
+    assert detail_mrna is None
+
+    # 2. CTVA real corporate action confirmed in fmp_stock_splits -> MUST be quarantined
+    flagged_ctva, detail_ctva = detect_unadjusted_split_gap(
+        ["2026-09-30", "2026-10-01", "2026-10-02"],
+        [77.65, 12.57, 12.80],
+        opens=[77.00, 14.44, 12.60],
+        highs=[78.00, 14.44, 13.00],
+        lows=[76.50, 11.84, 12.40],
+        symbol="CTVA",
+        split_ctx=split_ctx,
+    )
+    assert flagged_ctva is True
+    assert detail_ctva is not None
+    assert "fmp_stock_splits" in detail_ctva["reason"]
+
+    # 3. SOXX-like unadjusted 3:1 ETF split missing from fmp_stock_splits inside synced window
+    #    Clean overnight 1/3 open jump + calm intraday -> MUST still be quarantined (fail-closed)
+    flagged_soxx, detail_soxx = detect_unadjusted_split_gap(
+        ["2026-10-29", "2026-10-30", "2026-10-31"],
+        [513.86, 157.17, 160.00],
+        opens=[510.00, 171.00, 158.00],
+        highs=[516.00, 173.00, 162.00],
+        lows=[508.00, 156.00, 157.00],
+        symbol="SOXX",
+        split_ctx=split_ctx,
+    )
+    assert flagged_soxx is True
+    assert detail_soxx is not None
+    assert "3:1" in detail_soxx["reason"]
+
+    # 4. Unsynced window (> 2026-12-12) brand-new unadjusted split (e.g. unusual 5:2 -> 0.40x)
+    #    Overnight jump + calm intraday -> MUST be quarantined fail-closed
+    flagged_new_sp, _ = detect_unadjusted_split_gap(
+        ["2026-12-15", "2026-12-16"],
+        [100.0, 40.5],
+        opens=[99.5, 40.0],
+        highs=[101.0, 41.0],
+        lows=[99.0, 39.2],
+        symbol="NEWSP",
+        split_ctx=split_ctx,
+    )
+    assert flagged_new_sp is True
+
+    # 5. Unsynced window wild intraday surge (CABO-like: flat open, 2.7x intraday explosion)
+    #    MUST NOT be quarantined
+    flagged_cabo, _ = detect_unadjusted_split_gap(
+        ["2026-12-14", "2026-12-15"],
+        [1.47, 3.95],
+        opens=[1.45, 1.55],
+        highs=[1.50, 4.70],
+        lows=[1.42, 1.52],
+        symbol="CABO",
+        split_ctx=split_ctx,
+    )
+    assert flagged_cabo is False
+
+
+def test_theme_bubbles_preserves_genuine_rally_while_filtering_unadjusted_split(tmp_path: Path):
+    db = tmp_path / "market.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE theme_baskets (
+            basket_id TEXT PRIMARY KEY, label_zh TEXT, tier TEXT, parent_l1_id TEXT,
+            sort_order INT, is_active INT
+        );
+        CREATE TABLE stock_themes (
+            symbol TEXT PRIMARY KEY, l2_id TEXT, asset_kind TEXT, in_us_basket_calc INT
+        );
+        CREATE TABLE stock_cross_themes (symbol TEXT, theme_id TEXT, role TEXT);
+        CREATE TABLE fmp_stock_splits (
+            symbol TEXT, date TEXT, numerator REAL, denominator REAL, split_type TEXT, source TEXT, fetched_at TEXT
+        );
+        CREATE TABLE daily_price (
+            symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL
+        );
+        INSERT INTO theme_baskets VALUES
+            ('l1_bio', '生物医药', 'l1', NULL, 1, 1),
+            ('biotech', '创新生物科技', 'l2', 'l1_bio', 1, 1);
+        INSERT INTO stock_themes VALUES
+            ('MRNA', 'biotech', 'us_equity', 1),
+            ('SPLITX', 'biotech', 'us_equity', 1);
+        INSERT INTO fmp_stock_splits VALUES
+            ('SPLITX', '2026-12-15', 4.0, 1.0, 'stock-split', 'fmp', '2026-12-16T00:00:00Z');
+        INSERT INTO daily_price VALUES
+            ('SPY', '2026-12-14', 500, 505, 498, 500, 1000000),
+            ('SPY', '2026-12-15', 501, 506, 499, 505, 1000000),
+            ('MRNA', '2026-12-14', 63.0, 64.5, 62.1, 62.96, 4000000),
+            ('MRNA', '2026-12-15', 116.02, 176.66, 114.46, 174.38, 199000000),
+            ('SPLITX', '2026-12-14', 400, 405, 395, 400, 200000),
+            ('SPLITX', '2026-12-15', 100, 102, 99, 100, 800000);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    res = collect_theme_bubbles(db)
+    bio = [b for b in res["l2"] if b["basket_id"] == "biotech"][0]
+    assert bio["split_suspect_count"] == 1
+    mrna_row = [m for m in bio["members"] if m["symbol"] == "MRNA"][0]
+    split_row = [m for m in bio["members"] if m["symbol"] == "SPLITX"][0]
+    assert mrna_row["split_suspect"] is False
+    assert mrna_row["ret_1d_pct"] > 170.0
+    assert split_row["split_suspect"] is True
+    assert split_row["ret_1d_pct"] is None
 
 
 def test_sanitizers_strip_private_nav_and_dollar_amounts():

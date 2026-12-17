@@ -13,6 +13,7 @@ All numeric indicators and filters are computed deterministically in Python:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
@@ -56,7 +57,223 @@ CROWDING_STATE_LABELS: Mapping[str, str] = {
 
 SPLIT_RATIO_HIGH = 1.90
 SPLIT_RATIO_LOW = 0.52
+SPLIT_OPEN_HIGH = 1.85
+SPLIT_OPEN_LOW = 0.55
 SPLIT_LOOKBACK_BARS = 550
+SPLIT_TABLE_MATCH_DAYS = 4
+SPLIT_OPEN_FACTOR_REL_TOL = 0.08
+SPLIT_INTRADAY_RANGE_MAX = 0.22
+SPLIT_CLOSE_OPEN_DRIFT_MAX = 0.18
+COMMON_SPLIT_FACTORS: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 50, 100)
+
+
+@dataclass(frozen=True)
+class SplitTableContext:
+    """In-memory snapshot of ``fmp_stock_splits`` for fast fail-closed cross-checking."""
+
+    available: bool
+    synced_through: str | None
+    records_by_symbol: Mapping[str, list[tuple[str, float, float, str]]]
+
+
+def _valid_iso_date(val: Any) -> str | None:
+    if not isinstance(val, str) or len(val) < 10:
+        return None
+    d = val[:10]
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+        return d
+    except ValueError:
+        return None
+
+
+def load_split_table_context(conn: sqlite3.Connection) -> SplitTableContext:
+    """Load ``fmp_stock_splits`` when present; degrade cleanly to unavailable if absent."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fmp_stock_splits' LIMIT 1"
+    ).fetchone()
+    if not exists:
+        return SplitTableContext(available=False, synced_through=None, records_by_symbol={})
+
+    row = conn.execute(
+        "SELECT MAX(date), MAX(substr(fetched_at, 1, 10)) FROM fmp_stock_splits"
+    ).fetchone()
+    candidates = [d for d in (_valid_iso_date(row[0]), _valid_iso_date(row[1])) if d] if row else []
+    synced_through = max(candidates) if candidates else None
+
+    by_sym: dict[str, list[tuple[str, float, float, str]]] = {}
+    for sym, dt, num, den, stype in conn.execute(
+        "SELECT symbol, date, numerator, denominator, split_type FROM fmp_stock_splits"
+    ):
+        d = _valid_iso_date(dt)
+        if not sym or not d:
+            continue
+        try:
+            f_num = float(num)
+            f_den = float(den)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(f_num) and math.isfinite(f_den) and f_num > 0.0 and f_den > 0.0):
+            continue
+        by_sym.setdefault(str(sym), []).append((d, f_num, f_den, str(stype or "stock-split")))
+
+    return SplitTableContext(
+        available=bool(synced_through or by_sym),
+        synced_through=synced_through,
+        records_by_symbol=by_sym,
+    )
+
+
+def _match_split_record(
+    symbol: str | None,
+    bar_date: str,
+    close_ratio: float,
+    split_ctx: SplitTableContext | None,
+) -> tuple[str, float, float, str] | None:
+    if not symbol or not split_ctx or not split_ctx.available:
+        return None
+    recs = split_ctx.records_by_symbol.get(symbol)
+    if not recs:
+        return None
+    d_str = _valid_iso_date(bar_date)
+    if not d_str:
+        return None
+    d0 = datetime.strptime(d_str, "%Y-%m-%d")
+    for sdt, num, den, stype in recs:
+        if max(num / den, den / num) < 1.4:
+            continue
+        d1 = datetime.strptime(sdt, "%Y-%m-%d")
+        if abs((d1 - d0).days) > SPLIT_TABLE_MATCH_DAYS:
+            continue
+        # Forward split / spin-off (num > den) creates downward unadjusted jump (< 1.0);
+        # Reverse split (num < den) creates upward unadjusted jump (> 1.0).
+        if (num > den and close_ratio < 1.0) or (num < den and close_ratio > 1.0):
+            return (sdt, num, den, stype)
+    return None
+
+
+def _match_common_split_factor(
+    open_ratio: float,
+    *,
+    rel_tol: float = SPLIT_OPEN_FACTOR_REL_TOL,
+) -> str | None:
+    if not (math.isfinite(open_ratio) and open_ratio > 0.0):
+        return None
+    for k in COMMON_SPLIT_FACTORS:
+        if abs(open_ratio - k) / k <= rel_tol:
+            return f"1:{k}"
+        inv = 1.0 / k
+        if abs(open_ratio - inv) / inv <= rel_tol:
+            return f"{k}:1"
+    return None
+
+
+def classify_unadjusted_split_bar(
+    *,
+    bar_date: str,
+    prev_close: float,
+    close: float,
+    open_price: float | None = None,
+    high: float | None = None,
+    low: float | None = None,
+    symbol: str | None = None,
+    split_ctx: SplitTableContext | None = None,
+    ratio_high: float = SPLIT_RATIO_HIGH,
+    ratio_low: float = SPLIT_RATIO_LOW,
+) -> tuple[bool, dict | None]:
+    """Plan A two-tier unadjusted-split classifier for one adjacent bar pair.
+
+    1. Cross-check ``fmp_stock_splits`` (±4 calendar days, matching direction).
+    2. When no split-table hit exists, inspect overnight ``open / prev_close``
+       jump and intraday range so genuine catalyst rallies/crashes (e.g. MRNA
+       2026-08-19) pass cleanly while unadjusted ETF/unsynced splits fail closed.
+    """
+    if not (math.isfinite(prev_close) and math.isfinite(close) and prev_close > 0.0 and close > 0.0):
+        return True, {
+            "date": str(bar_date),
+            "prev_close": prev_close,
+            "close": close,
+            "ratio": None,
+            "reason": "非正或非有限收盘价",
+        }
+
+    close_ratio = close / prev_close
+    if ratio_low < close_ratio < ratio_high:
+        return False, None
+
+    # Tier 1: Confirmed corporate action in fmp_stock_splits
+    sp_hit = _match_split_record(symbol, bar_date, close_ratio, split_ctx)
+    if sp_hit is not None:
+        sdt, num, den, stype = sp_hit
+        return True, {
+            "date": str(bar_date),
+            "prev_close": round(prev_close, 4),
+            "close": round(close, 4),
+            "ratio": round(close_ratio, 4),
+            "reason": f"未复权拆股/合股跳变 {close_ratio:.2f}x（命中 fmp_stock_splits {sdt} {num:g}:{den:g} {stype}）",
+        }
+
+    # Legacy close-only callers (no open provided) keep fail-closed fallback
+    if open_price is None or not (math.isfinite(open_price) and open_price > 0.0):
+        return True, {
+            "date": str(bar_date),
+            "prev_close": round(prev_close, 4),
+            "close": round(close, 4),
+            "ratio": round(close_ratio, 4),
+            "reason": f"单日收盘跳变 {close_ratio:.2f}x（缺开盘价，保守疑似未复权拆股/合股）",
+        }
+
+    open_ratio = open_price / prev_close
+    is_overnight_jump = open_ratio >= SPLIT_OPEN_HIGH or open_ratio <= SPLIT_OPEN_LOW
+    if not is_overnight_jump:
+        # Intraday surge/crash without overnight split jump -> genuine market move
+        return False, None
+
+    close_open_drift = abs(close / open_price - 1.0)
+    intraday_ok = close_open_drift <= SPLIT_CLOSE_OPEN_DRIFT_MAX
+    if (
+        high is not None
+        and low is not None
+        and math.isfinite(high)
+        and math.isfinite(low)
+        and high >= low
+    ):
+        intraday_range = (high - low) / open_price
+        intraday_ok = intraday_ok and (intraday_range <= SPLIT_INTRADAY_RANGE_MAX)
+
+    if not intraday_ok:
+        return False, None
+
+    bar_iso = _valid_iso_date(bar_date)
+    in_synced_window = bool(
+        split_ctx
+        and split_ctx.available
+        and split_ctx.synced_through
+        and bar_iso
+        and bar_iso <= split_ctx.synced_through
+    )
+    near_factor = _match_common_split_factor(open_ratio)
+
+    if not in_synced_window:
+        fac_note = f"近似 {near_factor} " if near_factor else ""
+        return True, {
+            "date": str(bar_date),
+            "prev_close": round(prev_close, 4),
+            "close": round(close, 4),
+            "ratio": round(close_ratio, 4),
+            "reason": f"拆股表未同步窗口内隔夜跳空 {open_ratio:.2f}x（{fac_note}疑似未复权拆股/合股）",
+        }
+
+    if near_factor is not None:
+        return True, {
+            "date": str(bar_date),
+            "prev_close": round(prev_close, 4),
+            "close": round(close, 4),
+            "ratio": round(close_ratio, 4),
+            "reason": f"隔夜开盘跳空 {open_ratio:.2f}x（疑似未复权 {near_factor} 拆股/合股，拆股表缺失兜底）",
+        }
+
+    return False, None
 
 
 def _open_ro(db_path: Path) -> sqlite3.Connection:
@@ -75,40 +292,40 @@ def detect_unadjusted_split_gap(
     dates: Sequence[str],
     closes: Sequence[float],
     *,
+    opens: Sequence[float] | None = None,
+    highs: Sequence[float] | None = None,
+    lows: Sequence[float] | None = None,
+    symbol: str | None = None,
+    split_ctx: SplitTableContext | None = None,
     lookback_bars: int = SPLIT_LOOKBACK_BARS,
     ratio_high: float = SPLIT_RATIO_HIGH,
     ratio_low: float = SPLIT_RATIO_LOW,
 ) -> tuple[bool, dict | None]:
     """Fail-closed detector for unadjusted stock splits inside the indicator window.
 
-    Checks adjacent close ratios over the trailing ``lookback_bars`` bars.
-    Returns ``(True, detail)`` on the most recent suspicious jump so callers
-    can quarantine the symbol instead of emitting fake Extremity/RVOL signals.
+    Cross-checks ``fmp_stock_splits`` (when ``split_ctx`` is provided) and verifies
+    overnight ``open / prev_close`` + intraday range signature (when OHLC arrays
+    are provided) so genuine high-momentum rallies are not falsely quarantined.
     """
     n = len(closes)
     if n < 2:
         return False, None
     start = max(1, n - lookback_bars)
     for i in range(n - 1, start - 1, -1):
-        prev_c = float(closes[i - 1])
-        curr_c = float(closes[i])
-        if not (math.isfinite(prev_c) and math.isfinite(curr_c) and prev_c > 0.0 and curr_c > 0.0):
-            return True, {
-                "date": str(dates[i]),
-                "prev_close": prev_c,
-                "close": curr_c,
-                "ratio": None,
-                "reason": "非正或非有限收盘价",
-            }
-        ratio = curr_c / prev_c
-        if ratio >= ratio_high or ratio <= ratio_low:
-            return True, {
-                "date": str(dates[i]),
-                "prev_close": round(prev_c, 4),
-                "close": round(curr_c, 4),
-                "ratio": round(ratio, 4),
-                "reason": f"单日收盘跳变 {ratio:.2f}x（疑似未复权拆股/合股）",
-            }
+        flagged, detail = classify_unadjusted_split_bar(
+            bar_date=str(dates[i]),
+            prev_close=float(closes[i - 1]),
+            close=float(closes[i]),
+            open_price=float(opens[i]) if opens is not None and i < len(opens) else None,
+            high=float(highs[i]) if highs is not None and i < len(highs) else None,
+            low=float(lows[i]) if lows is not None and i < len(lows) else None,
+            symbol=symbol,
+            split_ctx=split_ctx,
+            ratio_high=ratio_high,
+            ratio_low=ratio_low,
+        )
+        if flagged:
+            return True, detail
     return False, None
 
 
@@ -245,27 +462,34 @@ def collect_theme_bubbles(
         ):
             cross_members.setdefault(theme_id, []).append(sym)
 
-        # Fetch two-day prices for all referenced symbols
+        # Fetch two-day prices for all referenced symbols + split-table context
+        split_ctx = load_split_table_context(conn)
         all_syms = sorted(
             {s for syms in l2_members.values() for s in syms}
             | {s for syms in cross_members.values() for s in syms}
         )
-        prices_curr: dict[str, tuple[float, float]] = {}
+        prices_curr: dict[str, tuple[float | None, float | None, float | None, float, float]] = {}
         prices_prev: dict[str, float] = {}
         if all_syms:
             # SQLite parameter chunking for safety
             for chunk_start in range(0, len(all_syms), 400):
                 chunk = all_syms[chunk_start : chunk_start + 400]
                 placeholders = ",".join("?" for _ in chunk)
-                for sym, d, close_p, vol in conn.execute(
-                    f"SELECT symbol, date, close, volume FROM daily_price "
+                for sym, d, open_p, high_p, low_p, close_p, vol in conn.execute(
+                    f"SELECT symbol, date, open, high, low, close, volume FROM daily_price "
                     f"WHERE date IN (?, ?) AND symbol IN ({placeholders})",
                     [trade_date, prev_date, *chunk],
                 ):
                     if close_p is None or close_p <= 0:
                         continue
                     if d == trade_date:
-                        prices_curr[sym] = (float(close_p), float(vol or 0.0))
+                        prices_curr[sym] = (
+                            float(open_p) if open_p is not None else None,
+                            float(high_p) if high_p is not None else None,
+                            float(low_p) if low_p is not None else None,
+                            float(close_p),
+                            float(vol or 0.0),
+                        )
                     elif d == prev_date:
                         prices_prev[sym] = float(close_p)
 
@@ -288,17 +512,26 @@ def collect_theme_bubbles(
             prev_c = prices_prev.get(sym)
             if curr is None:
                 continue
-            close_p, vol = curr
+            open_p, high_p, low_p, close_p, vol = curr
             dv = close_p * vol if vol > 0 else 0.0
             ret_1d: float | None = None
             split_suspect = False
             if prev_c is not None and prev_c > 0:
-                ratio = close_p / prev_c
-                if ratio >= SPLIT_RATIO_HIGH or ratio <= SPLIT_RATIO_LOW:
+                is_sp, _ = classify_unadjusted_split_bar(
+                    bar_date=trade_date,
+                    prev_close=prev_c,
+                    close=close_p,
+                    open_price=open_p,
+                    high=high_p,
+                    low=low_p,
+                    symbol=sym,
+                    split_ctx=split_ctx,
+                )
+                if is_sp:
                     split_suspect = True
                     split_cnt += 1
                 else:
-                    ret_1d = ratio - 1.0
+                    ret_1d = (close_p / prev_c) - 1.0
                     clean_rets.append(ret_1d)
                     if ret_1d > 0:
                         up_cnt += 1
@@ -448,21 +681,32 @@ def collect_prosperity_momentum(
                         L1_COLORS.get(str(l1_id or ""), "#64748B"),
                     )
 
+        split_ctx = load_split_table_context(conn)
         for sym in all_syms:
             rows = conn.execute(
-                "SELECT date, close FROM daily_price WHERE symbol=? AND date<=? ORDER BY date DESC LIMIT 60",
+                "SELECT date, open, high, low, close FROM daily_price WHERE symbol=? AND date<=? ORDER BY date DESC LIMIT 60",
                 (sym, trade_date),
             ).fetchall()
             if not rows:
                 continue
             rows.reverse()
-            closes = np.array([float(r[1]) for r in rows], dtype=np.float64)
+            closes = np.array([float(r[4]) for r in rows], dtype=np.float64)
             last_c = float(closes[-1])
             ret_1d = None
             if closes.size >= 2 and closes[-2] > 0:
-                ratio = last_c / float(closes[-2])
-                if SPLIT_RATIO_LOW < ratio < SPLIT_RATIO_HIGH:
-                    ret_1d = round((ratio - 1.0) * 100.0, 2)
+                last_r = rows[-1]
+                is_sp, _ = classify_unadjusted_split_bar(
+                    bar_date=str(last_r[0]),
+                    prev_close=float(closes[-2]),
+                    close=last_c,
+                    open_price=float(last_r[1]) if last_r[1] is not None else None,
+                    high=float(last_r[2]) if last_r[2] is not None else None,
+                    low=float(last_r[3]) if last_r[3] is not None else None,
+                    symbol=sym,
+                    split_ctx=split_ctx,
+                )
+                if not is_sp:
+                    ret_1d = round(((last_c / float(closes[-2])) - 1.0) * 100.0, 2)
             above_ema30 = None
             if closes.size >= 30:
                 alpha = 2.0 / 31.0
@@ -687,10 +931,19 @@ def evaluate_ohlcv_tv_suite(
     volumes: Sequence[float],
     source: str,
     check_split_gap: bool = False,
+    split_ctx: SplitTableContext | None = None,
 ) -> dict:
     """Run all three locked tv_suite indicators + 30d red diamond check on one OHLCV series."""
     if check_split_gap:
-        has_gap, gap_detail = detect_unadjusted_split_gap(dates, closes)
+        has_gap, gap_detail = detect_unadjusted_split_gap(
+            dates,
+            closes,
+            opens=opens,
+            highs=highs,
+            lows=lows,
+            symbol=symbol,
+            split_ctx=split_ctx,
+        )
         if has_gap:
             return {
                 "symbol": symbol,
@@ -821,6 +1074,7 @@ def collect_top100_stock_signals(
             (trade_date, top_n),
         ).fetchall()
 
+        split_ctx = load_split_table_context(conn)
         trend_triggered: list[dict] = []
         extremity_active: list[dict] = []
         split_flagged: list[dict] = []
@@ -850,8 +1104,16 @@ def collect_top100_stock_signals(
             volumes = [float(r[5] or 0.0) for r in hist]
             ts_sec = [_date_to_unix_sec(d) for d in dates]
 
-            # Fail-closed P1-5 split-gap gate before running tv_suite
-            has_gap, gap_detail = detect_unadjusted_split_gap(dates, closes)
+            # Fail-closed Plan A split-gap gate (fmp_stock_splits + overnight OHLC check)
+            has_gap, gap_detail = detect_unadjusted_split_gap(
+                dates,
+                closes,
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                symbol=sym,
+                split_ctx=split_ctx,
+            )
             if has_gap:
                 split_flagged.append({
                     "symbol": sym,
@@ -995,6 +1257,7 @@ def collect_unified_payload(
     ]
     macro_items = []
     with _open_ro(db_path) as conn:
+        split_ctx = load_split_table_context(conn)
         for sym, market in macro_targets:
             tv_in = (tv_macro_series or {}).get(sym)
             if tv_in:
@@ -1049,6 +1312,7 @@ def collect_unified_payload(
                             volumes=[float(r[5] or 0.0) for r in hist],
                             source="market_db_fallback",
                             check_split_gap=True,
+                            split_ctx=split_ctx,
                         )
                     )
 
