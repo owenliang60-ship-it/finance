@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import math
 import sqlite3
 from pathlib import Path
@@ -22,10 +23,11 @@ from terminal.unified_morning.collector import (
     collect_prosperity_momentum,
     collect_theme_bubbles,
     detect_unadjusted_split_gap,
+    evaluate_active_position_stop,
     sanitize_semi_vol_public,
     sanitize_vol_env_public,
 )
-from terminal.unified_morning.renderer import render_unified_morning_html
+from terminal.unified_morning.renderer import _render_top_alerts, render_unified_morning_html
 
 
 def test_wcag_contrast_and_short_label_invariants():
@@ -497,3 +499,183 @@ def test_render_unified_html_order_white_theme_zero_cdn_and_xss_safe():
     assert "https://" not in doc and "http://" not in doc
     assert "测试</script>主题" not in doc
     assert "\\u003c/script\\u003e" in doc
+
+
+def _make_summary(
+    *,
+    bar_date: str = "2026-12-17",
+    st_ready: bool = True,
+    cow_ready: bool = True,
+    st_dir: str | None = "做多",
+    cow_dir: str | None = "做多",
+    st_val: float | None = 128.57,
+    cow_lower: float | None = 132.98,
+    trend_events: list[str] | None = None,
+) -> dict:
+    return {
+        "bar_date": bar_date,
+        "st_ready": st_ready,
+        "cow_ready": cow_ready,
+        "st_dir": st_dir,
+        "cow_dir": cow_dir,
+        "st_val": st_val,
+        "cow_lower": cow_lower,
+        "trend_events": trend_events if trend_events is not None else [],
+    }
+
+
+def test_active_position_stop_distinguishes_new_break_vs_stale_and_unready():
+    now_sg = date(2026, 12, 18)
+
+    # 1. Both bullish -> hold 100%, no trigger
+    r_hold = evaluate_active_position_stop(_make_summary(st_dir="做多", cow_dir="做多"), now_sg_date=now_sg)
+    assert r_hold["stop_state"] == "hold_100"
+    assert r_hold["stop_action"] == "✅ 正常持有 (100%)"
+    assert r_hold["stop_is_new_trigger"] is False
+
+    # 2. Stale single bear (exact SOXX 2026-12-17 case: ST bull, Cow bear, events=[])
+    r_stale_half = evaluate_active_position_stop(
+        _make_summary(st_dir="做多", cow_dir="做空", trend_events=[]),
+        now_sg_date=now_sg,
+    )
+    assert r_stale_half["stop_state"] == "hold_50_stale"
+    assert r_stale_half["stop_action"] == "⚠️ 留半仓 (50%)"
+    assert r_stale_half["stop_is_new_trigger"] is False
+    assert "存量" in r_stale_half["stop_note"]
+    assert "128.57" in r_stale_half["stop_note"]
+
+    # 3. Newly broken ST while Cow is bullish -> cut half new trigger
+    r_new_st = evaluate_active_position_stop(
+        _make_summary(st_dir="做空", cow_dir="做多", trend_events=["ST翻空"]),
+        now_sg_date=now_sg,
+    )
+    assert r_new_st["stop_state"] == "cut_half_new"
+    assert r_new_st["stop_action"] == "🚨 清一半 (50%)"
+    assert r_new_st["stop_is_new_trigger"] is True
+    assert "ST 翻空" in r_new_st["stop_note"]
+
+    # 4. Newly broken Cow while ST is bullish -> cut half new trigger
+    r_new_cow = evaluate_active_position_stop(
+        _make_summary(st_dir="做多", cow_dir="做空", trend_events=["奶牛翻空"]),
+        now_sg_date=now_sg,
+    )
+    assert r_new_cow["stop_state"] == "cut_half_new"
+    assert r_new_cow["stop_action"] == "🚨 清一半 (50%)"
+    assert r_new_cow["stop_is_new_trigger"] is True
+    assert "奶牛翻空" in r_new_cow["stop_note"]
+
+    # 5. Previously Cow bear, today ST flips bear -> exit all new trigger
+    r_new_double = evaluate_active_position_stop(
+        _make_summary(st_dir="做空", cow_dir="做空", trend_events=["ST翻空", "双空共振触发"]),
+        now_sg_date=now_sg,
+    )
+    assert r_new_double["stop_state"] == "exit_all_new"
+    assert r_new_double["stop_action"] == "🚨 双破全清 (0%)"
+    assert r_new_double["stop_is_new_trigger"] is True
+
+    # 6. Stale double bear -> warn stale, NOT new trigger
+    r_stale_double = evaluate_active_position_stop(
+        _make_summary(st_dir="做空", cow_dir="做空", trend_events=[]),
+        now_sg_date=now_sg,
+    )
+    assert r_stale_double["stop_state"] == "exit_all_stale"
+    assert r_stale_double["stop_action"] == "⚠️ 存量双破未清 (0%)"
+    assert r_stale_double["stop_is_new_trigger"] is False
+
+    # 7. Cow pending ("待确认") + ST bull -> hold 50% stale, no alert
+    r_pending_bull = evaluate_active_position_stop(
+        _make_summary(st_dir="做多", cow_dir="待确认", trend_events=[]),
+        now_sg_date=now_sg,
+    )
+    assert r_pending_bull["stop_state"] == "hold_50_stale"
+    assert r_pending_bull["stop_action"] == "⚠️ 留半仓 (50%)"
+    assert r_pending_bull["stop_is_new_trigger"] is False
+    assert "待确认" in r_pending_bull["stop_note"]
+
+    # 8. Cow pending ("待确认") + ST newly bear -> exit all new trigger
+    r_pending_new_bear = evaluate_active_position_stop(
+        _make_summary(st_dir="做空", cow_dir="待确认", trend_events=["ST翻空"]),
+        now_sg_date=now_sg,
+    )
+    assert r_pending_new_bear["stop_state"] == "exit_all_new"
+    assert r_pending_new_bear["stop_action"] == "🚨 双破全清 (0%)"
+    assert r_pending_new_bear["stop_is_new_trigger"] is True
+
+    # 9. Cow pending ("待确认") + ST stale bear -> exit all stale, no alert
+    r_pending_stale_bear = evaluate_active_position_stop(
+        _make_summary(st_dir="做空", cow_dir="待确认", trend_events=[]),
+        now_sg_date=now_sg,
+    )
+    assert r_pending_stale_bear["stop_state"] == "exit_all_stale"
+    assert r_pending_stale_bear["stop_action"] == "⚠️ 存量未清 (0%)"
+    assert r_pending_stale_bear["stop_is_new_trigger"] is False
+
+    # 10. Holiday / closed-day stale bar_date suppresses repeat alert even if events has ST翻空
+    r_holiday = evaluate_active_position_stop(
+        _make_summary(bar_date="2026-12-15", st_dir="做空", cow_dir="做多", trend_events=["ST翻空"]),
+        now_sg_date=now_sg,
+    )
+    assert r_holiday["stop_state"] == "hold_50_stale"
+    assert r_holiday["stop_is_new_trigger"] is False
+
+    # 11. Unready indicator must fail-closed (never normal hold)
+    r_unready = evaluate_active_position_stop(
+        _make_summary(st_ready=False, st_dir=None, cow_dir="做多"),
+        now_sg_date=now_sg,
+    )
+    assert r_unready["stop_state"] == "unready"
+    assert r_unready["stop_action"] == "⚠️ 指标未就绪"
+    assert r_unready["stop_is_new_trigger"] is False
+
+
+def test_renderer_top_alerts_only_fire_on_new_stop_trigger():
+    # Stale single-bear (SOXX) must NOT produce top alert banner
+    payload_stale = {
+        "module_3_macro": {
+            "active_positions": [{
+                "ticker": "SOXX",
+                "close": 148.78,
+                "stop_action": "⚠️ 留半仓 (50%)",
+                "stop_state": "hold_50_stale",
+                "stop_is_new_trigger": False,
+                "stop_note": "单轨已破（存量），剩余 50% 由ST 止损 128.57守护",
+                "summary": {"st_dir": "做多", "cow_dir": "做空"},
+            }],
+            "crypto_breadth": {"available": True, "weak_alert": False, "weak_pct": 1.18},
+        }
+    }
+    assert _render_top_alerts(payload_stale) == ""
+
+    # New trigger MUST produce top alert banner
+    payload_new = {
+        "module_3_macro": {
+            "active_positions": [{
+                "ticker": "SOXX",
+                "close": 125.0,
+                "stop_action": "🚨 清一半 (50%)",
+                "stop_state": "cut_half_new",
+                "stop_is_new_trigger": True,
+                "stop_note": "当日 ST 翻空，剩余 50% 由奶牛下沿 132.98 守护",
+                "summary": {"st_dir": "做空", "cow_dir": "做多"},
+            }],
+            "crypto_breadth": {"available": True, "weak_alert": False, "weak_pct": 1.18},
+        }
+    }
+    banner = _render_top_alerts(payload_new)
+    assert "alert-banner" in banner
+    assert "SOXX" in banner
+    assert "🚨 清一半 (50%)" in banner
+    assert "当日 ST 翻空" in banner
+
+    # Legacy payload without stop_is_new_trigger falls back to stop_action check
+    payload_legacy = {
+        "module_3_macro": {
+            "active_positions": [{
+                "ticker": "NVDA",
+                "close": 120.0,
+                "stop_action": "🚨 双破全清",
+                "summary": {"st_dir": "做空", "cow_dir": "做空"},
+            }],
+        }
+    }
+    assert "NVDA" in _render_top_alerts(payload_legacy)

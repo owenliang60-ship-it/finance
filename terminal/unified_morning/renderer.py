@@ -118,11 +118,15 @@ def _render_top_alerts(payload: Mapping[str, Any]) -> str:
     macro = payload.get("module_3_macro") or {}
     for ap in macro.get("active_positions") or []:
         act = ap.get("stop_action") or ""
-        if "双破全清" in act or "清一半" in act:
+        is_new = ap.get("stop_is_new_trigger")
+        if is_new is None:
+            is_new = "双破全清" in act or "清一半" in act
+        if is_new:
+            note_txt = f" · {_esc(ap.get('stop_note'))}" if ap.get("stop_note") else ""
             alerts.append(
                 f"<strong>主动进攻仓止损预警</strong>：{_esc(ap.get('ticker'))} 触发 <strong>{_esc(act)}</strong>"
                 f"（收盘 {_esc(ap.get('close'))}，ST {_esc((ap.get('summary') or {}).get('st_dir'))} / "
-                f"奶牛 {_esc((ap.get('summary') or {}).get('cow_dir'))}）"
+                f"奶牛 {_esc((ap.get('summary') or {}).get('cow_dir'))}{note_txt}）"
             )
     c6 = macro.get("crypto_breadth") or {}
     if c6.get("available") and c6.get("weak_alert"):
@@ -674,15 +678,32 @@ def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | No
     ah_meta = ((mod3.get("vol_env") or {}).get("active_holdings_meta")) or {}
     if aps:
         ap_rows = ""
+        state_cls_map = {
+            "exit_all_new": "b-panic",
+            "cut_half_new": "b-bear",
+            "exit_all_stale": "b-climax",
+            "hold_50_stale": "b-fake",
+            "unready": "b-fake",
+            "hold_100": "b-bull",
+        }
         for ap in aps:
             s = ap.get("summary") or {}
             act = ap.get("stop_action") or "—"
-            act_cls = "b-panic" if "双破" in act else ("b-climax" if "清一半" in act else "b-bull")
+            state = ap.get("stop_state") or ""
+            act_cls = state_cls_map.get(
+                state,
+                "b-panic" if "双破" in act else ("b-climax" if "清一半" in act else "b-bull"),
+            )
+            note_html = (
+                f"<div class='muted' style='font-size:11px;margin-top:2px'>{_esc(ap.get('stop_note'))}</div>"
+                if ap.get("stop_note")
+                else ""
+            )
             ap_rows += (
                 f"<tr>"
                 f"<td><strong>{_esc(ap.get('ticker'))}</strong> <span class='muted'>{_esc(ap.get('market'))}</span></td>"
                 f"<td>{_esc(ap.get('category'))}</td>"
-                f"<td><span class='badge {act_cls}'>{_esc(act)}</span></td>"
+                f"<td><span class='badge {act_cls}'>{_esc(act)}</span>{note_html}</td>"
                 f"<td class='num'>{_fmt_num(ap.get('close'))}</td>"
                 f"<td class='num {_ret_cls(ap.get('ret_1d_pct'))}'>{_fmt_pct(ap.get('ret_1d_pct'))}</td>"
                 f"<td>{_esc(s.get('st_dir'))} ({_fmt_num(s.get('st_val'))})</td>"

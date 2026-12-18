@@ -14,7 +14,7 @@ All numeric indicators and filters are computed deterministically in Python:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -917,6 +917,128 @@ def collect_crypto_breadth(breadth_data: Mapping[str, Any] | None) -> dict:
     }
 
 
+def _fmt_stop_price(val: Any) -> str:
+    if isinstance(val, (int, float)) and math.isfinite(float(val)):
+        return f"{float(val):.2f}"
+    return "—"
+
+
+def evaluate_active_position_stop(
+    summary: Mapping[str, Any] | None,
+    *,
+    now_sg_date: date | None = None,
+) -> dict[str, Any]:
+    """Classify 30% active-holding dual-rail stop state, distinguishing new breaks from stale states.
+
+    Aligns with `render_ta_html.py` semantics:
+    - Fail-closed when ST or Cow indicator is unready.
+    - Only当日新破位 (ST翻空 / 奶牛翻空 within first-report window `now_sg_date <= bar_date + 1d`)
+      raises `stop_is_new_trigger=True` (`🚨 清一半 (50%)` / `🚨 双破全清 (0%)`).
+    - Historical single/double bear states without a new flip emit non-alarming stale badges
+      (`⚠️ 留半仓 (50%)` / `⚠️ 存量双破未清 (0%)`) with `stop_is_new_trigger=False`.
+    """
+    s = summary or {}
+    st_ready = bool(s.get("st_ready"))
+    cow_ready = bool(s.get("cow_ready"))
+    st_dir = s.get("st_dir")
+    cow_dir = s.get("cow_dir")
+    if (
+        not st_ready
+        or not cow_ready
+        or st_dir not in ("做多", "做空")
+        or cow_dir not in ("做多", "做空", "待确认")
+    ):
+        return {
+            "stop_state": "unready",
+            "stop_action": "⚠️ 指标未就绪",
+            "stop_is_new_trigger": False,
+            "stop_note": "ST 或奶牛通道样本不足，需人工核对",
+        }
+
+    in_first_window = True
+    bar_date_raw = s.get("bar_date")
+    if now_sg_date is not None and isinstance(bar_date_raw, str) and bar_date_raw:
+        try:
+            bar_d = date.fromisoformat(bar_date_raw[:10])
+            in_first_window = now_sg_date <= (bar_d + timedelta(days=1))
+        except ValueError:
+            in_first_window = True
+
+    st_bull = st_dir == "做多"
+    cow_bull = cow_dir == "做多"
+    events = set(s.get("trend_events") or ())
+    st_new_break = (not st_bull) and ("ST翻空" in events) and in_first_window
+    cow_new_break = (not cow_bull) and ("奶牛翻空" in events) and in_first_window
+
+    if st_bull and cow_bull:
+        return {
+            "stop_state": "hold_100",
+            "stop_action": "✅ 正常持有 (100%)",
+            "stop_is_new_trigger": False,
+            "stop_note": "双轨均守多，继续持有",
+        }
+
+    if st_bull != cow_bull:
+        if not st_bull:
+            is_new = st_new_break
+            guard_desc = f"奶牛下沿 {_fmt_stop_price(s.get('cow_lower'))}"
+            broken_desc = "ST 翻空"
+        else:
+            is_new = cow_new_break
+            guard_desc = f"ST 止损 {_fmt_stop_price(s.get('st_val'))}"
+            broken_desc = "奶牛通道待确认" if cow_dir == "待确认" else "奶牛翻空"
+
+        if is_new:
+            return {
+                "stop_state": "cut_half_new",
+                "stop_action": "🚨 清一半 (50%)",
+                "stop_is_new_trigger": True,
+                "stop_note": f"当日 {broken_desc}，剩余 50% 由 {guard_desc} 守护",
+            }
+        stale_note = (
+            f"奶牛通道待确认，当前 50% 由 {guard_desc} 守护"
+            if (cow_dir == "待确认" and st_bull)
+            else f"单轨已破（存量），剩余 50% 由 {guard_desc} 守护"
+        )
+        return {
+            "stop_state": "hold_50_stale",
+            "stop_action": "⚠️ 留半仓 (50%)",
+            "stop_is_new_trigger": False,
+            "stop_note": stale_note,
+        }
+
+    # Neither rail is bullish (both bear, or ST bear + Cow pending)
+    is_new = st_new_break or cow_new_break
+    if cow_dir == "待确认":
+        if is_new:
+            return {
+                "stop_state": "exit_all_new",
+                "stop_action": "🚨 双破全清 (0%)",
+                "stop_is_new_trigger": True,
+                "stop_note": "当日 ST 翻空且奶牛通道待确认，有效多头轨归零",
+            }
+        return {
+            "stop_state": "exit_all_stale",
+            "stop_action": "⚠️ 存量未清 (0%)",
+            "stop_is_new_trigger": False,
+            "stop_note": "ST 已翻空且奶牛通道待确认（存量未清），请人工核对退出",
+        }
+
+    if is_new:
+        return {
+            "stop_state": "exit_all_new",
+            "stop_action": "🚨 双破全清 (0%)",
+            "stop_is_new_trigger": True,
+            "stop_note": "当日触发双轨破位（ST/奶牛均空），执行清仓",
+        }
+    return {
+        "stop_state": "exit_all_stale",
+        "stop_action": "⚠️ 存量双破未清 (0%)",
+        "stop_is_new_trigger": False,
+        "stop_note": "双轨已破（存量未清），请人工核对是否已清仓",
+    }
+
+
 def evaluate_ohlcv_tv_suite(
     symbol: str,
     *,
@@ -1315,6 +1437,13 @@ def collect_unified_payload(
                         )
                     )
 
+    sg_tz = timezone(timedelta(hours=8))
+    effective_now_sg_date = (
+        date.fromisoformat(trade_date) + timedelta(days=1)
+        if as_of
+        else datetime.now(sg_tz).date()
+    )
+
     active_positions_eval = []
     for ap in tv_active_series or []:
         if ap.get("status") != "ok" and "closes" not in ap:
@@ -1334,16 +1463,14 @@ def collect_unified_payload(
             check_split_gap=False,
         )
         s = ev.get("summary") or {}
-        st_bear = s.get("st_dir") == "做空"
-        cow_bear = s.get("cow_dir") == "做空"
-        stop_action = "🚨 双破全清" if (st_bear and cow_bear) else ("⚠️ 清一半" if (st_bear or cow_bear) else "✅ 正常持有")
+        stop_info = evaluate_active_position_stop(s, now_sg_date=effective_now_sg_date)
         active_positions_eval.append({
             "ticker": ap["ticker"],
             "market": ap.get("market", "US"),
             "category": ap.get("category", ""),
             "exchange_symbol": ap.get("exchange_symbol", ap["ticker"]),
             "bar_note": ap.get("bar_note", ""),
-            "stop_action": stop_action,
+            **stop_info,
             **ev,
         })
 
