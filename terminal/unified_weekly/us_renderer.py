@@ -232,12 +232,21 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
         rec = mod2.get("reconcile_summary") or {}
         mm = rec.get("mismatch_symbols") or []
         uv = rec.get("unverified_symbols") or []
-        cls = "danger-strip" if mm else ("warn-strip" if uv else "ok-strip")
-        mm_txt = f' · 偏差：{", ".join(_esc(s) for s in mm)}' if mm else ""
+        qf = rec.get("quality_flagged") or {}
+        cls = "danger-strip" if mm else ("warn-strip" if (uv or qf) else "ok-strip")
+        extras = []
+        if mm:
+            extras.append(f'偏差：{", ".join(_esc(s) for s in mm)}')
+        if uv:
+            extras.append(f'待核：{", ".join(_esc(s) for s in uv)}')
+        if qf:
+            q_parts = [f'{_esc(tag)}: {", ".join(_esc(s) for s in syms)}' for tag, syms in qf.items()]
+            extras.append(f'财报质量标记：{"；".join(q_parts)}')
+        extra_txt = (" · " + " · ".join(extras)) if extras else ""
         rec_html = (
             f'<div class="info-strip {cls}">'
             f'<strong>SEC 财报核对：</strong>已核实 {int(rec.get("verified_count") or 0)} · '
-            f'偏差 {int(rec.get("mismatch_count") or 0)} · 待核 {int(rec.get("unverified_count") or 0)}{mm_txt}'
+            f'偏差 {int(rec.get("mismatch_count") or 0)} · 待核 {int(rec.get("unverified_count") or 0)}{extra_txt}'
             f"</div>"
         )
     else:
@@ -252,6 +261,8 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
     pool_rows_html = []
     for m in mod2.get("pool_members") or []:
         badges = []
+        if m.get("grade"):
+            badges.append(f'<span class="badge b-pool">{_esc(m.get("grade"))}</span>')
         if m.get("is_new"):
             badges.append('<span class="badge b-new">新进</span>')
         if m.get("in_intersection"):
@@ -259,6 +270,8 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
         sb = sec_badge_map.get(str(m.get("sec_status") or ""))
         if sb:
             badges.append(sb)
+        for qtag in m.get("quality") or []:
+            badges.append(f'<span class="badge b-warn">{_esc(qtag)}</span>')
         ret_cell = (
             '<span class="badge b-warn">拆股隔离</span>'
             if m.get("split_suspect")
@@ -407,7 +420,7 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
 
     watch_cnt = int(tc.get("warn") or 0) + int(tc.get("watch") or 0)
     na_cnt = int(tc.get("na") or 0)
-    na_pill = f'<div class="tier-pill t-na">未准入/待定 <strong>{na_cnt}</strong></div>' if na_cnt > 0 else ""
+    na_pill = f'<div class="tier-pill t-na">抱团样本不足 <strong>{na_cnt}</strong></div>' if na_cnt > 0 else ""
     banner = (
         '<div class="tier-banner">'
         f'<div class="tier-pill t-danger">红灯+高抱团 <strong>{int(tc.get("danger") or 0)}</strong></div>'

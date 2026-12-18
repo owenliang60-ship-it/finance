@@ -28,11 +28,13 @@ def _create_mini_market_db(db_path: Path) -> None:
             volume REAL,
             PRIMARY KEY (symbol, date)
         );
-        CREATE TABLE stock_splits (
+        CREATE TABLE fmp_stock_splits (
             symbol TEXT NOT NULL,
             date TEXT NOT NULL,
             numerator REAL,
-            denominator REAL
+            denominator REAL,
+            split_type TEXT,
+            fetched_at TEXT
         );
         CREATE TABLE theme_baskets (
             basket_id TEXT PRIMARY KEY,
@@ -129,7 +131,10 @@ def _create_mini_market_db(db_path: Path) -> None:
     ]
     for d, c in splitx_px:
         rows.append(("SPLITX", d, c, c, c, c, 500.0))
-    conn.execute("INSERT INTO stock_splits(symbol, date, numerator, denominator) VALUES ('SPLITX', '2026-12-09', 10, 1)")
+    conn.execute(
+        "INSERT INTO fmp_stock_splits(symbol, date, numerator, denominator, split_type, fetched_at) "
+        "VALUES ('SPLITX', '2026-12-09', 10, 1, 'stock-split', '2026-12-12T00:00:00Z')"
+    )
 
     # MU: clean -5% across 2026-12-04 -> 2026-12-11
     mu_px = [
@@ -151,15 +156,16 @@ def _create_mini_market_db(db_path: Path) -> None:
     conn.close()
 
 
-def _sample_pool(as_of: str = "2026-12-12", symbols=("NVDA", "MU")) -> dict:
+def _sample_pool(as_of: str = "2026-12-12", symbols=("NVDA", "MU"), code_version: str = "54ff40da0c964532") -> dict:
     return {
         "as_of": as_of,
+        "source": {"code_version": code_version},
         "criteria": {"scheme_id": "F2"},
         "members": [
             {
                 "rank": idx,
                 "symbol": sym,
-                "grade": "STRICT",
+                "grade": "STRICT" if idx == 1 else "FULL",
                 "score": 90.0 - idx,
                 "family_scores": {"expectation": 85.0},
             }
@@ -538,6 +544,23 @@ def test_collect_macro_weekly_strip_returns_and_btc_fail_closed(tmp_path):
     by_sym2 = {it["symbol"]: it for it in strip2["items"]}
     assert by_sym2["BTC"]["available"] is True and by_sym2["BTC"]["ret_1w_pct"] == pytest.approx(5.0)
 
+    # Tier-1 fmp_stock_splits hit on SOXX produces human-readable string reason (not dict repr)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE daily_price SET open=25.0, high=25.0, low=25.0, close=25.0 WHERE symbol='SOXX' AND date='2026-12-09'")
+    conn.execute(
+        "INSERT INTO fmp_stock_splits(symbol, date, numerator, denominator, split_type, fetched_at) "
+        "VALUES ('SOXX', '2026-12-09', 10, 1, 'stock-split', '2026-12-12T00:00:00Z')"
+    )
+    conn.commit()
+    conn.close()
+    strip_sp = collect_macro_weekly_strip(
+        db_path, prev_week_end="2026-12-04", week_end="2026-12-11", week_dates=week_dates, btc_series=None
+    )
+    soxx_sp = next(it for it in strip_sp["items"] if it["symbol"] == "SOXX")
+    assert soxx_sp["available"] is False and soxx_sp["split_suspect"] is True
+    assert isinstance(soxx_sp["reason"], str) and "fmp_stock_splits" in soxx_sp["reason"]
+    assert "{'" not in soxx_sp["reason"]
+
 
 def test_collect_theme_bubbles_weekly_quarantines_midweek_split(tmp_path):
     from terminal.unified_weekly.collector import collect_theme_bubbles_weekly
@@ -586,7 +609,10 @@ def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_pat
     )
     curr_ledger = {"as_of": "2026-12-12", "items": {}, "pool_members": ["NVDA", "MU"]}
     prev_ledger = {"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}
-    reconcile = {"NVDA": {"status": "verified"}, "MU": {"status": "mismatch"}}
+    reconcile = {
+        "NVDA": {"status": "verified", "quality": []},
+        "MU": {"status": "mismatch", "quality": ["费用分类待核", "三表冲突"]},
+    }
 
     res = collect_prosperity_momentum_weekly(
         db_path,
@@ -608,8 +634,31 @@ def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_pat
     assert res["pool_removed"] == ["OLDX"]
     assert res["reconcile_available"] is True
     assert res["reconcile_summary"]["mismatch_count"] == 1
+    assert res["reconcile_summary"]["quality_count"] == 1
+    assert res["reconcile_summary"]["quality_flagged"] == {"费用分类待核": ["MU"], "三表冲突": ["MU"]}
+    mu_row = next(m for m in res["pool_members"] if m["symbol"] == "MU")
+    nvda_row = next(m for m in res["pool_members"] if m["symbol"] == "NVDA")
+    assert nvda_row["grade"] == "STRICT" and mu_row["grade"] == "FULL"
+    assert mu_row["quality"] == ["费用分类待核", "三表冲突"]
     assert res["unscored_pool"] and res["unscored_pool"][0]["symbol"] == "MU"
     assert "拆股" in res["unscored_pool"][0]["reason_label"]
+
+    # Pool source.code_version mismatch against momentum pool_binding.code_version -> fail closed
+    wrong_cv_pool = _sample_pool("2026-12-12", symbols=("NVDA", "MU"), code_version="deadbeef00000000")
+    res_cv = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=wrong_cv_pool,
+        momentum_data=mom,
+        ledger_data=curr_ledger,
+        prev_ledger_data=prev_ledger,
+        reconcile_data=reconcile,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_cv["available"] is False and "code_version" in res_cv["reason"]
 
     # Two-weeks-old prev_ledger (2026-11-28 instead of 2026-12-05) -> MUST be diff_available=False
     res_two_weeks_old = collect_prosperity_momentum_weekly(
@@ -744,10 +793,15 @@ def test_collect_crypto_weekly_payload_and_gate():
     from terminal.unified_weekly.collector import collect_crypto_weekly_payload, summarize_crypto_weekly
 
     raw = _sample_crypto_report("2026-12-14")
+    # Include underscore symbol to prove plain-text HTML label (no Telegram Markdown backslash escape)
+    raw["rvol"]["top20"].append(
+        {"rank": 3, "symbol": "1000_PEPEUSDT", "score": 80.0, "sigma": 1.2, "quote_volume": 1_000_000.0, "turnover_rank": 9}
+    )
     ok = collect_crypto_weekly_payload(raw, expected_cutoff="2026-12-14", strict_week_gate=True)
     assert ok["available"] is True and ok["gate_passed"] is True
     assert ok["as_of"] == "2026-12-14"
-    assert len(ok["rvol"]["top20"]) == 2
+    assert len(ok["rvol"]["top20"]) == 3
+    assert ok["rvol"]["top20"][2]["label"] == "1000_PEPE"
     assert ok["fisher"]["up_count"] == 12
     assert set(ok["trend"]["periods"].keys()) == {"30w", "14w", "7w"}
     summary = summarize_crypto_weekly(ok)
@@ -825,10 +879,24 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
         json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
     )
     (cache_dir / "prosperity_reconcile.json").write_text(
-        json.dumps({"NVDA": {"status": "verified"}, "MU": {"status": "mismatch"}}), encoding="utf-8"
+        json.dumps({
+            "NVDA": {"status": "unverified", "quality": []},
+            "MU": {"status": "mismatch", "quality": ["费用分类待核", "三表冲突"]},
+        }),
+        encoding="utf-8",
     )
     (cache_dir / "crowding_summary.json").write_text(json.dumps(summary), encoding="utf-8")
     (cache_dir / "crowding_series.json").write_text(json.dumps(series), encoding="utf-8")
+
+    # Trigger Tier-1 split on SOXX so macro strip renders human-readable split reason without dict repr
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("UPDATE daily_price SET open=25.0, high=25.0, low=25.0, close=25.0 WHERE symbol='SOXX' AND date='2026-12-09'")
+    conn.execute(
+        "INSERT INTO fmp_stock_splits(symbol, date, numerator, denominator, split_type, fetched_at) "
+        "VALUES ('SOXX', '2026-12-09', 10, 1, 'stock-split', '2026-12-12T00:00:00Z')"
+    )
+    conn.commit()
+    conn.close()
 
     payload = collect_us_weekly_payload(
         db_path=db_path,
@@ -836,17 +904,25 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
         now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
         strict_week_gate=True,
     )
+    from terminal.unified_weekly.collector import summarize_us_weekly
+    us_sum = summarize_us_weekly(payload)
+    assert us_sum["prosperity"]["reconcile_summary"]["quality_flagged"] == {"费用分类待核": ["MU"], "三表冲突": ["MU"]}
+    assert us_sum["prosperity"]["reconcile_summary"]["unverified_symbols"] == ["NVDA"]
 
     # Without ai_overlay -> no AI placeholder block
     html_no_ai = render_us_weekly_html(payload, ai_overlay=None)
     assert "#FAF9F6" in html_no_ai and "#1C1F24" in html_no_ai
     assert "http://" not in html_no_ai and "https://" not in html_no_ai
     assert "</script><!--bad-->" not in html_no_ai
+    assert "{&#x27;" not in html_no_ai and "{'" not in html_no_ai
     assert "交易量得分" in html_no_ai
     assert "波动分位" not in html_no_ai
     assert "高位四维综合分" in html_no_ai
     assert "4日高点" not in html_no_ai
     assert "暂无走势数据" in html_no_ai
+    assert "STRICT" in html_no_ai and "FULL" in html_no_ai
+    assert "费用分类待核" in html_no_ai and "三表冲突" in html_no_ai
+    assert "待核：NVDA" in html_no_ai
     assert 'id="m1-bubble-svg"' in html_no_ai
     assert 'id="m1-detail-panel"' in html_no_ai
     assert 'id="m3-basket-table"' in html_no_ai
@@ -873,7 +949,8 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
     payload_na = json.loads(json.dumps(payload))
     payload_na["module3_crowding"]["tier_counts"]["na"] = 2
     html_na = render_us_weekly_html(payload_na)
-    assert "未准入/待定" in html_na and "<strong>2</strong>" in html_na
+    assert "抱团样本不足" in html_na and "<strong>2</strong>" in html_na
+    assert "未准入/待定" not in html_na
 
 
 def test_render_crypto_weekly_html_visual_contract_and_escape():
@@ -894,6 +971,8 @@ def test_render_crypto_weekly_html_visual_contract_and_escape():
     assert 'id="crypto-trend-section"' in html_doc
     assert 'id="crypto-trend-search"' in html_doc
     assert "BTC 放量领跑" in html_doc
+    assert "距高点回撤" in html_doc and "最大回撤" not in html_doc
+    assert "fmtPct(r.drawdown_pct, 1, false)" in html_doc
 
     # Without ai_overlay -> no AI card
     html_plain = render_crypto_weekly_html(payload, ai_overlay=None)
@@ -1040,7 +1119,7 @@ def test_unified_weekly_cli_explicit_as_of_missing_week_exits_3(tmp_path, capsys
     conn.executescript(
         """
         CREATE TABLE daily_price (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL);
-        CREATE TABLE stock_splits (symbol TEXT, date TEXT, numerator REAL, denominator REAL);
+        CREATE TABLE fmp_stock_splits (symbol TEXT, date TEXT, numerator REAL, denominator REAL, split_type TEXT, fetched_at TEXT);
         CREATE TABLE theme_baskets (basket_id TEXT, label_zh TEXT, tier TEXT, parent_l1_id TEXT, sort_order INT, is_active INT);
         CREATE TABLE stock_themes (symbol TEXT, l2_id TEXT, in_us_basket_calc INT);
         CREATE TABLE stock_cross_themes (symbol TEXT, theme_id TEXT);

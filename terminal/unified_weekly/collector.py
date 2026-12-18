@@ -33,7 +33,6 @@ from backtest.theme_crowding.weekly import MAIN_20_IDS, _SIGNAL_LABELS
 from scripts.crypto_weekly_report import (
     format_amount as crypto_format_amount,
     resolve_cutoff as crypto_resolve_cutoff,
-    symbol_label as crypto_symbol_label,
 )
 from scripts.theme_crowding_weekly import NYSE_CLOSED_FRIDAYS, SHANGHAI, expected_week_end
 from src.data.prosperity_delivery import pool_diff
@@ -323,7 +322,10 @@ def _compute_symbol_weekly_stats(
         )
         if is_sp:
             split_suspect = True
-            split_reason = reason
+            if isinstance(reason, Mapping):
+                split_reason = f"{reason.get('date') or ''} {reason.get('reason') or ''}".strip() or "周内疑似未复权拆股"
+            else:
+                split_reason = str(reason) if reason else "周内疑似未复权拆股"
             break
 
     prev_bar = bars_by_date.get(prev_week_end) if prev_week_end else None
@@ -761,11 +763,13 @@ def collect_prosperity_momentum_weekly(
 
     binding_ok = True
     binding_error: str | None = None
+    pool_cv = (pool_data.get("source") or {}).get("code_version")
     try:
         check_pool_binding(
             dict(momentum_data),
             as_of=mom_as_of or expected_saturday,
             pool_symbols=sorted(curr_member_set),
+            code_version=str(pool_cv) if pool_cv else None,
         )
     except ValueError as exc:
         binding_ok = False
@@ -912,12 +916,20 @@ def collect_prosperity_momentum_weekly(
     unverified_cnt = 0
     mismatch_syms: list[str] = []
     unverified_syms: list[str] = []
+    quality_syms: list[str] = []
+    quality_flagged: dict[str, list[str]] = {}
 
     for idx_m, m in enumerate(pool_members_raw, 1):
         sym = str(m["symbol"])
         fam = m.get("family_scores") or {}
         rec = rec_map.get(sym) if reconcile_available else None
         sec_status = str(rec.get("status")) if rec and rec.get("status") else None
+        raw_q = rec.get("quality") if isinstance(rec, Mapping) else None
+        quality_tags = (
+            [str(t) for t in raw_q if t]
+            if isinstance(raw_q, list)
+            else ([str(raw_q)] if isinstance(raw_q, str) and raw_q else [])
+        )
         if sec_status == "verified":
             verified_cnt += 1
         elif sec_status == "mismatch":
@@ -925,12 +937,16 @@ def collect_prosperity_momentum_weekly(
         elif sec_status == "unverified":
             unverified_cnt += 1
             unverified_syms.append(sym)
+        if quality_tags:
+            quality_syms.append(sym)
+            for tag in quality_tags:
+                quality_flagged.setdefault(tag, []).append(sym)
 
         enriched_pool.append({
             "pool_rank": int(m.get("rank") or idx_m),
             "symbol": sym,
             "grade": m.get("grade"),
-            "quality": m.get("quality") or m.get("grade"),
+            "quality": quality_tags,
             "score": round(float(m["score"]), 1) if m.get("score") is not None else None,
             "expectation_score": round(float(fam["expectation"]), 1) if fam.get("expectation") is not None else None,
             "is_new": sym in added_set,
@@ -1013,6 +1029,9 @@ def collect_prosperity_momentum_weekly(
             "mismatch_count": len(mismatch_syms),
             "mismatch_symbols": mismatch_syms,
             "unverified_symbols": unverified_syms,
+            "quality_count": len(quality_syms),
+            "quality_symbols": quality_syms,
+            "quality_flagged": quality_flagged,
         },
         "pool_count": len(enriched_pool),
         "pool_members": enriched_pool,
@@ -1326,7 +1345,7 @@ def collect_crypto_weekly_payload(
         top20.append({
             "rank": row.get("rank"),
             "symbol": sym,
-            "label": crypto_symbol_label(sym),
+            "label": sym.removesuffix("USDT"),
             "score": round(float(row["score"]), 2) if row.get("score") is not None else None,
             "sigma": round(float(row["sigma"]), 2) if row.get("sigma") is not None else None,
             "quote_volume": float(qv) if qv is not None else None,
@@ -1353,7 +1372,7 @@ def collect_crypto_weekly_payload(
             ranked_rows.append({
                 "rank": row.get("rank"),
                 "symbol": sym,
-                "label": crypto_symbol_label(sym),
+                "label": sym.removesuffix("USDT"),
                 "score": round(float(row["score"]), 1) if row.get("score") is not None else None,
                 "return_pct": round(float(row["return"]) * 100.0, 1) if row.get("return") is not None else None,
                 "er": round(float(row["er"]), 3) if row.get("er") is not None else None,
@@ -1401,10 +1420,10 @@ def collect_crypto_weekly_payload(
             "unknown_count": fisher_raw.get("unknown_count", 0),
             "up_count": up_cnt,
             "up_rate": round(float(fisher_raw["up_rate"]), 1) if fisher_raw.get("up_rate") is not None else 0.0,
-            "up_crossings": [{"symbol": s, "label": crypto_symbol_label(s)} for s in up_list],
+            "up_crossings": [{"symbol": s, "label": s.removesuffix("USDT")} for s in up_list],
             "down_count": down_cnt,
             "down_rate": round(float(fisher_raw["down_rate"]), 1) if fisher_raw.get("down_rate") is not None else 0.0,
-            "down_crossings": [{"symbol": s, "label": crypto_symbol_label(s)} for s in down_list],
+            "down_crossings": [{"symbol": s, "label": s.removesuffix("USDT")} for s in down_list],
             "no_cross_count": max(0, valid_f - up_cnt - down_cnt),
         },
         "trend": {"periods": periods_out},

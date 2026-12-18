@@ -213,7 +213,7 @@ def _render_trend_section() -> str:
           <th>窗口涨幅</th>
           <th>ER</th>
           <th>R²</th>
-          <th>最大回撤</th>
+          <th>距高点回撤</th>
           <th>窗口日均额</th>
         </tr>
       </thead>
@@ -339,9 +339,10 @@ _CRYPTO_JS = r"""
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
-  function fmtPct(v, d) {
+  function fmtPct(v, d, signed) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
-    return (v > 0 ? "+" : "") + Number(v).toFixed(d === undefined ? 1 : d) + "%";
+    const prefix = (signed !== false && v > 0) ? "+" : "";
+    return prefix + Number(v).toFixed(d === undefined ? 1 : d) + "%";
   }
   function fmtNum(v, d) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -376,7 +377,7 @@ _CRYPTO_JS = r"""
         '<td class="num ' + (r.return_pct > 0 ? "pos" : (r.return_pct < 0 ? "neg" : "muted")) + '">' + fmtPct(r.return_pct, 1) + "</td>" +
         '<td class="num">' + fmtNum(r.er, 3) + "</td>" +
         '<td class="num">' + fmtNum(r.r_squared, 3) + "</td>" +
-        '<td class="num">' + fmtPct(r.drawdown_pct, 1) + "</td>" +
+        '<td class="num">' + fmtPct(r.drawdown_pct, 1, false) + "</td>" +
         '<td class="num">' + esc(r.quote_volume_fmt || "—") + "</td></tr>";
     }).join("");
   }
