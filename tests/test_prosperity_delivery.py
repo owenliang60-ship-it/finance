@@ -1179,3 +1179,113 @@ def test_review_write_failure_keeps_sec_mismatch_in_web_and_message(env, monkeyp
     path = Path(cmd[cmd.index("--reconcile") + 1])
     assert json.loads(path.read_text())[symbol]["status"] == "mismatch"
     assert f"SEC偏差 · {symbol}" in send.msgs[0]
+
+
+def test_skip_text_sends_web_and_health_baseline_only_and_is_idempotent(env):
+    run, send = FakeRun(), FakeSend()
+    out = deliver(env, run, send, skip_text=True)
+    assert out.status == 'delivered'
+    assert out.sent == ('web', 'health_baseline')
+    assert run.scripts() == ['prosperity_web.py', 'momentum_board.py']
+    assert len(send.docs) == 1 and send.docs[0][0] == 'prosperity-web-20261003.html'
+    assert len(send.msgs) == 1 and '体检报告基线' in send.msgs[0]
+    assert (env['dir'] / 'out' / WEEK / f'reconcile-{WEEK}.json').is_file()
+    assert (env['dir'] / 'out' / WEEK / 'momentum-20261003.json').is_file()
+    ledger = d.read_ledger(env['dir'], WEEK)
+    assert ledger['pool_members'] == env['members']
+    assert ledger['items']['pool_text']['skipped'] is True
+    assert ledger['items']['pool_text']['code_version'] == VERSION
+    for key in M16:
+        assert ledger['items'][key]['skipped'] is True
+        assert ledger['items'][key]['code_version'] == VERSION
+        assert ledger['items'][key]['scoring'] == d.MOMENTUM_SCORING
+    rerun = deliver(env, FakeRun(), FakeSend(), skip_text=True)
+    assert rerun.status == 'already_delivered' and rerun.sent == ()
+
+
+def test_skip_text_still_sends_quarterly_health_report_without_texts(env):
+    seed_previous(env, freeze_as_of='2026-06-30', members=env['members'][:1])
+    run, send = FakeRun(), FakeSend()
+    out = deliver(env, run, send, skip_text=True)
+    assert out.status == 'delivered'
+    assert out.sent == ('web', 'health')
+    assert [doc[0] for doc in send.docs] == [
+        'prosperity-web-20261003.html',
+        f'prosperity-health-{POOL_SCHEME_ID}-20261003.html',
+    ]
+    assert send.msgs == []
+    assert d.read_ledger(env['dir'], WEEK)['pool_members'] == env['members']
+
+
+def test_skip_text_still_enforces_pool_binding_and_pool_mismatch_validation(env):
+    class WrongPoolBinding(FakeRun):
+        def __call__(self, cmd, **kw):
+            done = super().__call__(cmd, **kw)
+            if cmd[1].endswith('momentum_board.py'):
+                payload = _env_payload(as_of=WEEK, pool_symbols=['S0000'])
+                Path(cmd[cmd.index('--out') + 1]).write_text(json.dumps(payload), encoding='utf-8')
+            return done
+
+    send = FakeSend()
+    out = deliver(env, WrongPoolBinding(), send, skip_text=True)
+    assert out.status == 'failed' and 'pool_binding' in out.error
+    assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
+    assert len(send.msgs) == 1 and '体检报告基线' in send.msgs[0]
+
+
+def test_skip_text_wrong_f1_pool_still_fails_combo_and_pops_pool_members(env):
+    bad_pool = json.loads(env['pool'].read_text(encoding='utf-8'))
+    bad_pool['criteria']['scheme_id'] = 'F1'
+    env['pool'].write_text(json.dumps(bad_pool), encoding='utf-8')
+    d.write_ledger(env['dir'], {'as_of': WEEK, 'items': {}, 'pool_members': ['OLD']})
+
+    send = FakeSend()
+    out = deliver(env, FakeRun(), send, skip_text=True)
+    assert out.status == 'failed' and 'prosperity_pool_criteria_mismatch' in out.error
+    assert 'combo_text' not in out.sent and 'combo_degraded' not in out.sent
+    ledger = d.read_ledger(env['dir'], WEEK)
+    assert 'pool_members' not in ledger
+    assert ledger['items']['pool_text']['skipped'] is True
+    assert ledger['items']['momentum_text']['skipped'] is True
+    assert 'combo_text' not in ledger['items']
+    assert len(send.msgs) == 1 and '体检报告基线' in send.msgs[0]
+
+
+def test_skip_text_unavailable_pool_still_fails_combo_without_sending(env):
+    env['pool'].write_text('not-json', encoding='utf-8')
+    send = FakeSend()
+    out = deliver(env, FakeRun(), send, skip_text=True)
+    assert out.status == 'failed' and 'pool_unavailable' in out.error
+    assert 'combo_degraded' not in out.sent
+    assert 'combo_text' not in d.read_ledger(env['dir'], WEEK)['items']
+    assert len(send.msgs) == 1 and '体检报告基线' in send.msgs[0]
+
+
+def test_prosperity_weekly_cli_skip_text_passthrough(tmp_path, monkeypatch):
+    from scripts import prosperity_weekly as cli
+    from src.data import prosperity_delivery as delivery_mod
+
+    captured = []
+
+    def fake_deliver(**kwargs):
+        captured.append(kwargs)
+        return delivery_mod.DeliveryOutcome('delivered', ('web',))
+
+    monkeypatch.setattr(delivery_mod, 'deliver_week', fake_deliver)
+    now_sat = datetime(2026, 10, 24, 1, 0, tzinfo=timezone.utc)
+    common = [
+        '--live',
+        '--db', str(tmp_path / 'r.db'),
+        '--market-db', str(tmp_path / 'm.db'),
+        '--pool-path', str(tmp_path / 'pool.json'),
+        '--delivery-dir', str(tmp_path / 'd'),
+    ]
+    args_default = cli.parse_args(common, lambda: now_sat)
+    assert args_default.skip_text is False
+    cli._deliver(args_default, lambda: now_sat)
+    assert captured[-1]['skip_text'] is False
+
+    args_skip = cli.parse_args([*common, '--skip-text'], lambda: now_sat)
+    assert args_skip.skip_text is True
+    cli._deliver(args_skip, lambda: now_sat)
+    assert captured[-1]['skip_text'] is True

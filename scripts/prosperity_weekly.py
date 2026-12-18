@@ -60,6 +60,8 @@ def parse_args(argv, now):
     p.add_argument('--chain-start', help='explicitly start the momentum chain this Saturday')
     p.add_argument('--refresh-held-splits', action='store_true',
                    help='refresh split histories for held and suspect symbols before live momentum generation')
+    p.add_argument('--skip-text', action='store_true',
+                   help='skip Telegram text messages (pool/momentum/combo) while keeping web, health, artifacts, and ledger')
     args = p.parse_args(argv)
     current = this_saturday(now())
     if args.chain_start is not None and (
@@ -177,7 +179,7 @@ def _deliver(args, now) -> dict:
         result = deliver_week(as_of=this_saturday(now()).isoformat(), code_version=code_version(),
                               db=args.db, market_db=args.market_db, pool_path=args.pool_path,
                               delivery_dir=args.delivery_dir, now=now, chain_start=args.chain_start,
-                              refresh_splits=args.refresh_held_splits)
+                              refresh_splits=args.refresh_held_splits, skip_text=args.skip_text)
         return asdict(result)
     except Exception as exc:
         return {'status': 'failed', 'sent': [], 'error': f'{type(exc).__name__}: {exc}', 'baseline': None}

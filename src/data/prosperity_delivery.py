@@ -492,7 +492,8 @@ def _reconcile_week(out, as_of, market_db, by_rank, stocks):
 def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, pool_path: Path,
                  delivery_dir: Path, now: Callable[[], datetime],
                  send_document=None, send_message=None, run=subprocess.run,
-                 chain_start: Optional[str] = None, refresh_splits: bool = False) -> DeliveryOutcome:
+                 chain_start: Optional[str] = None, refresh_splits: bool = False,
+                 skip_text: bool = False) -> DeliveryOutcome:
     """Send this week's web page, pool changes, (when a newer freeze exists) the F2 health report,
     the M16 momentum board and the prosperity-momentum picks.
 
@@ -598,15 +599,19 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                 else:
                     text = pool_text(as_of=as_of, previous_as_of=None, added=[], removed=[], members=0,
                                      reason=pool_reason)
-                if not send_message(text, channel='group'):
-                    raise RuntimeError('send_message returned False')
-                items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version}
+                if skip_text:
+                    items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version, 'skipped': True}
+                else:
+                    if not send_message(text, channel='group'):
+                        raise RuntimeError('send_message returned False')
+                    items['pool_text'] = {'sent_at': _stamp(now), 'code_version': code_version}
                 if members is not None:
                     ledger['pool_members'] = members
                 else:
                     ledger.pop('pool_members', None)
                 write_ledger(delivery_dir, ledger)
-                sent.append('pool_text')
+                if not skip_text:
+                    sent.append('pool_text')
             except Exception as exc:
                 fail('pool_text', exc)
 
@@ -685,12 +690,18 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     trusted = None
             if payload is not None and not _sent(items, 'momentum_text', code_version):
                 try:
-                    if not send_message(momentum_text(payload, trusted), channel='group'):
-                        raise RuntimeError('send_message returned False')
-                    items['momentum_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
-                                              'scoring': MOMENTUM_SCORING}
-                    write_ledger(delivery_dir, ledger)
-                    sent.append('momentum_text')
+                    mom_msg = momentum_text(payload, trusted)
+                    if skip_text:
+                        items['momentum_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
+                                                  'scoring': MOMENTUM_SCORING, 'skipped': True}
+                        write_ledger(delivery_dir, ledger)
+                    else:
+                        if not send_message(mom_msg, channel='group'):
+                            raise RuntimeError('send_message returned False')
+                        items['momentum_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
+                                                  'scoring': MOMENTUM_SCORING}
+                        write_ledger(delivery_dir, ledger)
+                        sent.append('momentum_text')
                 except Exception as exc:
                     fail('momentum_text', exc)
             if payload is not None and not _sent(items, 'combo_text', code_version):
@@ -698,16 +709,23 @@ def deliver_week(*, as_of: str, code_version: str, db: Path, market_db: Path, po
                     if members is None and pool_reason in _POOL_MISMATCH_REASONS:
                         raise ValueError(pool_reason)
                     combo_pool = sorted(members) if members is not None else None
-                    if not send_message(combo_text(payload, combo_pool, pool_reason,
-                                                   code_version=code_version), channel='group'):
-                        raise RuntimeError('send_message returned False')
+                    combo_msg = combo_text(payload, combo_pool, pool_reason, code_version=code_version)
+                    if not skip_text:
+                        if not send_message(combo_msg, channel='group'):
+                            raise RuntimeError('send_message returned False')
                     if combo_pool is None:
-                        sent.append('combo_degraded')
+                        if not skip_text:
+                            sent.append('combo_degraded')
                         raise ValueError(f'pool_unavailable: {pool_reason}')
-                    items['combo_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
-                                           'scoring': MOMENTUM_SCORING}
-                    write_ledger(delivery_dir, ledger)
-                    sent.append('combo_text')
+                    if skip_text:
+                        items['combo_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
+                                               'scoring': MOMENTUM_SCORING, 'skipped': True}
+                        write_ledger(delivery_dir, ledger)
+                    else:
+                        items['combo_text'] = {'sent_at': _stamp(now), 'code_version': code_version,
+                                               'scoring': MOMENTUM_SCORING}
+                        write_ledger(delivery_dir, ledger)
+                        sent.append('combo_text')
                 except Exception as exc:
                     fail('combo_text', exc)
     except Exception as exc:
