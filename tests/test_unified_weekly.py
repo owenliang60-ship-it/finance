@@ -747,3 +747,99 @@ def test_collect_us_weekly_payload_end_to_end_and_gate_errors(tmp_path):
     )
     assert bad_payload["gate_passed"] is False
     assert any("拥挤度" in e for e in bad_payload["gate_errors"])
+
+
+# ── Task 4: Renderer Tests (US + Crypto) ────────────────────────────────────
+
+
+def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_path):
+    from terminal.unified_weekly.collector import collect_us_weekly_payload
+    from terminal.unified_weekly.us_renderer import render_us_weekly_html
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    pool = _sample_pool("2026-12-12")
+    mom = _sample_momentum("2026-12-12", "2026-12-11", cut=0, unavailable={"MU": "split_suspect"})
+    summary = _sample_crowding_summary("2026-12-11")
+    # Inject XSS payload into basket name to prove safe script JSON & HTML escaping
+    summary["baskets"]["l1_semiconductor"]["name"] = "半导体</script><!--bad-->"
+    series = _sample_crowding_series("2026-12-11")
+    series["baskets"]["l1_semiconductor"]["name"] = "半导体</script><!--bad-->"
+
+    (cache_dir / "prosperity_pool.json").write_text(json.dumps(pool), encoding="utf-8")
+    (cache_dir / "prosperity_momentum.json").write_text(json.dumps(mom), encoding="utf-8")
+    (cache_dir / "prosperity_prev_ledger.json").write_text(
+        json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
+    )
+    (cache_dir / "prosperity_reconcile.json").write_text(
+        json.dumps({"NVDA": {"status": "verified"}, "MU": {"status": "mismatch"}}), encoding="utf-8"
+    )
+    (cache_dir / "crowding_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (cache_dir / "crowding_series.json").write_text(json.dumps(series), encoding="utf-8")
+
+    payload = collect_us_weekly_payload(
+        db_path=db_path,
+        cache_dir=cache_dir,
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+        strict_week_gate=True,
+    )
+
+    # Without ai_overlay -> no AI placeholder block
+    html_no_ai = render_us_weekly_html(payload, ai_overlay=None)
+    assert "#FAF9F6" in html_no_ai and "#1C1F24" in html_no_ai
+    assert "http://" not in html_no_ai and "https://" not in html_no_ai
+    assert "</script><!--bad-->" not in html_no_ai
+    assert "交易量得分" in html_no_ai
+    assert "波动分位" not in html_no_ai
+    assert 'id="m1-bubble-svg"' in html_no_ai
+    assert 'id="m1-detail-panel"' in html_no_ai
+    assert 'id="m3-basket-table"' in html_no_ai
+    assert 'id="m3-chart-svg"' in html_no_ai
+    assert 'id="ai-weekly-card"' not in html_no_ai
+    assert "拆股隔离" in html_no_ai
+
+    # With ai_overlay -> renders AI review card
+    html_ai = render_us_weekly_html(
+        payload,
+        ai_overlay={"headline": "本周半导体领涨", "bullets": ["算力链周度放量上行", "注意过热红灯"]},
+    )
+    assert 'id="ai-weekly-card"' in html_ai
+    assert "本周半导体领涨" in html_ai
+
+    # Degraded mode (missing module2 & module3) renders gracefully without crashing
+    payload_deg = dict(payload)
+    payload_deg["module2_prosperity"] = {"available": False, "reason": "缺少景气缓存"}
+    payload_deg["module3_crowding"] = {"available": False, "reason": "缺少拥挤度缓存"}
+    html_deg = render_us_weekly_html(payload_deg)
+    assert "缺少景气缓存" in html_deg and "缺少拥挤度缓存" in html_deg
+
+
+def test_render_crypto_weekly_html_visual_contract_and_escape():
+    from terminal.unified_weekly.collector import collect_crypto_weekly_payload
+    from terminal.unified_weekly.crypto_renderer import render_crypto_weekly_html
+
+    raw = _sample_crypto_report("2026-12-14")
+    raw["pool_method"] = "说明</script><!--xss-->"
+    payload = collect_crypto_weekly_payload(raw, expected_cutoff="2026-12-14", strict_week_gate=True)
+
+    html_doc = render_crypto_weekly_html(payload, ai_overlay={"headline": "BTC 放量领跑", "bullets": ["上穿多于下穿"]})
+    assert "#FAF9F6" in html_doc and "#1C1F24" in html_doc
+    assert "http://" not in html_doc and "https://" not in html_doc
+    assert "</script><!--xss-->" not in html_doc
+    assert 'id="ai-weekly-card"' in html_doc
+    assert 'id="crypto-rvol-section"' in html_doc
+    assert 'id="crypto-fisher-section"' in html_doc
+    assert 'id="crypto-trend-section"' in html_doc
+    assert 'id="crypto-trend-search"' in html_doc
+    assert "BTC 放量领跑" in html_doc
+
+    # Without ai_overlay -> no AI card
+    html_plain = render_crypto_weekly_html(payload, ai_overlay=None)
+    assert 'id="ai-weekly-card"' not in html_plain
+
+    # Unavailable payload degrades cleanly
+    bad = collect_crypto_weekly_payload(None, expected_cutoff="2026-12-14", strict_week_gate=True)
+    html_bad = render_crypto_weekly_html(bad)
+    assert "缺少 Crypto 周报 JSON 缓存" in html_bad
