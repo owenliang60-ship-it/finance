@@ -311,3 +311,84 @@ def test_partial_week_and_official_week_same_as_of_are_fully_isolated(weekly_run
     assert [call[0] for call in senders.mock_calls] == ["document", "message"]
     assert compute.call_count == 2
     assert cli._previous_summary(delivery / "out", "2026-12-31")["as_of"] == "2026-12-24"
+
+
+def test_build_series_2y_payload_slices_columns_and_preserves_metadata():
+    from backtest.theme_crowding.weekly import build_series_2y_payload
+
+    rows = [
+        {"d": f"2026-12-0{i}", "c": float(i), "s_como": None if i == 3 else float(i) + 0.5,
+         "nav_full": 100.0 + i, "st": "NORMAL"}
+        for i in range(1, 6)
+    ]
+    # Remove optional keys on one row to verify None padding and equal length with d
+    rows[4].pop("s_como")
+    payload = {
+        "version": "weekly_v1",
+        "as_of": "2026-12-05",
+        "generated_at": "2026-12-06T00:00:00Z",
+        "partitions": [{"id": "MAIN_20", "codes": ["B1"]}],
+        "admission": {"B1": {"status": "ADMITTED"}},
+        "weekly": {"week_days": ["2026-12-05"], "members": {"B1": {"n": 12, "symbols": ["A"]}}},
+        "baskets": {
+            "B1": {
+                "name": "测试桶",
+                "kind": "main20",
+                "latest": {"date": "2026-12-05", "crowding": 5.0},
+                "constituents_top": [{"symbol": "A", "rebalance_weight_pct": 12.0}],
+                "series": rows,
+            }
+        },
+    }
+    compact = build_series_2y_payload(payload, max_days=3)
+    assert compact["version"] == "series_2y_v1"
+    assert compact["as_of"] == "2026-12-05"
+    assert compact["generated_at"] == "2026-12-06T00:00:00Z"
+    assert compact["max_days"] == 3
+    assert compact["partitions"] == payload["partitions"]
+    assert compact["admission"] == payload["admission"]
+    assert compact["weekly"] == payload["weekly"]
+    b = compact["baskets"]["B1"]
+    assert b["id"] == "B1" and b["name"] == "测试桶" and b["kind"] == "main20"
+    assert b["n_members"] == 12 and b["constituents_total_count"] == 12
+    assert b["latest"] == payload["baskets"]["B1"]["latest"]
+    assert b["constituents_top"] == payload["baskets"]["B1"]["constituents_top"]
+    s = b["series"]
+    assert s["d"] == ["2026-12-03", "2026-12-04", "2026-12-05"]
+    assert s["c"] == [3.0, 4.0, 5.0]
+    assert s["s_como"] == [None, 4.5, None]
+    assert s["nav_full"] == [103.0, 104.0, 105.0]
+    assert s["st"] == ["NORMAL", "NORMAL", "NORMAL"]
+
+
+def test_archive_only_writes_three_files_respects_gate_and_reuses_legacy_archive(weekly_run):
+    run, compute, senders, get_day, delivery, html = weekly_run
+    # Mutual exclusion with --dry-run and --force
+    assert run("--archive-only", "--dry-run") == 4
+    assert run("--archive-only", "--force") == 4
+
+    # Partial week still blocked by week gate
+    get_day.return_value = "2026-12-10"
+    assert run("--archive-only", now=SATURDAY) == 3
+    compute.assert_not_called()
+
+    # Valid week writes HTML + summary.json + series_2y.json into official out/<as_of>/ without ledger or Telegram
+    get_day.return_value = AS_OF
+    assert run("--archive-only", now=SATURDAY) == 0
+    archive = delivery / "out" / AS_OF
+    assert html.is_file()
+    assert (archive / "summary.json").is_file()
+    series_path = archive / "series_2y.json"
+    assert series_path.is_file()
+    series_data = json.loads(series_path.read_text(encoding="utf-8"))
+    assert series_data["version"] == "series_2y_v1" and series_data["as_of"] == AS_OF
+    assert not (delivery / "ledger").exists()
+    assert senders.mock_calls == []
+
+    # Legacy 2-file archive (without series_2y.json) is still considered complete and returns 0 without recomputing
+    series_path.unlink()
+    assert cli._complete_archive(archive) is True
+    compute.side_effect = AssertionError("legacy 2-file archive must be reused without error")
+    assert run("--archive-only", now=SATURDAY) == 0
+    assert senders.mock_calls == []
+    assert not (delivery / "ledger").exists()

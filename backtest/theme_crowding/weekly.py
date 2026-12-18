@@ -345,6 +345,74 @@ def build_weekly_payload(db_path: Path, prev_summary_loader=None) -> Tuple[dict,
     return payload, summary
 
 
+def build_series_2y_payload(payload: dict, *, max_days: int = 504) -> dict:
+    """Extract a compact 2-year columnar series payload from build_weekly_payload output."""
+    limit = max(0, int(max_days))
+    weekly = payload.get("weekly") or {}
+    members_meta = weekly.get("members") or {}
+    compact_baskets: dict[str, dict] = {}
+    for code, basket in (payload.get("baskets") or {}).items():
+        raw_series = basket.get("series")
+        if isinstance(raw_series, dict):
+            d_col = list(raw_series.get("d") or [])
+            d_slice = d_col[-limit:] if limit > 0 else []
+            n = len(d_slice)
+            series_out: dict[str, list] = {"d": d_slice}
+            for col in ("c", "s_como", "nav_full", "st"):
+                vals = raw_series.get(col)
+                if isinstance(vals, list):
+                    sliced = vals[-limit:] if limit > 0 else []
+                    if len(sliced) < n:
+                        sliced = [None] * (n - len(sliced)) + sliced
+                    elif len(sliced) > n:
+                        sliced = sliced[-n:]
+                    series_out[col] = sliced
+                else:
+                    series_out[col] = [None] * n
+        else:
+            rows = list(raw_series or [])
+            tail = rows[-limit:] if limit > 0 else []
+            series_out = {
+                col: [row.get(col) if isinstance(row, dict) else None for row in tail]
+                for col in ("d", "c", "s_como", "nav_full", "st")
+            }
+
+        constituents_top = list(basket.get("constituents_top") or [])
+        n_members = basket.get("n_members")
+        if n_members is None:
+            m_info = members_meta.get(code)
+            if isinstance(m_info, dict) and m_info.get("n") is not None:
+                n_members = m_info["n"]
+            else:
+                latest = basket.get("latest") or {}
+                n_members = latest.get("n_active")
+        total_count = basket.get("constituents_total_count")
+        if total_count is None:
+            total_count = n_members if n_members is not None else len(constituents_top)
+
+        compact_baskets[code] = {
+            "id": basket.get("id", code),
+            "name": basket.get("name"),
+            "kind": basket.get("kind"),
+            "n_members": n_members,
+            "latest": basket.get("latest") or {},
+            "constituents_top": constituents_top,
+            "constituents_total_count": total_count,
+            "series": series_out,
+        }
+
+    return {
+        "version": "series_2y_v1",
+        "as_of": payload.get("as_of"),
+        "generated_at": payload.get("generated_at"),
+        "max_days": limit,
+        "partitions": payload.get("partitions") or [],
+        "admission": payload.get("admission") or {},
+        "weekly": weekly,
+        "baskets": compact_baskets,
+    }
+
+
 def render_weekly_message(summary: dict, max_len: int = 3500) -> str:
     lines = [f'*主题拥挤度周报 {md_escape(summary["as_of"])}*']
     counts = summary["counts"]

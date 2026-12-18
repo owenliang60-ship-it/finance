@@ -1094,3 +1094,28 @@ def test_weekly_trend_messages_show_new_weights_and_window_turnover():
     assert weekly.format_amount(1.5e6) == '1.50M'
     assert weekly.format_amount(2.5e9) == '2.50B'
     json.dumps(report, ensure_ascii=False, allow_nan=False)
+
+
+@pytest.mark.parametrize('env_val,expect_send', [
+    ('1', False),
+    ('true', False),
+    ('YES', False),
+    ('0', True),
+    ('', True),
+])
+def test_run_crypto_weekly_no_telegram_env_switch(monkeypatch, tmp_path, env_val, expect_send):
+    report = build_report(fixture_market(), CUTOFF, top_n=3)
+    sent = []
+    monkeypatch.setattr(weekly, 'build_report', lambda market, cutoff, top_n=100: report)
+    if env_val:
+        monkeypatch.setenv('CRYPTO_WEEKLY_NO_TELEGRAM', env_val)
+    else:
+        monkeypatch.delenv('CRYPTO_WEEKLY_NO_TELEGRAM', raising=False)
+    scanner = SimpleNamespace(send_telegram_alert=lambda text: (sent.append(text), True)[1])
+    weekly.run(tmp_path, tmp_path, dry_run=False, now=CUTOFF, scanner=scanner)
+    assert list(tmp_path.glob('crypto_weekly_2026-09-21.json'))
+    assert len(list(tmp_path.glob('crypto_weekly_*.md'))) == 5
+    if expect_send:
+        assert len(sent) == 5
+    else:
+        assert sent == []

@@ -20,7 +20,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backtest.theme_crowding.dashboard import render_dashboard_html  # noqa: E402
 from backtest.theme_crowding.engine import _connect_readonly_sqlite  # noqa: E402
-from backtest.theme_crowding.weekly import WeeklyGateError, build_weekly_payload, render_weekly_message  # noqa: E402
+from backtest.theme_crowding.weekly import (  # noqa: E402
+    WeeklyGateError,
+    build_series_2y_payload,
+    build_weekly_payload,
+    render_weekly_message,
+)
 from src.data.prosperity_delivery import (  # noqa: E402
     UPLOAD_TIMEOUT_SECONDS,
     WEB_SEND_LIMIT_BYTES,
@@ -94,11 +99,17 @@ def _write_archive(archive: Path, payload: dict, summary: dict) -> None:
     html = render_dashboard_html(payload).encode("utf-8")
     _checked_html(_html_path(archive), len(html))
     summary_json = json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    series_2y = build_series_2y_payload(payload)
+    series_json = json.dumps(series_2y, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".weekly-", dir=archive.parent) as staging:
         pending = Path(staging) / archive.name
         pending.mkdir()
-        for path, data in ((_html_path(pending), html), (pending / "summary.json", summary_json)):
+        for path, data in (
+            (_html_path(pending), html),
+            (pending / "summary.json", summary_json),
+            (pending / "series_2y.json", series_json),
+        ):
             with path.open("wb") as handle:
                 handle.write(data)
                 handle.flush()
@@ -152,6 +163,7 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="archive a preview without delivering or writing a ledger")
     mode.add_argument("--force", action="store_true", help="resend both items from the existing published archive")
+    mode.add_argument("--archive-only", action="store_true", help="write official archive without delivering or writing a ledger")
     parser.add_argument("--allow-partial-week", action="store_true", help="override the complete-week delivery gate")
     try:
         args = parser.parse_args(argv)
@@ -180,7 +192,7 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
 
         is_partial = (not match) and (not args.dry_run)
         ledger_root = (delivery / "partial") if is_partial else delivery
-        if not args.dry_run:
+        if not args.dry_run and not args.archive_only:
             ledger = read_ledger(ledger_root, as_of)
             if not args.force and {"document", "message"} <= ledger["items"].keys():
                 print(f"Weekly report already delivered: {as_of}")
@@ -211,7 +223,7 @@ def run(argv=None, *, now=None, compute=build_weekly_payload, send_document=None
             _write_archive(archive, payload, summary)
 
         print(f"Weekly archive: {html} ({html.stat().st_size:,} bytes)")
-        if args.dry_run:
+        if args.dry_run or args.archive_only:
             return 0
         return _deliver(
             ledger_root, ledger, html, summary, send_document=send_document, send_message=send_message, force=args.force,

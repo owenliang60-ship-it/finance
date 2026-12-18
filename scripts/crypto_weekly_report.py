@@ -46,6 +46,7 @@ import argparse
 from collections import Counter
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -763,7 +764,8 @@ def run(scanner_dir, output_dir, dry_run=False, as_of=None, now=None, scanner=No
         atomic_text(output_dir / f"crypto_weekly_{report['week_end']}_{index}.md", text + '\n')
     for text in chunks:
         print(text, flush=True)
-    if not dry_run:
+    no_telegram = os.environ.get('CRYPTO_WEEKLY_NO_TELEGRAM', '').strip().lower() in ('1', 'true', 'yes')
+    if not dry_run and not no_telegram:
         for text in chunks:
             if not scanner.send_telegram_alert(text):
                 raise RuntimeError('周报发送失败')
