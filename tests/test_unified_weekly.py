@@ -923,8 +923,31 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
     assert "STRICT" in html_no_ai and "FULL" in html_no_ai
     assert "费用分类待核" in html_no_ai and "三表冲突" in html_no_ai
     assert "待核：NVDA" in html_no_ai
-    assert 'id="m1-bubble-svg"' in html_no_ai
-    assert 'id="m1-detail-panel"' in html_no_ai
+    for token in (
+        'id="btn-view-bubble"',
+        'id="btn-view-matrix"',
+        'id="btn-l2"',
+        'id="btn-cross"',
+        'id="btn-eq"',
+        'id="btn-dv"',
+        'id="btn-spy"',
+        'id="chk-crowd"',
+        'id="search-box"',
+        'id="matrix-wrap"',
+        'class="quad-pane"',
+        'id="bucket-detail"',
+        'id="hover-tip"',
+        'id="svg-l2-desk"',
+        'id="svg-l2-mob"',
+        'id="svg-cross-desk"',
+        'id="svg-cross-mob"',
+        "function setView(",
+        "function setTier(",
+        "function setColorMode(",
+        "function applyFilter(",
+        "function selectBucket(",
+    ):
+        assert token in html_no_ai, f"Missing expected Module 1 parity token: {token}"
     assert 'id="m3-basket-table"' in html_no_ai
     assert 'id="m3-chart-svg"' in html_no_ai
     assert 'id="ai-weekly-card"' not in html_no_ai
@@ -951,6 +974,176 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
     html_na = render_us_weekly_html(payload_na)
     assert "抱团样本不足" in html_na and "<strong>2</strong>" in html_na
     assert "未准入/待定" not in html_na
+
+
+def test_us_weekly_compact_encoding_lossless_shared_dates_custom_axis_and_unknown_states():
+    import re
+    from terminal.unified_weekly.us_renderer import render_us_weekly_html
+
+    shared_d = ["2026-12-09", "2026-12-10", "2026-12-11"]
+    custom_d = ["2026-12-10", "2026-12-11"]
+    payload = {
+        "kind": "us",
+        "as_of": "2026-12-11",
+        "gate_passed": True,
+        "week": {"prev_week_end": "2026-12-04", "week_end": "2026-12-11", "prosperity_saturday": "2026-12-12"},
+        "macro_strip": {
+            "items": [{"symbol": "SPY", "label": "标普500", "available": True, "close": 510.0, "prev_close": 500.0, "ret_1w_pct": 2.0}]
+        },
+        "module1_bubbles": {
+            "prev_week_end": "2026-12-04",
+            "week_end": "2026-12-11",
+            "crowding_as_of": "2026-12-11",
+            "l2_count": 1,
+            "cross_count": 0,
+            "l2_crowding_covered": 1,
+            "l2": [
+                {
+                    "basket_id": "l2_gpu",
+                    "label_zh": "算力芯片",
+                    "short_zh": "算力",
+                    "tier": "l2",
+                    "parent_l1_id": "l1_semi",
+                    "parent_l1": "半导体",
+                    "l1_color": "#2563EB",
+                    "member_count": 2,
+                    "up_cnt": 1,
+                    "dn_cnt": 0,
+                    "split_cnt": 1,
+                    "avg_ret_1w_pct": 10.0,
+                    "dv_ret_1w_pct": 10.0,
+                    "weekly_dv_usd": 500000.0,
+                    "crowd_covered": True,
+                    "crowding": 8.4,
+                    "s_como": 8.2,
+                    "crowd_state": "CROWDED",
+                    "crowd_state_label": "高拥挤",
+                    "members": [
+                        {"symbol": "NVDA", "close": 110.0, "ret_1w_pct": 10.0, "weekly_dv_usd": 400000.0, "split_suspect": False},
+                        {"symbol": "SPLITX", "close": 10.5, "ret_1w_pct": None, "weekly_dv_usd": 100000.0, "split_suspect": True},
+                    ],
+                }
+            ],
+            "cross": [],
+        },
+        "module2_prosperity": {"available": False, "reason": "skip"},
+        "module3_crowding": {
+            "available": True,
+            "as_of": "2026-12-11",
+            "charts_available": True,
+            "tier_counts": {"danger": 1, "opportunity_s": 0, "opportunity_a": 0, "warn": 0, "watch": 0, "normal": 2, "na": 0},
+            "triggered_signals": [],
+            "member_changes": {},
+            "stale_members": [],
+            "baskets": [
+                {
+                    "code": "B1",
+                    "name": "桶1",
+                    "partition": "MAIN_20",
+                    "state_code": "CROWDED",
+                    "state_label": "高拥挤",
+                    "crowding": 8.4,
+                    "s_como": 8.2,
+                    "crowd_4d_hi": 8.5,
+                    "dd60_pct": -1.2,
+                    "d_vol": 7.6,
+                    "dual_action": {"code": "HOT_CROWDED_HIGH_COMO", "label": "红灯+高抱团", "tier": "danger"},
+                    "admission": {"status": "ADMITTED"},
+                    "constituents_top": [{"symbol": "NVDA", "rebalance_weight_pct": 12.34, "extra_unused": "drop"}],
+                    "series": {
+                        "d": shared_d,
+                        "c": [7.812, 8.111, 8.444],
+                        "s_como": [7.5, 7.9, 8.2],
+                        "nav_full": [150.12, 152.34, 155.56],
+                        "st": ["COLD", "CROWDED", "CUSTOM_SURGE"],
+                    },
+                },
+                {
+                    "code": "B2",
+                    "name": "桶2",
+                    "partition": "MAIN_20",
+                    "state_code": "NEUTRAL",
+                    "state_label": "中性",
+                    "crowding": 5.0,
+                    "s_como": 4.9,
+                    "crowd_4d_hi": 5.2,
+                    "dd60_pct": -3.0,
+                    "d_vol": 5.1,
+                    "dual_action": {"code": "NORMAL", "label": "常态", "tier": "normal"},
+                    "admission": {"status": "ADMITTED"},
+                    "constituents_top": [],
+                    "series": {
+                        "d": shared_d,
+                        "c": [5.0, 5.0, 5.0],
+                        "s_como": [4.8, 4.9, 4.9],
+                        "nav_full": [100.0, 101.0, 102.0],
+                        "st": ["NEUTRAL", "PULLBACK_HIGHVOL", "WARM"],
+                    },
+                },
+                {
+                    "code": "B3",
+                    "name": "自定义轴桶",
+                    "partition": "BENCHMARK_7",
+                    "state_code": "NEUTRAL",
+                    "state_label": "中性",
+                    "crowding": 4.1,
+                    "s_como": 4.0,
+                    "crowd_4d_hi": 4.2,
+                    "dd60_pct": -2.0,
+                    "d_vol": 4.0,
+                    "dual_action": {"code": "NORMAL", "label": "常态", "tier": "normal"},
+                    "admission": {"status": "NA"},
+                    "constituents_top": [],
+                    "series": {
+                        "d": custom_d,
+                        "c": [4.0, 4.1],
+                        "s_como": [3.9, 4.0],
+                        "nav_full": [98.76, 99.12],
+                        "st": ["CUSTOM_SURGE", "COLD"],
+                    },
+                },
+            ],
+        },
+    }
+
+    html_doc = render_us_weekly_html(payload)
+    m = re.search(r'<script id="weekly-us-data" type="application/json">(.*?)</script>', html_doc, re.S)
+    assert m is not None
+    raw_json = m.group(1)
+    assert "\n" in raw_json  # multiline JSON to avoid oversized single line
+    bundle = json.loads(raw_json)
+
+    # Module 1 compact members tuple check
+    m1_l2 = bundle["m1"]["l2"]
+    assert m1_l2[0]["m"] == [["NVDA", 110.0, 10.0, 400000, 0], ["SPLITX", 10.5, None, 100000, 1]]
+
+    # Module 3 shared_dates & custom date axis & lossless st_map decode
+    m3 = bundle["m3"]
+    assert m3["shared_dates"] == shared_d
+    st_map = m3["st_map"]
+    by_code = {b["code"]: b for b in m3["baskets"]}
+    assert "d" not in by_code["B1"]["series"]
+    assert "d" not in by_code["B2"]["series"]
+    assert by_code["B3"]["series"]["d"] == custom_d
+    assert [st_map[ch] for ch in by_code["B1"]["series"]["st"]] == ["COLD", "CROWDED", "CUSTOM_SURGE"]
+    assert [st_map[ch] for ch in by_code["B2"]["series"]["st"]] == ["NEUTRAL", "PULLBACK_HIGHVOL", "WARM"]
+    assert [st_map[ch] for ch in by_code["B3"]["series"]["st"]] == ["CUSTOM_SURGE", "COLD"]
+    def _dec_delta(arr, scale):
+        out, prev, started = [], 0, False
+        for v in arr:
+            if v is None:
+                out.append(None)
+            else:
+                cur = (prev + v) if started else v
+                started, prev = True, cur
+                out.append(round(cur / scale, 2 if scale == 100 else 1))
+        return out
+
+    assert m3["series_enc"] == "delta_fp"
+    assert _dec_delta(by_code["B1"]["series"]["nav_full"], 10) == [150.1, 152.3, 155.6]
+    assert _dec_delta(by_code["B1"]["series"]["c"], 100) == [7.81, 8.11, 8.44]
+    assert _dec_delta(by_code["B1"]["series"]["s_como"], 100) == [7.5, 7.9, 8.2]
+    assert by_code["B1"]["constituents_top"] == [["NVDA", 12.3]]
 
 
 def test_render_crypto_weekly_html_visual_contract_and_escape():

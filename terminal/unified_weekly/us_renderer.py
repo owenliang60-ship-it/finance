@@ -2,15 +2,48 @@
 
 Design invariants:
 - White / paper-light theme (#FAF9F6 / #FFFFFF + #1C1F24 ink), zero external CDN, zero host CSS vars.
+- Module 1 100% replicates unified_morning Bubble Map / L1 Matrix / Crowding×CoMo Quadrant / Detail Panel.
+- Lossless presentation-layer JSON compression (shared_dates, single-char state map, compact member tuples,
+  multiline formatting) keeps real 27-basket + 62/12-bucket HTML strictly < 480 KB.
 - All embedded JSON escaped via `_safe_json` (prevents `</script>`, `<!--`, U+2028/U+2029 injection).
 - Zero personal net worth or dollar position amounts.
-- Module 3 `d_vol` strictly labeled "交易量得分" (never volatility percentile).
+- Module 3 `d_vol` strictly labeled "交易量得分" and `crowd_4d_hi` labeled "高位四维综合分".
 """
 from __future__ import annotations
 
+from collections import Counter
 import html
 import json
+import re
 from typing import Any, Mapping, Sequence
+
+from terminal.unified_morning.bubble_layout import (
+    L1_COLORS,
+    color_for_return,
+    layout_bubbles,
+    short_label_for,
+)
+from terminal.unified_morning.renderer import (
+    _render_bubble_svg,
+    _render_quadrant_svg,
+)
+
+_DEFAULT_STATE_CODES: dict[str, str] = {
+    "COLD": "C",
+    "NEUTRAL": "N",
+    "LOW_MILD": "L",
+    "WARM": "W",
+    "CROWDED": "R",
+    "HOT": "H",
+    "PULLBACK_HIGHVOL": "P",
+    "E7": "E",
+    "UNKNOWN": "U",
+    "": "_",
+}
+_FALLBACK_CODE_POOL = (
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "!#$%&()*+,-./:;=?@[]^_{|}~"
+)
 
 
 def _esc(val: Any) -> str:
@@ -19,8 +52,7 @@ def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
-def _safe_json(obj: Any) -> str:
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+def _escape_script_json(raw: str) -> str:
     return (
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -28,6 +60,41 @@ def _safe_json(obj: Any) -> str:
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
+
+
+def _safe_json(obj: Any) -> str:
+    return _escape_script_json(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+
+
+_INLINE_NODE_HANDLERS_RX = re.compile(
+    r""" onclick="selectBucket\([^"]*\)" onmouseenter="showTip\([^"]*\)" onmousemove="moveTip\(event\)" onmouseleave="hideTip\(\)" """[:-1]
+)
+
+
+def _compact_bubble_svg(svg_html: str) -> str:
+    """Drop repeated per-node inline handlers (handled via #bubble-wrap delegation) and break long lines."""
+    stripped = _INLINE_NODE_HANDLERS_RX.sub("", svg_html)
+    return stripped.replace("</g><g ", "</g>\n<g ").replace("</clipPath><clipPath ", "</clipPath>\n<clipPath ")
+
+
+def _encode_delta_fp(vals: Sequence[Any], scale: int) -> list[int | None]:
+    """Lossless fixed-point delta encoding (scale=100 for 2dp, scale=10 for 1dp)."""
+    out: list[int | None] = []
+    prev: int | None = None
+    for v in vals:
+        if v is None:
+            out.append(None)
+        else:
+            iv = int(round(float(v) * scale))
+            out.append(iv if prev is None else (iv - prev))
+            prev = iv
+    return out
+
+
+def _round_opt(val: Any, digits: int) -> float | None:
+    if val is None:
+        return None
+    return round(float(val), digits)
 
 
 def _fmt_pct(val: float | None, *, signed: bool = True, digits: int = 2) -> str:
@@ -43,16 +110,6 @@ def _fmt_num(val: float | None, *, digits: int = 2, suffix: str = "") -> str:
     return f"{val:.{digits}f}{suffix}"
 
 
-def _fmt_dv(val: float | None) -> str:
-    if val is None or val <= 0:
-        return "—"
-    if val >= 1e9:
-        return f"${val / 1e9:.2f}B"
-    if val >= 1e6:
-        return f"${val / 1e6:.1f}M"
-    return f"${val / 1e3:.0f}K"
-
-
 def _ret_cls(val: float | None) -> str:
     if val is None:
         return "muted"
@@ -66,6 +123,14 @@ def _ret_cls(val: float | None) -> str:
 def _l2_pill(short_name: str | None, l1_color: str | None = None) -> str:
     col = _esc(l1_color or "#64748B")
     return f'<span class="l2-pill" style="border-left-color:{col}">{_esc(short_name or "未归桶")}</span>'
+
+
+def _extract_spy_ret_1w(macro_strip: Mapping[str, Any]) -> float | None:
+    for it in macro_strip.get("items") or []:
+        if str(it.get("symbol") or "") == "SPY" and it.get("available"):
+            val = it.get("ret_1w_pct")
+            return float(val) if val is not None else None
+    return None
 
 
 def _render_ai_overlay(ai_overlay: Mapping[str, Any] | None) -> str:
@@ -117,54 +182,209 @@ def _render_macro_strip(macro_strip: Mapping[str, Any]) -> str:
     return f'<div class="macro-strip">{"".join(cards)}</div>'
 
 
-def _render_module1(mod1: Mapping[str, Any]) -> str:
-    gainers = mod1.get("top_gainers") or []
-    losers = mod1.get("top_losers") or []
-    split_total = int(mod1.get("total_split_quarantined") or 0)
+# ── Module 1: 100% Parity with unified_morning Bubble Map / L1 Matrix / Quadrant / Detail ──
 
-    def _chips(rows: Sequence[Mapping[str, Any]], cls: str) -> str:
-        if not rows:
-            return '<span class="muted">无</span>'
+
+def _map_weekly_bucket_for_morning_views(b: Mapping[str, Any]) -> dict[str, Any]:
+    bid = str(b.get("basket_id") or "")
+    label_zh = str(b.get("label_zh") or bid)
+    avg_1w = b.get("avg_ret_1w_pct")
+    dv_1w = b.get("dv_ret_1w_pct")
+    dv_usd = b.get("weekly_dv_usd")
+    return {
+        **b,
+        "basket_id": bid,
+        "label_zh": label_zh,
+        "short_zh": b.get("short_zh") or short_label_for(bid, label_zh),
+        "l1_color": b.get("l1_color") or L1_COLORS.get(str(b.get("parent_l1_id") or ""), "#475569"),
+        "avg_ret_1d_pct": avg_1w,
+        "dv_weighted_ret_1d_pct": dv_1w if dv_1w is not None else avg_1w,
+        "total_dv_usd": dv_usd if dv_usd is not None else 0.0,
+    }
+
+
+def _compact_m1_bucket(b: Mapping[str, Any]) -> dict[str, Any]:
+    members_compact = [
+        [
+            str(m.get("symbol") or ""),
+            _round_opt(m.get("close"), 2),
+            _round_opt(m.get("ret_1w_pct"), 2),
+            int(round(float(m.get("weekly_dv_usd") or 0.0))),
+            1 if m.get("split_suspect") else 0,
+        ]
+        for m in (b.get("members") or [])
+    ]
+    out: dict[str, Any] = {
+        "id": str(b["basket_id"]),
+        "lbl": str(b["label_zh"]),
+        "sh": str(b["short_zh"]),
+        "l1": str(b.get("parent_l1") or ""),
+        "mc": int(b.get("member_count") or len(members_compact)),
+        "up": int(b.get("up_cnt") or 0),
+        "dn": int(b.get("dn_cnt") or 0),
+        "eq": _round_opt(b.get("avg_ret_1w_pct"), 2),
+        "dv": _round_opt(b.get("dv_ret_1w_pct"), 2),
+        "vol": int(round(float(b.get("weekly_dv_usd") or 0.0))),
+        "cc": 1 if b.get("crowd_covered") else 0,
+        "m": members_compact,
+    }
+    if b.get("crowd_covered"):
+        out["cr"] = _round_opt(b.get("crowding"), 2)
+        out["co"] = _round_opt(b.get("s_como"), 2)
+        out["cs"] = b.get("crowd_state_label")
+    return out
+
+
+def _render_module1(mod1: Mapping[str, Any], spy_ret_1w: float | None) -> tuple[str, dict[str, Any]]:
+    l2 = [_map_weekly_bucket_for_morning_views(b) for b in (mod1.get("l2") or [])]
+    cross = [_map_weekly_bucket_for_morning_views(b) for b in (mod1.get("cross") or [])]
+
+    # Exact same zero-overlap layout parameters as unified_morning/renderer.py (desktop 1200 + mobile 390)
+    l2_desk = layout_bubbles(l2, width=1200.0, aspect=2.0, bias=0.20, gamma=0.35, min_gap=2.0)
+    l2_mob = layout_bubbles(l2, width=390.0, aspect=0.52, bias=0.15, gamma=0.22, min_gap=2.0, padding=6.0)
+    cross_desk = layout_bubbles(cross, width=1200.0, aspect=2.3, bias=0.18, gamma=0.32, min_gap=2.5)
+    cross_mob = layout_bubbles(cross, width=390.0, aspect=0.80, bias=0.12, gamma=0.22, min_gap=2.0, padding=6.0)
+
+    l2_map = {str(b["basket_id"]): b for b in l2}
+    cross_map = {str(b["basket_id"]): b for b in cross}
+
+    svg_l2_d = _compact_bubble_svg(_render_bubble_svg(l2_desk, l2_map, "svg-l2-desk", "tier-l2 view-desk"))
+    svg_l2_m = _compact_bubble_svg(_render_bubble_svg(l2_mob, l2_map, "svg-l2-mob", "tier-l2 view-mob"))
+    svg_cr_d = _compact_bubble_svg(_render_bubble_svg(cross_desk, cross_map, "svg-cross-desk", "tier-cross view-desk hidden"))
+    svg_cr_m = _compact_bubble_svg(_render_bubble_svg(cross_mob, cross_map, "svg-cross-mob", "tier-cross view-mob hidden"))
+
+    ranked_l2 = [b for b in l2 if b.get("avg_ret_1w_pct") is not None]
+    top_up = sorted(ranked_l2, key=lambda x: x["avg_ret_1w_pct"], reverse=True)[:5]
+    top_dn = sorted(ranked_l2, key=lambda x: x["avg_ret_1w_pct"])[:5]
+
+    def _chips(rows: list[dict[str, Any]]) -> str:
         return "".join(
-            f'<button type="button" class="chip-btn {cls}" data-bid="{_esc(r.get("basket_id"))}">'
-            f'{_esc(r.get("short_zh"))} <strong>{_esc(_fmt_pct(r.get("avg_ret_1w_pct"), digits=1))}</strong>'
-            f"</button>"
+            f'<button class="mini-chip {_ret_cls(r.get("avg_ret_1w_pct"))}" '
+            f'onclick="selectBucket(\'{_esc(r["basket_id"])}\', \'l2\')">'
+            f'{_esc(r["short_zh"])} {_fmt_pct(r.get("avg_ret_1w_pct"))}</button>'
             for r in rows
+        ) or '<span class="muted">暂无</span>'
+
+    # L1 grouped matrix view HTML (identical structure to unified_morning)
+    l1_groups: dict[str, list[dict[str, Any]]] = {}
+    for b in l2:
+        l1_groups.setdefault(str(b.get("parent_l1") or "其他"), []).append(b)
+    matrix_blocks = []
+    for l1_name, items in l1_groups.items():
+        items_sorted = sorted(
+            items,
+            key=lambda x: x.get("avg_ret_1w_pct") if x.get("avg_ret_1w_pct") is not None else -999.0,
+            reverse=True,
+        )
+        col = items_sorted[0].get("l1_color", "#475569")
+        tiles_list = []
+        for it in items_sorted:
+            bg, fg = color_for_return(it.get("avg_ret_1w_pct"))
+            sub_html = ""
+            if it.get("crowd_covered") and it.get("crowding") is not None and it.get("s_como") is not None:
+                sub_html = f'<span class="mt-sub">拥{it["crowding"]:.1f}·C{it["s_como"]:.1f}</span>'
+            tiles_list.append(
+                f'<button class="m-tile" data-bid="{_esc(it["basket_id"])}" '
+                f'style="background:{bg};color:{fg}" '
+                f'onclick="selectBucket(\'{_esc(it["basket_id"])}\', \'l2\')">'
+                f'<span class="mt-name">{_esc(it["short_zh"])}</span>'
+                f'<span class="mt-pct">{_fmt_pct(it.get("avg_ret_1w_pct"))}</span>'
+                f"{sub_html}</button>"
+            )
+        matrix_blocks.append(
+            f'<div class="m-group"><div class="m-ghead" style="border-left-color:{_esc(col)}">'
+            f'{_esc(l1_name)} <span class="muted">({len(items_sorted)})</span></div>'
+            f'<div class="m-grid">{"".join(tiles_list)}</div></div>'
         )
 
-    split_note = (
-        f'<span class="badge b-warn">本周拆股隔离 {split_total} 只</span>'
-        if split_total > 0
-        else '<span class="badge b-ok">本周无未复权拆股断层</span>'
+    spy_btn_lbl = f"相对 SPY (本周 {_fmt_pct(spy_ret_1w)})" if spy_ret_1w is not None else "相对 SPY"
+    quad_svg = _render_quadrant_svg(l2)
+    covered_cnt = int(mod1.get("l2_crowding_covered") or sum(1 for b in l2 if b.get("crowd_covered")))
+    split_total = int(mod1.get("total_split_quarantined") or 0)
+    split_tag = f" · 拆股隔离 {split_total} 只" if split_total > 0 else ""
+
+    legend_swatches = "".join(
+        f'<span class="lg-item"><i class="sw" style="background:{fill}"></i>{lbl}</span>'
+        for lbl, fill in [
+            ("≤-2.5%", "#B91C1C"), ("-1.5%", "#DC2626"), ("-0.8%", "#F87171"),
+            ("0%", "#E5E7EB"), ("+0.8%", "#4ADE80"), ("+1.5%", "#16A34A"), ("≥+2.5%", "#166534"),
+        ]
     )
-    return f"""
-<section id="module-1" class="card">
-  <div class="section-head">
-    <div>
-      <div class="section-kicker">模块 1 · 主题分类桶一周版</div>
-      <h2>62 L2 行业桶 / 12 跨界主题 · 周度资金与涨跌气泡图</h2>
-      <p class="section-sub">泡泡面积 = 整周总成交额 · 颜色与左右位置 = 等权一周涨跌 · 任意交易日命中拆股断层自动「拆股隔离」</p>
-    </div>
-    <div class="controls-row">
-      {split_note}
-      <div class="seg-group" role="tablist">
-        <button type="button" id="btn-m1-l2" class="seg-btn active">62 L2 ({int(mod1.get("l2_count") or 0)})</button>
-        <button type="button" id="btn-m1-cross" class="seg-btn">12 跨界 ({int(mod1.get("cross_count") or 0)})</button>
+
+    section_html = f"""
+<section id="mod1" class="card">
+  <div class="sec-head">
+    <div class="sec-title-wrap">
+      <span class="sec-num">1</span>
+      <div>
+        <h2>主题分类桶周涨跌 Bubble Map</h2>
+        <p class="sub">交易周 {_esc(mod1.get('prev_week_end'))} → {_esc(mod1.get('week_end'))} · 左跌右涨 · 面积经周成交额压缩（r ∝ dv^0.35，非线性） · 零重叠精确布局（最小间距 {l2_desk['min_gap_actual']}px）{split_tag}</p>
       </div>
     </div>
+    <div class="controls">
+      <div class="seg" role="group">
+        <button id="btn-view-bubble" class="seg-btn active" onclick="setView('bubble')">泡泡图</button>
+        <button id="btn-view-matrix" class="seg-btn" onclick="setView('matrix')">L1 板块矩阵</button>
+      </div>
+      <div class="seg" role="group">
+        <button id="btn-l2" class="seg-btn active" onclick="setTier('l2')">62 L2 互斥桶</button>
+        <button id="btn-cross" class="seg-btn" onclick="setTier('cross')">12 跨界主题</button>
+      </div>
+      <div class="seg" role="group">
+        <button id="btn-eq" class="seg-btn active" onclick="setColorMode('eq')">等权涨跌</button>
+        <button id="btn-dv" class="seg-btn" onclick="setColorMode('dv')">成交额加权</button>
+        <button id="btn-spy" class="seg-btn" onclick="setColorMode('spy')">{_esc(spy_btn_lbl)}</button>
+      </div>
+      <label class="chk-wrap"><input id="chk-crowd" type="checkbox" onchange="applyFilter()"> 仅高光拥挤度</label>
+      <input id="search-box" class="search-inp" type="search" placeholder="搜主题或股票代码..." oninput="applyFilter()">
+    </div>
   </div>
-  <div class="mover-bar">
-    <div class="mover-group"><span class="mover-lbl">周领涨</span>{_chips(gainers, "chip-pos")}</div>
-    <div class="mover-group"><span class="mover-lbl">周领跌</span>{_chips(losers, "chip-neg")}</div>
+
+  <div class="summary-strip">
+    <div><span class="strip-lbl">周领涨 Top5</span>{_chips(top_up)}</div>
+    <div><span class="strip-lbl">周领跌 Top5</span>{_chips(top_dn)}</div>
   </div>
-  <div class="bubble-stage">
-    <svg id="m1-bubble-svg" class="bubble-svg" viewBox="0 0 920 420" preserveAspectRatio="xMidYMid meet"></svg>
+
+  <div id="bubble-wrap" class="bubble-stage">
+    {svg_l2_d}
+    {svg_l2_m}
+    {svg_cr_d}
+    {svg_cr_m}
+    <div class="legend-bar">
+      {legend_swatches}
+      <span class="lg-item"><i class="dot ring-gray"></i>有拥挤度({covered_cnt})</span>
+      <span class="lg-item"><i class="dot ring-amber"></i>拥挤红灯/放量回调</span>
+      <span class="lg-item muted">悬停看摘要 · 点击任意泡泡或下方象限点查看成分股周涨跌</span>
+    </div>
   </div>
-  <div id="m1-detail-panel" class="detail-panel">
-    <div class="muted">点击任意气泡或领涨/领跌标签，查看该主题桶全部成分股的一周涨跌、周成交额与拆股隔离状态。</div>
+
+  <div id="matrix-wrap" class="matrix-stage hidden">
+    {''.join(matrix_blocks)}
+  </div>
+
+  <div class="mod1-bottom">
+    <div class="quad-pane">
+      <div class="pane-head">
+        <h3>拥挤度 × CoMo_20 四象限图（周度 {_esc(mod1.get('crowding_as_of'))}）</h3>
+        <span class="muted">{covered_cnt} 个核心覆盖桶 · 虚线 5.0 仅作视觉中线 · 点击与泡泡图双向联动</span>
+      </div>
+      {quad_svg}
+    </div>
+    <aside id="bucket-detail" class="detail-pane">
+      <div class="empty-detail">点击上方任意主题泡泡或左侧四象限圆点，查看该桶<strong>周度拥挤度 / CoMo_20</strong>及全量成分股本周涨跌与周成交额。</div>
+    </aside>
   </div>
 </section>
 """
+    m1_compact = {
+        "spy_ret_1w_pct": _round_opt(spy_ret_1w, 2),
+        "l2": [_compact_m1_bucket(b) for b in l2],
+        "cross": [_compact_m1_bucket(b) for b in cross],
+    }
+    return section_html, m1_compact
+
+
+# ── Module 2: Prosperity F2 Pool × Momentum2 ────────────────────────────────
 
 
 def _render_l2_dist_bars(dist: Mapping[str, Any]) -> str:
@@ -207,7 +427,6 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
 </section>
 """
 
-    # Diff banner
     if mod2.get("diff_available"):
         added = mod2.get("pool_added") or []
         removed = mod2.get("pool_removed") or []
@@ -227,7 +446,6 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
             "</div>"
         )
 
-    # SEC Reconcile strip
     if mod2.get("reconcile_available"):
         rec = mod2.get("reconcile_summary") or {}
         mm = rec.get("mismatch_symbols") or []
@@ -252,7 +470,6 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
     else:
         rec_html = '<div class="info-strip"><strong>SEC 财报核对：</strong>本周未同步 reconcile 文件（跳过核对标牌）。</div>'
 
-    # Left column: Pool table
     sec_badge_map = {
         "verified": '<span class="badge b-ok">SEC核实</span>',
         "mismatch": '<span class="badge b-danger">SEC偏差</span>',
@@ -287,7 +504,6 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
             f"</tr>"
         )
 
-    # Right column: Momentum2 board with explicit real cut divider
     cut = int(mod2.get("cut") if mod2.get("cut") is not None else 0)
     mom_rows_html = []
     divider_inserted = False
@@ -324,7 +540,6 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
             f"</tr>"
         )
 
-    # Intersection bottom card
     def _pick_pills(rows: Sequence[Mapping[str, Any]], kind: str) -> str:
         if not rows:
             return '<span class="muted">本周无</span>'
@@ -359,11 +574,13 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
 
     return f"""
 <section id="module-2" class="card">
-  <div class="section-head">
-    <div>
-      <div class="section-kicker">模块 2 · 景气精选池 × 动量2号周度更新</div>
-      <h2>F2 景气池（{int(mod2.get("pool_count") or 0)} 只）× 动量2号（cut={cut} · 上限 {int(mod2.get("max_holdings") or 10)} 只）</h2>
-      <p class="section-sub">景气日期 {_esc(mod2.get("pool_as_of"))} · 价格截至 {_esc(mod2.get("price_date"))} · 评分口径 {_esc(mod2.get("scoring"))}</p>
+  <div class="sec-head">
+    <div class="sec-title-wrap">
+      <span class="sec-num">2</span>
+      <div>
+        <h2>F2 景气池（{int(mod2.get("pool_count") or 0)} 只）× 动量2号（cut={cut} · 上限 {int(mod2.get("max_holdings") or 10)} 只）</h2>
+        <p class="sub">景气日期 {_esc(mod2.get("pool_as_of"))} · 价格截至 {_esc(mod2.get("price_date"))} · 评分口径 {_esc(mod2.get("scoring"))}</p>
+      </div>
     </div>
   </div>
   {diff_html}
@@ -400,6 +617,89 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
   </div>
 </section>
 """
+
+
+# ── Module 3: 27-Basket Crowding + CoMo_20 & Lossless Compact Encoding ──────
+
+
+def _compact_m3_payload(mod3: Mapping[str, Any]) -> dict[str, Any]:
+    if not mod3.get("available"):
+        return {"available": False, "charts_available": False, "shared_dates": [], "st_map": {}, "baskets": []}
+
+    raw_baskets = list(mod3.get("baskets") or [])
+    # Find most frequent non-empty date axis for lossless deduplication
+    axis_counts: Counter[tuple[str, ...]] = Counter()
+    for b in raw_baskets:
+        ser = b.get("series")
+        if isinstance(ser, Mapping) and ser.get("d"):
+            axis_counts[tuple(str(x) for x in ser["d"])] += 1
+    shared_tuple: tuple[str, ...] = axis_counts.most_common(1)[0][0] if axis_counts else ()
+    shared_dates = list(shared_tuple)
+
+    # Collision-free lossless single-char state encoder (handles arbitrary unknown state codes)
+    state_to_code: dict[str, str] = {}
+    code_to_state: dict[str, str] = {}
+    used_codes: set[str] = set()
+
+    def _encode_state(st_val: Any) -> str:
+        st_s = "" if st_val is None else str(st_val)
+        existing = state_to_code.get(st_s)
+        if existing is not None:
+            return existing
+        pref = _DEFAULT_STATE_CODES.get(st_s)
+        if pref and pref not in used_codes:
+            ch = pref
+        else:
+            ch = next(c for c in _FALLBACK_CODE_POOL if c not in used_codes)
+        used_codes.add(ch)
+        state_to_code[st_s] = ch
+        code_to_state[ch] = st_s
+        return ch
+
+    compact_baskets: list[dict[str, Any]] = []
+    for b in raw_baskets:
+        da = b.get("dual_action") or {}
+        adm = b.get("admission") or {}
+        const_compact = [
+            [str(c.get("symbol") or ""), _round_opt(c.get("rebalance_weight_pct"), 1)]
+            for c in (b.get("constituents_top") or [])[:12]
+        ]
+        ser = b.get("series")
+        compact_ser: dict[str, Any] | None = None
+        if isinstance(ser, Mapping) and ser.get("d"):
+            d_tuple = tuple(str(x) for x in ser["d"])
+            compact_ser = {}
+            if d_tuple != shared_tuple:
+                compact_ser["d"] = list(d_tuple)
+            compact_ser["c"] = _encode_delta_fp(ser.get("c") or [], 100)
+            compact_ser["s_como"] = _encode_delta_fp(ser.get("s_como") or [], 100)
+            compact_ser["nav_full"] = _encode_delta_fp(ser.get("nav_full") or [], 10)
+            compact_ser["st"] = "".join(_encode_state(v) for v in (ser.get("st") or []))
+
+        compact_baskets.append({
+            "code": str(b.get("code") or ""),
+            "name": str(b.get("name") or ""),
+            "partition": str(b.get("partition") or ""),
+            "state_label": str(b.get("state_label") or ""),
+            "crowding": _round_opt(b.get("crowding"), 2),
+            "s_como": _round_opt(b.get("s_como"), 2),
+            "crowd_4d_hi": _round_opt(b.get("crowd_4d_hi"), 2),
+            "dd60_pct": _round_opt(b.get("dd60_pct"), 1),
+            "d_vol": _round_opt(b.get("d_vol"), 2),
+            "dual_action": {"label": da.get("label") or "常态", "tier": da.get("tier") or "normal"},
+            "admission": {"status": adm.get("status") or "—"},
+            "constituents_top": const_compact,
+            "series": compact_ser,
+        })
+
+    return {
+        "available": True,
+        "charts_available": bool(mod3.get("charts_available")),
+        "series_enc": "delta_fp",
+        "shared_dates": shared_dates,
+        "st_map": code_to_state,
+        "baskets": compact_baskets,
+    }
 
 
 def _render_module3(mod3: Mapping[str, Any]) -> str:
@@ -461,7 +761,7 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
       <div class="chart-controls">
         <label class="chk-lbl"><input type="checkbox" id="m3-toggle-como" checked> CoMo_20 紫线</label>
         <label class="chk-lbl"><input type="checkbox" id="m3-toggle-nav" checked> 篮子净值灰线</label>
-        <div class="seg-group">
+        <div class="seg">
           <button type="button" id="m3-win-1y" class="seg-btn">1Y</button>
           <button type="button" id="m3-win-2y" class="seg-btn active">2Y</button>
         </div>
@@ -480,13 +780,15 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
 
     return f"""
 <section id="module-3" class="card">
-  <div class="section-head">
-    <div>
-      <div class="section-kicker">模块 3 · 主题拥挤度 × CoMo_20 双轨看板</div>
-      <h2>27 组双轨行动分级与 2 年互动走势（截至 {_esc(mod3.get("as_of"))}）</h2>
-      <p class="section-sub">点击任一篮子行即时切换下方走势图；<code>d_vol</code> 列严格为「交易量得分」</p>
+  <div class="sec-head">
+    <div class="sec-title-wrap">
+      <span class="sec-num">3</span>
+      <div>
+        <h2>27 组双轨行动分级与 2 年互动走势（截至 {_esc(mod3.get("as_of"))}）</h2>
+        <p class="sub">点击任一篮子行即时切换下方走势图；<code>d_vol</code> 列严格为「交易量得分」</p>
+      </div>
     </div>
-    <div class="seg-group">
+    <div class="seg">
       <button type="button" id="btn-m3-main" class="seg-btn active">核心 20 桶</button>
       <button type="button" id="btn-m3-bench" class="seg-btn">原 7 基准</button>
       <button type="button" id="btn-m3-all" class="seg-btn">全部 27 组</button>
@@ -517,17 +819,42 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
 """
 
 
+def _serialize_multiline_bundle(as_of: str, m1: Mapping[str, Any], m3: Mapping[str, Any]) -> str:
+    """Emit valid JSON with per-basket newlines so no single line triggers editor degradation."""
+    def _arr_lines(items: Sequence[Any]) -> str:
+        if not items:
+            return "[]"
+        return "[\n" + ",\n".join(_safe_json(it) for it in items) + "\n]"
+
+    m1_json = (
+        '{"spy_ret_1w_pct":' + _safe_json(m1.get("spy_ret_1w_pct"))
+        + ',\n"l2":' + _arr_lines(m1.get("l2") or [])
+        + ',\n"cross":' + _arr_lines(m1.get("cross") or [])
+        + "}"
+    )
+    m3_json = (
+        '{"available":' + _safe_json(bool(m3.get("available")))
+        + ',"charts_available":' + _safe_json(bool(m3.get("charts_available")))
+        + ',"series_enc":' + _safe_json(m3.get("series_enc") or "delta_fp")
+        + ',\n"shared_dates":' + _safe_json(m3.get("shared_dates") or [])
+        + ',\n"st_map":' + _safe_json(m3.get("st_map") or {})
+        + ',\n"baskets":' + _arr_lines(m3.get("baskets") or [])
+        + "}"
+    )
+    return '{\n"as_of":' + _safe_json(as_of) + ',\n"m1":' + m1_json + ',\n"m3":' + m3_json + "\n}"
+
+
 _US_CSS = """
 :root {
   --bg: #FAF9F6;
   --surface: #FFFFFF;
   --ink: #1C1F24;
   --muted: #64748B;
+  --line: #E7E5E0;
   --border: #E5E7EB;
   --pos: #15803D;
-  --neg: #B91C1C;
+  --neg: #DC2626;
   --accent: #1D4ED8;
-  --purple: #7C3AED;
 }
 * { box-sizing: border-box; }
 body {
@@ -535,72 +862,118 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+  font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
-.page { max-width: 1180px; margin: 0 auto; padding: 24px 20px 56px; }
+.hidden { display: none !important; }
+.page { max-width: 1320px; margin: 0 auto; padding: 20px 20px 56px; }
 .topbar {
   display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px;
-  border-bottom: 2px solid var(--ink); padding-bottom: 14px; margin-bottom: 18px;
+  border-bottom: 2px solid var(--ink); padding-bottom: 14px; margin-bottom: 16px;
 }
 .brand { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
-.topbar h1 { margin: 4px 0 0; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+.topbar h1 { margin: 4px 0 0; font-size: 25px; font-weight: 800; letter-spacing: -0.02em; }
 .meta-pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--muted); }
-.meta-pill { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; }
+.meta-pill { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
 .macro-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
-.macro-tile {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
-}
+.macro-tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
 .macro-head { display: flex; justify-content: space-between; align-items: baseline; }
 .macro-sym { font-weight: 800; font-size: 15px; }
 .macro-lbl { font-size: 12px; color: var(--muted); }
 .macro-ret { font-size: 22px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .macro-sub { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-  padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 20px 22px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(15,23,42,0.03);
 }
 .ai-card { border-left: 4px solid var(--accent); background: #F8FAFC; }
 .ai-headline { margin: 4px 0 8px; font-size: 19px; }
 .ai-summary { margin: 0 0 8px; font-size: 14px; }
 .ai-bullets { margin: 0; padding-left: 18px; font-size: 14px; }
 .ai-bullets li { margin-bottom: 4px; }
-.ai-risk { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 13px; color: #7C2D12; }
+.ai-risk { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 13px; color: #7C2D12; }
 .degraded-card { border-left: 4px solid #D97706; background: #FFFBEB; }
 .degraded-reason { color: #92400E; font-size: 14px; margin: 6px 0 0; }
-.section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
 .section-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); text-transform: uppercase; }
-.card h2 { margin: 2px 0 4px; font-size: 19px; font-weight: 800; }
-.card h3 { margin: 0 0 10px; font-size: 15px; font-weight: 700; }
-.section-sub { margin: 0; font-size: 13px; color: var(--muted); }
-.controls-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.seg-group { display: inline-flex; background: #F1F5F9; border-radius: 8px; padding: 2px; gap: 2px; }
+.sec-title-wrap { display: flex; align-items: flex-start; gap: 10px; }
+.sec-num {
+  width: 24px; height: 24px; border-radius: 50%; background: #0F172A; color: #FFF;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12.5px; font-weight: 700; flex-shrink: 0; margin-top: 2px;
+}
+h2 { margin: 0 0 2px; font-size: 19px; font-weight: 800; letter-spacing: -0.01em; }
+h3 { margin: 0 0 8px; font-size: 14.5px; font-weight: 700; color: #0F172A; }
+.sub { margin: 0; color: var(--muted); font-size: 12.5px; }
+.sec-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.pane-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #F8FAFC; }
 .seg-btn {
-  border: 0; background: transparent; color: #334155; font-size: 12px; font-weight: 600;
-  padding: 5px 11px; border-radius: 6px; cursor: pointer;
+  border: none; background: transparent; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  color: var(--muted); font-weight: 600; white-space: nowrap;
 }
-.seg-btn.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
-.mover-bar { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; margin-bottom: 12px; }
-.mover-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.mover-lbl { font-size: 12px; font-weight: 700; color: var(--muted); }
-.chip-btn {
-  border: 1px solid var(--border); background: var(--surface); border-radius: 999px;
-  padding: 3px 10px; font-size: 12px; cursor: pointer; color: var(--ink);
+.seg-btn.active { background: #0F172A; color: #FFF; }
+.chk-wrap { font-size: 12px; color: var(--ink); display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.search-inp { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; width: 170px; background: #FFF; }
+.summary-strip {
+  display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 9px 12px;
+  background: #F8FAFC; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px;
 }
-.chip-pos strong { color: var(--pos); }
-.chip-neg strong { color: var(--neg); }
-.bubble-stage { background: #FCFCFA; border: 1px solid var(--border); border-radius: 12px; padding: 8px; }
+.strip-lbl { font-size: 12px; font-weight: 700; color: var(--muted); margin-right: 6px; }
+.mini-chip {
+  border: 1px solid var(--line); background: #FFF; border-radius: 999px;
+  padding: 2px 9px; margin: 2px 4px 2px 0; font-size: 12px; cursor: pointer; font-weight: 600;
+}
+.mini-chip.pos { color: #15803D; border-color: #BBF7D0; background: #F0FDF4; }
+.mini-chip.neg { color: #B91C1C; border-color: #FECACA; background: #FEF2F2; }
+
+/* Module 1: Full-width Bubble Map + Matrix + Quadrant + Detail */
+.bubble-stage { border: 1px solid var(--line); border-radius: 12px; background: #FCFCFA; padding: 10px 12px; }
 .bubble-svg { width: 100%; height: auto; display: block; }
-.bubble-node { cursor: pointer; }
-.bubble-node circle { transition: stroke-width 0.12s ease; }
-.bubble-node:hover circle, .bubble-node.selected circle { stroke: #1C1F24; stroke-width: 2.5; }
-.detail-panel {
-  margin-top: 12px; padding: 14px; background: #F8FAFC; border: 1px solid var(--border); border-radius: 10px; font-size: 13px;
+.view-mob { display: none; }
+@media (max-width: 720px) { .view-desk { display: none !important; } .view-mob { display: block; } }
+.b-node { cursor: pointer; transition: opacity 0.14s ease; }
+.b-node.dimmed { opacity: 0.18; }
+.b-node:hover .b-fill { filter: brightness(0.95); }
+.q-node { cursor: pointer; transition: opacity 0.14s ease; }
+.q-node.dimmed { opacity: 0.18; }
+.legend-bar { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; margin-top: 8px; padding-top: 8px; border-top: 1px solid #F1F5F9; font-size: 11.5px; color: var(--muted); }
+.lg-item { display: inline-flex; align-items: center; gap: 4px; }
+.sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.dot.ring-gray { background: transparent; border: 1.5px solid #94A3B8; }
+.dot.ring-amber { background: transparent; border: 2.5px solid #D97706; }
+
+.matrix-stage { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.m-group { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #FCFCFA; }
+.m-ghead { font-size: 13px; font-weight: 700; padding-left: 8px; border-left: 3px solid #475569; margin-bottom: 8px; }
+.m-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; }
+.m-tile {
+  border: none; border-radius: 8px; padding: 7px 6px; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+  font-family: inherit; transition: transform 0.1s ease;
 }
-.info-strip {
-  padding: 9px 12px; border-radius: 8px; background: #F8FAFC; border: 1px solid var(--border);
-  font-size: 13px; margin-bottom: 10px;
+.m-tile:hover { transform: translateY(-1px); }
+.mt-name { font-size: 12px; font-weight: 700; }
+.mt-pct { font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.mt-sub { font-size: 10px; opacity: 0.85; }
+
+.mod1-bottom { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr); gap: 16px; margin-top: 14px; align-items: start; }
+@media (max-width: 920px) { .mod1-bottom { grid-template-columns: 1fr; } }
+.quad-pane, .detail-pane { border: 1px solid var(--line); border-radius: 12px; background: #FFF; padding: 14px; }
+.detail-pane { max-height: 410px; overflow-y: auto; }
+.empty-detail { color: var(--muted); padding: 48px 16px; text-align: center; font-size: 13px; }
+
+#hover-tip {
+  position: fixed; z-index: 60; pointer-events: none; display: none;
+  background: rgba(15, 23, 42, 0.95); color: #F8FAFC; border-radius: 8px;
+  padding: 8px 11px; font-size: 12px; line-height: 1.45; max-width: 260px;
+  box-shadow: 0 8px 20px rgba(15,23,42,0.22);
 }
+
+/* Module 2 & Module 3 */
+.info-strip { padding: 9px 12px; border-radius: 8px; background: #F8FAFC; border: 1px solid var(--line); font-size: 13px; margin-bottom: 10px; }
 .warn-strip { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
 .danger-strip { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
 .ok-strip { background: #F0FDF4; border-color: #BBF7D0; color: #166534; }
@@ -614,12 +987,12 @@ body {
 .dist-tag i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
 .dist-track { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: #E2E8F0; }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
-.sub-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; background: #FCFCFA; }
-.table-wrap { overflow-x: auto; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.data-table th, .data-table td { padding: 7px 8px; border-bottom: 1px solid #EEF2F7; text-align: left; white-space: nowrap; }
-.data-table th { font-size: 11.5px; color: var(--muted); font-weight: 700; background: #F8FAFC; position: sticky; top: 0; }
-.data-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.sub-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: #FCFCFA; }
+.table-wrap, .tbl-wrap { overflow-x: auto; }
+.data-table, .detail-pane table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.data-table th, .data-table td, .detail-pane th, .detail-pane td { padding: 7px 8px; border-bottom: 1px solid #EEF2F7; text-align: left; white-space: nowrap; }
+.data-table th, .detail-pane th { font-size: 11.5px; color: var(--muted); font-weight: 700; background: #F8FAFC; position: sticky; top: 0; }
+.num { text-align: right !important; font-variant-numeric: tabular-nums; }
 .data-table td.sym { font-weight: 700; }
 .cut-row td { text-align: center; font-size: 11.5px; font-weight: 700; color: #9A3412; background: #FFF7ED; }
 .out-cut { opacity: 0.72; }
@@ -627,7 +1000,7 @@ body {
 .m3-table tbody tr:hover { background: #F1F5F9; }
 .m3-table tbody tr.active-row { background: #EFF6FF; }
 .l2-pill {
-  display: inline-block; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border);
+  display: inline-block; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line);
   border-left: 3px solid #64748B; background: var(--surface); font-size: 11px; color: #334155;
 }
 .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 700; margin-left: 3px; }
@@ -637,6 +1010,7 @@ body {
 .b-new { background: #DBEAFE; color: #1E40AF; }
 .b-pick { background: #EDE9FE; color: #5B21B6; }
 .b-pool { background: #FEF9C3; color: #854D0E; }
+.b-neutral { background: #F1F5F9; color: #334155; }
 .pos { color: var(--pos); font-weight: 700; }
 .neg { color: var(--neg); font-weight: 700; }
 .muted { color: var(--muted); }
@@ -644,28 +1018,29 @@ body {
 .pick-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .pick-title { font-size: 12px; font-weight: 800; color: #4C1D95; margin-bottom: 6px; }
 .pick-list { display: flex; flex-direction: column; gap: 6px; }
-.pick-pill { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
+.pick-pill { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
 .pick-meta { color: var(--muted); font-size: 11.5px; }
 .unscored-bar { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #DDD6FE; font-size: 12px; }
 .tier-banner { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-.tier-pill { padding: 6px 12px; border-radius: 10px; font-size: 12.5px; border: 1px solid var(--border); background: #F8FAFC; }
+.tier-pill { padding: 6px 12px; border-radius: 10px; font-size: 12.5px; border: 1px solid var(--line); background: #F8FAFC; }
 .t-danger { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
 .t-opps { background: #ECFDF5; border-color: #A7F3D0; color: #065F46; }
 .t-oppa { background: #EFF6FF; border-color: #BFDBFE; color: #1E40AF; }
 .t-watch { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
-.chart-panel { margin-top: 16px; border: 1px solid var(--border); border-radius: 12px; padding: 14px; background: #FCFCFA; }
+.t-na { background: #F1F5F9; border-color: #CBD5E1; color: #475569; }
+.chart-panel { margin-top: 16px; border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: #FCFCFA; }
 .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
 .chart-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; }
 .chk-lbl { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .chart-stage { position: relative; }
-.chart-svg { width: 100%; height: auto; display: block; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.chart-svg { width: 100%; height: auto; display: block; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 .chart-tooltip {
   position: absolute; top: 10px; right: 12px; background: rgba(255,255,255,0.96);
   border: 1px solid #CBD5E1; border-radius: 8px; padding: 8px 10px; font-size: 12px;
   pointer-events: none; box-shadow: 0 4px 10px rgba(15,23,42,0.08);
 }
 .const-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
-.const-pill { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; }
+.const-pill { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; }
 @media (max-width: 860px) {
   .macro-strip, .two-col, .pick-grid { grid-template-columns: 1fr; }
 }
@@ -673,118 +1048,233 @@ body {
 
 
 _US_JS = r"""
-(function() {
-  const DATA = JSON.parse(document.getElementById("weekly-us-data").textContent);
+const WEEKLY_BUNDLE = JSON.parse(document.getElementById("weekly-us-data").textContent);
+const M1_DATA = WEEKLY_BUNDLE.m1 || {};
+const BUCKET_MAP = {};
+function _decodeBucket(raw) {
+  return {
+    basket_id: raw.id,
+    label_zh: raw.lbl,
+    short_zh: raw.sh,
+    parent_l1: raw.l1,
+    member_count: raw.mc,
+    up_cnt: raw.up,
+    dn_cnt: raw.dn,
+    avg_ret_1w_pct: raw.eq,
+    dv_ret_1w_pct: raw.dv,
+    weekly_dv_usd: raw.vol,
+    crowd_covered: Boolean(raw.cc),
+    crowding: raw.cr != null ? raw.cr : null,
+    s_como: raw.co != null ? raw.co : null,
+    crowd_state_label: raw.cs || null,
+    members: (raw.m || []).map(function(row) {
+      return { symbol: row[0], close: row[1], ret_1w_pct: row[2], weekly_dv_usd: row[3], split_suspect: Boolean(row[4]) };
+    })
+  };
+}
+(M1_DATA.l2 || []).forEach(function(r) { const b = _decodeBucket(r); BUCKET_MAP[b.basket_id] = b; });
+(M1_DATA.cross || []).forEach(function(r) { const b = _decodeBucket(r); BUCKET_MAP[b.basket_id] = b; });
 
-  function fmtPct(v, d) {
-    if (v === null || v === undefined || Number.isNaN(v)) return "—";
-    const s = v > 0 ? "+" : "";
-    return s + Number(v).toFixed(d === undefined ? 2 : d) + "%";
-  }
-  function fmtNum(v, d) {
-    if (v === null || v === undefined || Number.isNaN(v)) return "—";
-    return Number(v).toFixed(d === undefined ? 2 : d);
-  }
-  function fmtDv(v) {
-    if (!v || v <= 0) return "—";
-    if (v >= 1e9) return "$" + (v / 1e9).toFixed(2) + "B";
-    if (v >= 1e6) return "$" + (v / 1e6).toFixed(1) + "M";
-    return "$" + (v / 1e3).toFixed(0) + "K";
-  }
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
+let currentView = "bubble";
+let currentTier = "l2";
+let currentColorMode = "eq";
+let selectedId = null;
 
-  // ── Module 1: Weekly Bubble Map ──
-  const m1 = DATA.module1_bubbles || {};
-  const m1Svg = document.getElementById("m1-bubble-svg");
-  const m1Detail = document.getElementById("m1-detail-panel");
-  const btnL2 = document.getElementById("btn-m1-l2");
-  const btnCross = document.getElementById("btn-m1-cross");
-  let m1Mode = "l2";
-  let selectedBid = null;
-
-  const bucketById = {};
-  (m1.l2 || []).concat(m1.cross || []).forEach(function(b) { bucketById[b.basket_id] = b; });
-
-  function renderM1Detail(bid) {
-    const b = bucketById[bid];
-    if (!b || !m1Detail) return;
-    selectedBid = bid;
-    const rows = (b.members || []).map(function(m) {
-      const retCell = m.split_suspect
-        ? '<span class="badge b-warn">拆股隔离</span>'
-        : '<span class="' + (m.ret_1w_pct > 0 ? "pos" : (m.ret_1w_pct < 0 ? "neg" : "muted")) + '">' + fmtPct(m.ret_1w_pct, 2) + "</span>";
-      return "<tr><td class='sym'>" + esc(m.symbol) + "</td><td class='num'>" + fmtNum(m.close, 2) +
-        "</td><td class='num'>" + retCell + "</td><td class='num'>" + fmtDv(m.weekly_dv_usd) + "</td></tr>";
-    }).join("");
-    const splitTag = b.split_cnt > 0 ? ' <span class="badge b-warn">拆股隔离 ' + b.split_cnt + ' 只</span>' : "";
-    m1Detail.innerHTML =
-      '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
-      '<div><strong>' + esc(b.label_zh) + '</strong> <span class="muted">(' + esc(b.parent_l1) + ')</span>' + splitTag + '</div>' +
-      '<div>等权一周 <strong class="' + (b.avg_ret_1w_pct > 0 ? "pos" : (b.avg_ret_1w_pct < 0 ? "neg" : "muted")) + '">' +
-      fmtPct(b.avg_ret_1w_pct, 2) + '</strong> · 额权 ' + fmtPct(b.dv_ret_1w_pct, 2) +
-      ' · 周成交额 ' + fmtDv(b.weekly_dv_usd) + ' · 涨/跌 ' + b.up_cnt + '/' + b.dn_cnt + '</div></div>' +
-      '<div class="table-wrap"><table class="data-table"><thead><tr><th>代码</th><th>周末收盘</th><th>一周涨跌</th><th>整周成交额</th></tr></thead><tbody>' +
-      rows + "</tbody></table></div>";
-  }
-
-  function renderM1Bubbles() {
-    if (!m1Svg) return;
-    const ns = m1Svg.namespaceURI;
-    const layout = m1Mode === "l2" ? (m1.layout_l2 || {}) : (m1.layout_cross || {});
-    const nodes = layout.nodes || [];
-    const w = layout.width || 920;
-    const h = layout.height || 360;
-    m1Svg.setAttribute("viewBox", "0 0 " + w + " " + h);
-    while (m1Svg.firstChild) m1Svg.removeChild(m1Svg.firstChild);
-
-    nodes.forEach(function(n) {
-      const g = document.createElementNS(ns, "g");
-      g.setAttribute("class", "bubble-node" + (selectedBid === n.basket_id ? " selected" : ""));
-      g.setAttribute("transform", "translate(" + n.x + "," + n.y + ")");
-      const c = document.createElementNS(ns, "circle");
-      c.setAttribute("r", n.r);
-      c.setAttribute("fill", n.fill);
-      c.setAttribute("stroke", "#FFFFFF");
-      c.setAttribute("stroke-width", "1.5");
-      g.appendChild(c);
-      (n.lines || []).forEach(function(ln) {
-        const t = document.createElementNS(ns, "text");
-        t.setAttribute("y", ln.dy_px);
-        t.setAttribute("text-anchor", "middle");
-        t.setAttribute("dominant-baseline", "central");
-        t.setAttribute("fill", n.ink);
-        t.setAttribute("font-size", ln.fs);
-        t.setAttribute("font-weight", ln.weight);
-        t.setAttribute("opacity", ln.opacity);
-        t.textContent = ln.text;
-        g.appendChild(t);
-      });
-      g.addEventListener("click", function() {
-        renderM1Detail(n.basket_id);
-        renderM1Bubbles();
-      });
-      m1Svg.appendChild(g);
-    });
-  }
-
-  if (btnL2 && btnCross) {
-    btnL2.addEventListener("click", function() {
-      m1Mode = "l2"; btnL2.classList.add("active"); btnCross.classList.remove("active"); renderM1Bubbles();
-    });
-    btnCross.addEventListener("click", function() {
-      m1Mode = "cross"; btnCross.classList.add("active"); btnL2.classList.remove("active"); renderM1Bubbles();
-    });
-  }
-  document.querySelectorAll(".chip-btn[data-bid]").forEach(function(btn) {
-    btn.addEventListener("click", function() { renderM1Detail(btn.getAttribute("data-bid")); });
+function escHtml(s) {
+  return String(s == null ? "—" : s).replace(/[&<>"']/g, function(c) {
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
   });
-  renderM1Bubbles();
+}
+function fmtDv(v) {
+  if (!v || v <= 0) return "—";
+  if (v >= 1e9) return "$" + (v / 1e9).toFixed(2) + "B";
+  if (v >= 1e6) return "$" + (v / 1e6).toFixed(1) + "M";
+  return "$" + (v / 1e3).toFixed(0) + "K";
+}
+function fmtPct(v, d) {
+  if (v == null || !isFinite(v)) return "—";
+  return (v > 0 ? "+" : "") + Number(v).toFixed(d === undefined ? 2 : d) + "%";
+}
+function getBucketPct(b) {
+  if (!b) return null;
+  if (currentColorMode === "dv") return b.dv_ret_1w_pct;
+  if (currentColorMode === "spy") {
+    const spy = M1_DATA.spy_ret_1w_pct;
+    return (b.avg_ret_1w_pct != null && spy != null) ? (b.avg_ret_1w_pct - spy) : b.avg_ret_1w_pct;
+  }
+  return b.avg_ret_1w_pct;
+}
+function colorForPct(pct) {
+  if (pct == null || !isFinite(pct)) return ["#E5E7EB", "#1C1F24"];
+  if (pct <= -2.5) return ["#B91C1C", "#FFFFFF"];
+  if (pct <= -1.5) return ["#DC2626", "#FFFFFF"];
+  if (pct <= -0.75) return ["#F87171", "#1C1F24"];
+  if (pct <= -0.25) return ["#FECACA", "#1C1F24"];
+  if (pct < 0.25) return ["#E5E7EB", "#1C1F24"];
+  if (pct < 0.75) return ["#BBF7D0", "#1C1F24"];
+  if (pct < 1.5) return ["#4ADE80", "#1C1F24"];
+  if (pct < 2.5) return ["#16A34A", "#1C1F24"];
+  return ["#166534", "#FFFFFF"];
+}
 
-  // ── Module 3: 27-Basket Table + Native SVG Interactive Dual-Track Chart ──
-  const m3 = DATA.module3_crowding || {};
+function setView(v) {
+  currentView = v;
+  document.getElementById("btn-view-bubble").classList.toggle("active", v === "bubble");
+  document.getElementById("btn-view-matrix").classList.toggle("active", v === "matrix");
+  document.getElementById("bubble-wrap").classList.toggle("hidden", v !== "bubble");
+  document.getElementById("matrix-wrap").classList.toggle("hidden", v !== "matrix");
+}
+function setTier(t) {
+  currentTier = t;
+  document.getElementById("btn-l2").classList.toggle("active", t === "l2");
+  document.getElementById("btn-cross").classList.toggle("active", t === "cross");
+  document.querySelectorAll(".tier-l2").forEach(function(el) { el.classList.toggle("hidden", t !== "l2"); });
+  document.querySelectorAll(".tier-cross").forEach(function(el) { el.classList.toggle("hidden", t !== "cross"); });
+  applyFilter();
+}
+function setColorMode(mode) {
+  currentColorMode = mode;
+  ["eq", "dv", "spy"].forEach(function(m) {
+    document.getElementById("btn-" + m).classList.toggle("active", m === mode);
+  });
+  document.querySelectorAll(".b-node").forEach(function(g) {
+    const b = BUCKET_MAP[g.dataset.bid];
+    if (!b) return;
+    const pct = getBucketPct(b);
+    const pair = colorForPct(pct);
+    const circ = g.querySelector(".b-fill");
+    if (circ) circ.setAttribute("fill", pair[0]);
+    g.querySelectorAll(".b-txt").forEach(function(t) { t.setAttribute("fill", pair[1]); });
+    const pctEl = g.querySelector(".b-txt-pct");
+    if (pctEl) pctEl.textContent = fmtPct(pct, 2);
+  });
+  document.querySelectorAll(".q-node").forEach(function(g) {
+    const b = BUCKET_MAP[g.dataset.bid];
+    if (!b) return;
+    const dot = g.querySelector(".q-dot");
+    if (dot) dot.setAttribute("fill", colorForPct(getBucketPct(b))[0]);
+  });
+  document.querySelectorAll(".m-tile").forEach(function(btn) {
+    const b = BUCKET_MAP[btn.dataset.bid];
+    if (!b) return;
+    const pct = getBucketPct(b);
+    const pair = colorForPct(pct);
+    btn.style.background = pair[0];
+    btn.style.color = pair[1];
+    const el = btn.querySelector(".mt-pct");
+    if (el) el.textContent = fmtPct(pct, 2);
+  });
+  if (selectedId && BUCKET_MAP[selectedId]) renderDetail(BUCKET_MAP[selectedId]);
+}
+function applyFilter() {
+  const onlyCrowd = document.getElementById("chk-crowd").checked;
+  const q = (document.getElementById("search-box").value || "").trim().toLowerCase();
+  function matchFn(b) {
+    if (!b) return false;
+    if (onlyCrowd && !b.crowd_covered) return false;
+    if (!q) return true;
+    return (b.label_zh || "").toLowerCase().includes(q) ||
+      (b.short_zh || "").toLowerCase().includes(q) ||
+      (b.basket_id || "").toLowerCase().includes(q) ||
+      (b.members || []).some(function(m) { return (m.symbol || "").toLowerCase().includes(q); });
+  }
+  document.querySelectorAll(".b-node, .q-node").forEach(function(g) {
+    g.classList.toggle("dimmed", !matchFn(BUCKET_MAP[g.dataset.bid]));
+  });
+  document.querySelectorAll(".m-tile").forEach(function(el) {
+    el.style.opacity = matchFn(BUCKET_MAP[el.dataset.bid]) ? "1" : "0.18";
+  });
+}
+function selectBucket(bid, forceTier) {
+  if (forceTier && forceTier !== currentTier) setTier(forceTier);
+  selectedId = bid;
+  document.querySelectorAll(".b-sel-ring, .q-sel").forEach(function(r) { r.setAttribute("opacity", "0"); });
+  document.querySelectorAll('.b-node[data-bid="' + bid + '"] .b-sel-ring').forEach(function(r) { r.setAttribute("opacity", "1"); });
+  document.querySelectorAll('.q-node[data-bid="' + bid + '"] .q-sel').forEach(function(r) { r.setAttribute("opacity", "1"); });
+  if (BUCKET_MAP[bid]) renderDetail(BUCKET_MAP[bid]);
+}
+function renderDetail(b) {
+  const pane = document.getElementById("bucket-detail");
+  if (!pane) return;
+  const pct = getBucketPct(b);
+  const modeLbl = currentColorMode === "dv" ? "成交额加权" : (currentColorMode === "spy" ? "相对SPY" : "等权");
+  const crowdStr = b.crowd_covered
+    ? "周度拥挤度 <strong>" + (b.crowding != null ? b.crowding.toFixed(2) : "—") + "</strong> · CoMo_20 <strong>" +
+      (b.s_como != null ? b.s_como.toFixed(2) : "—") + '</strong> · <span class="badge b-neutral">' +
+      escHtml(b.crowd_state_label || "已覆盖") + "</span>"
+    : '<span class="muted">未纳入周度27组拥挤度覆盖</span>';
+  const rows = (b.members || []).map(function(m) {
+    const cls = m.ret_1w_pct > 0 ? "pos" : (m.ret_1w_pct < 0 ? "neg" : "muted");
+    const warn = m.split_suspect ? ' <span class="badge b-warn">⚠️拆股隔离</span>' : "";
+    return "<tr><td><strong>" + escHtml(m.symbol) + "</strong>" + warn + "</td><td class='num'>" +
+      (m.close != null ? m.close.toFixed(2) : "—") + "</td><td class='num " + cls + "'>" +
+      fmtPct(m.ret_1w_pct, 2) + "</td><td class='num'>" + fmtDv(m.weekly_dv_usd) + "</td></tr>";
+  }).join("");
+  pane.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px">' +
+    '<h3 style="margin:0">' + escHtml(b.label_zh) + '</h3>' +
+    '<span class="' + (pct > 0 ? "pos" : (pct < 0 ? "neg" : "muted")) + '" style="font-size:17px;font-weight:800">' +
+    fmtPct(pct, 2) + ' <small style="font-size:11px;font-weight:500">(' + modeLbl + ')</small></span></div>' +
+    '<div class="sub" style="margin-bottom:8px">' + escHtml(b.parent_l1) + " · 成分 " + b.member_count +
+    " 只（涨 " + b.up_cnt + " / 跌 " + b.dn_cnt + "） · 周成交额 " + fmtDv(b.weekly_dv_usd) + "</div>" +
+    '<div style="padding:7px 10px;background:#F8FAFC;border:1px solid #E7E5E0;border-radius:8px;font-size:12.2px;margin-bottom:10px">' + crowdStr + "</div>" +
+    '<div class="tbl-wrap"><table><thead><tr><th>成分股</th><th class="num">周末收盘</th><th class="num">周涨跌</th><th class="num">周成交额</th></tr></thead>' +
+    "<tbody>" + rows + "</tbody></table></div>";
+}
+
+const tipEl = document.getElementById("hover-tip");
+function showTip(evt, bid) {
+  const b = BUCKET_MAP[bid];
+  if (!b || !tipEl) return;
+  const pct = getBucketPct(b);
+  const crowd = b.crowd_covered
+    ? "<br>拥挤 " + (b.crowding != null ? b.crowding.toFixed(1) : "—") +
+      " · CoMo " + (b.s_como != null ? b.s_como.toFixed(1) : "—") + " (" + escHtml(b.crowd_state_label) + ")"
+    : "";
+  tipEl.innerHTML = "<strong>" + escHtml(b.label_zh) + "</strong><br>周涨跌 " + fmtPct(pct, 2) +
+    " · 周成交额 " + fmtDv(b.weekly_dv_usd) + " · 涨" + b.up_cnt + "/跌" + b.dn_cnt + crowd;
+  tipEl.style.display = "block";
+  moveTip(evt);
+}
+function moveTip(evt) {
+  if (!tipEl) return;
+  const x = Math.min(window.innerWidth - 275, evt.clientX + 14);
+  const y = Math.min(window.innerHeight - 100, evt.clientY + 14);
+  tipEl.style.left = Math.max(8, x) + "px";
+  tipEl.style.top = Math.max(8, y) + "px";
+}
+function hideTip() { if (tipEl) tipEl.style.display = "none"; }
+
+(function() {
+  const wrap = document.getElementById("bubble-wrap");
+  if (!wrap) return;
+  let hoverBid = null;
+  wrap.addEventListener("click", function(ev) {
+    const node = ev.target && ev.target.closest ? ev.target.closest(".b-node") : null;
+    if (node && node.dataset.bid) selectBucket(node.dataset.bid);
+  });
+  wrap.addEventListener("mousemove", function(ev) {
+    const node = ev.target && ev.target.closest ? ev.target.closest(".b-node") : null;
+    const bid = node && node.dataset.bid ? node.dataset.bid : null;
+    if (bid) {
+      if (bid !== hoverBid) { hoverBid = bid; showTip(ev, bid); }
+      else { moveTip(ev); }
+    } else if (hoverBid) {
+      hoverBid = null; hideTip();
+    }
+  });
+  wrap.addEventListener("mouseleave", function() { hoverBid = null; hideTip(); });
+})();
+
+if (M1_DATA.l2 && M1_DATA.l2.length) {
+  selectBucket(M1_DATA.l2[0].id);
+}
+
+// ── Module 3: 27-Basket Table + Native SVG Interactive Dual-Track Chart ──
+(function() {
+  const m3 = WEEKLY_BUNDLE.m3 || {};
+  const sharedDates = m3.shared_dates || [];
+  const stMap = m3.st_map || {};
   const m3Tbody = document.getElementById("m3-tbody");
   const m3Svg = document.getElementById("m3-chart-svg");
   const m3Title = document.getElementById("m3-chart-title");
@@ -798,221 +1288,243 @@ _US_JS = r"""
   const btnMain = document.getElementById("btn-m3-main");
   const btnBench = document.getElementById("btn-m3-bench");
   const btnAll = document.getElementById("btn-m3-all");
+  if (!m3.available || !m3Tbody) return;
 
-  if (m3.available && m3Tbody) {
-    let m3Part = "MAIN_20";
-    let m3Win = 504;
-    let activeCode = (m3.baskets && m3.baskets.length) ? m3.baskets[0].code : null;
-    const byCode = {};
-    (m3.baskets || []).forEach(function(b) { byCode[b.code] = b; });
+  function fmtNum(v, d) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "—";
+    return Number(v).toFixed(d === undefined ? 2 : d);
+  }
+  function decodeStates(stEncoded) {
+    if (!stEncoded) return [];
+    if (Array.isArray(stEncoded)) return stEncoded;
+    return Array.from(String(stEncoded), function(ch) { return stMap[ch] != null ? stMap[ch] : ch; });
+  }
+  function decodeDelta(arr, scale) {
+    if (!arr || !arr.length) return [];
+    if (m3.series_enc !== "delta_fp") return arr;
+    const out = new Array(arr.length);
+    let prev = 0, started = false;
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (v === null || v === undefined) { out[i] = null; }
+      else {
+        const cur = started ? (prev + v) : v;
+        started = true; prev = cur;
+        out[i] = cur / scale;
+      }
+    }
+    return out;
+  }
 
-    function tierBadge(da) {
-      const t = da && da.tier ? da.tier : "normal";
-      const cls = t === "danger" ? "b-danger" : (t === "opportunity_s" ? "b-ok" : (t === "opportunity_a" ? "b-new" : (t === "warn" || t === "watch" ? "b-warn" : "")));
-      return '<span class="badge ' + cls + '">' + esc(da && da.label ? da.label : "常态") + "</span>";
+  let m3Part = "MAIN_20";
+  let m3Win = 504;
+  let activeCode = (m3.baskets && m3.baskets.length) ? m3.baskets[0].code : null;
+  const byCode = {};
+  (m3.baskets || []).forEach(function(b) { byCode[b.code] = b; });
+
+  function tierBadge(da) {
+    const t = da && da.tier ? da.tier : "normal";
+    const cls = t === "danger" ? "b-danger" : (t === "opportunity_s" ? "b-ok" : (t === "opportunity_a" ? "b-new" : (t === "warn" || t === "watch" ? "b-warn" : "")));
+    return '<span class="badge ' + cls + '">' + escHtml(da && da.label ? da.label : "常态") + "</span>";
+  }
+
+  function renderM3Table() {
+    const rows = (m3.baskets || []).filter(function(b) {
+      return m3Part === "ALL" || b.partition === m3Part;
+    });
+    m3Tbody.innerHTML = rows.map(function(b) {
+      const adm = b.admission && b.admission.status ? b.admission.status : "—";
+      const activeCls = b.code === activeCode ? "active-row" : "";
+      return '<tr class="' + activeCls + '" data-code="' + escHtml(b.code) + '">' +
+        '<td class="sym">' + escHtml(b.name) + ' <span class="muted" style="font-weight:400">' + escHtml(b.code) + "</span></td>" +
+        "<td>" + escHtml(b.state_label) + "</td>" +
+        "<td>" + tierBadge(b.dual_action) + "</td>" +
+        '<td class="num">' + fmtNum(b.crowding, 2) + "</td>" +
+        '<td class="num">' + fmtNum(b.s_como, 2) + "</td>" +
+        '<td class="num">' + fmtNum(b.crowd_4d_hi, 2) + "</td>" +
+        '<td class="num">' + fmtPct(b.dd60_pct, 1) + "</td>" +
+        '<td class="num">' + fmtNum(b.d_vol, 2) + "</td>" +
+        "<td>" + escHtml(adm) + "</td></tr>";
+    }).join("");
+    m3Tbody.querySelectorAll("tr[data-code]").forEach(function(tr) {
+      tr.addEventListener("click", function() {
+        activeCode = tr.getAttribute("data-code");
+        renderM3Table();
+        renderM3Chart();
+      });
+    });
+  }
+
+  function renderM3Chart() {
+    if (!m3.charts_available || !m3Svg || !activeCode) return;
+    const b = byCode[activeCode];
+    if (!b) return;
+    const ns = m3Svg.namespaceURI;
+    if (m3Tooltip) m3Tooltip.style.display = "none";
+    if (m3Title) m3Title.textContent = b.name + " (" + b.code + ") · " + (b.dual_action ? b.dual_action.label : "");
+    while (m3Svg.firstChild) m3Svg.removeChild(m3Svg.firstChild);
+
+    const raw = b.series;
+    const fullDates = raw ? (raw.d || sharedDates) : [];
+    if (!raw || !fullDates.length) {
+      if (m3Sub) m3Sub.textContent = "暂无走势数据";
+      const emptyTxt = document.createElementNS(ns, "text");
+      emptyTxt.setAttribute("x", "460"); emptyTxt.setAttribute("y", "155");
+      emptyTxt.setAttribute("text-anchor", "middle"); emptyTxt.setAttribute("font-size", "14");
+      emptyTxt.setAttribute("fill", "#64748B");
+      emptyTxt.textContent = "暂无走势数据";
+      m3Svg.appendChild(emptyTxt);
+      if (m3Const) m3Const.innerHTML = "";
+      return;
     }
 
-    function renderM3Table() {
-      const rows = (m3.baskets || []).filter(function(b) {
-        return m3Part === "ALL" || b.partition === m3Part;
-      });
-      m3Tbody.innerHTML = rows.map(function(b) {
-        const adm = b.admission && b.admission.status ? b.admission.status : "—";
-        const activeCls = b.code === activeCode ? "active-row" : "";
-        return '<tr class="' + activeCls + '" data-code="' + esc(b.code) + '">' +
-          '<td class="sym">' + esc(b.name) + ' <span class="muted" style="font-weight:400">' + esc(b.code) + "</span></td>" +
-          "<td>" + esc(b.state_label) + "</td>" +
-          "<td>" + tierBadge(b.dual_action) + "</td>" +
-          '<td class="num">' + fmtNum(b.crowding, 2) + "</td>" +
-          '<td class="num">' + fmtNum(b.s_como, 2) + "</td>" +
-          '<td class="num">' + fmtNum(b.crowd_4d_hi, 2) + "</td>" +
-          '<td class="num">' + fmtPct(b.dd60_pct, 1) + "</td>" +
-          '<td class="num">' + fmtNum(b.d_vol, 2) + "</td>" +
-          "<td>" + esc(adm) + "</td></tr>";
-      }).join("");
-      m3Tbody.querySelectorAll("tr[data-code]").forEach(function(tr) {
-        tr.addEventListener("click", function() {
-          activeCode = tr.getAttribute("data-code");
-          renderM3Table();
-          renderM3Chart();
-        });
-      });
+    const totalN = fullDates.length;
+    const startIdx = Math.max(0, totalN - m3Win);
+    const dates = fullDates.slice(startIdx);
+    const crowd = decodeDelta(raw.c, 100).slice(startIdx);
+    const como = decodeDelta(raw.s_como, 100).slice(startIdx);
+    const nav = decodeDelta(raw.nav_full, 10).slice(startIdx);
+    const states = decodeStates(raw.st).slice(startIdx);
+    const n = dates.length;
+    if (m3Sub) m3Sub.textContent = "区间 " + dates[0] + " → " + dates[n - 1] + "（" + n + " 交易日）· 蓝=拥挤度 紫=CoMo_20 灰=净值";
+
+    const W = 920, H = 300, padL = 44, padR = 52, padT = 18, padB = 30;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    function xAt(i) { return padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2); }
+    function yScore(v) { return padT + (1 - Math.max(0, Math.min(10, v)) / 10) * plotH; }
+
+    function rect(x, y, rw, rh, fill) {
+      const r = document.createElementNS(ns, "rect");
+      r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", rw); r.setAttribute("height", rh);
+      r.setAttribute("fill", fill);
+      m3Svg.appendChild(r);
+    }
+    rect(padL, yScore(10), plotW, yScore(8) - yScore(10), "#FEE2E2");
+    rect(padL, yScore(8), plotW, yScore(6.5) - yScore(8), "#FEF9C3");
+
+    [0, 2, 4, 6.5, 8, 10].forEach(function(lv) {
+      const y = yScore(lv);
+      const ln = document.createElementNS(ns, "line");
+      ln.setAttribute("x1", padL); ln.setAttribute("x2", W - padR);
+      ln.setAttribute("y1", y); ln.setAttribute("y2", y);
+      ln.setAttribute("stroke", lv === 8 ? "#EF4444" : (lv === 6.5 ? "#D97706" : "#E5E7EB"));
+      ln.setAttribute("stroke-dasharray", lv === 8 || lv === 6.5 ? "4 3" : "");
+      m3Svg.appendChild(ln);
+      const txt = document.createElementNS(ns, "text");
+      txt.setAttribute("x", padL - 6); txt.setAttribute("y", y + 4);
+      txt.setAttribute("text-anchor", "end"); txt.setAttribute("font-size", "10"); txt.setAttribute("fill", "#64748B");
+      txt.textContent = String(lv);
+      m3Svg.appendChild(txt);
+    });
+
+    function buildPath(arr, yFn) {
+      let dStr = "", open = false;
+      for (let i = 0; i < n; i++) {
+        const v = arr[i];
+        if (v === null || v === undefined || Number.isNaN(v)) { open = false; continue; }
+        dStr += (open ? "L" : "M") + xAt(i).toFixed(1) + "," + yFn(v).toFixed(1);
+        open = true;
+      }
+      return dStr;
     }
 
-    function renderM3Chart() {
-      if (!m3.charts_available || !m3Svg || !activeCode) return;
-      const b = byCode[activeCode];
-      if (!b) return;
-      const ns = m3Svg.namespaceURI;
-      if (m3Tooltip) m3Tooltip.style.display = "none";
-      if (m3Title) m3Title.textContent = b.name + " (" + b.code + ") · " + (b.dual_action ? b.dual_action.label : "");
-      while (m3Svg.firstChild) m3Svg.removeChild(m3Svg.firstChild);
-
-      const raw = b.series;
-      if (!raw || !(raw.d || []).length) {
-        if (m3Sub) m3Sub.textContent = "暂无走势数据";
-        const emptyTxt = document.createElementNS(ns, "text");
-        emptyTxt.setAttribute("x", "460"); emptyTxt.setAttribute("y", "155");
-        emptyTxt.setAttribute("text-anchor", "middle"); emptyTxt.setAttribute("font-size", "14");
-        emptyTxt.setAttribute("fill", "#64748B");
-        emptyTxt.textContent = "暂无走势数据";
-        m3Svg.appendChild(emptyTxt);
-        if (m3Const) m3Const.innerHTML = "";
-        return;
+    if (chkNav && chkNav.checked) {
+      const validNav = nav.filter(function(v) { return v !== null && v !== undefined; });
+      if (validNav.length >= 2) {
+        const mn = Math.min.apply(null, validNav), mx = Math.max.apply(null, validNav);
+        const span = (mx - mn) || 1;
+        const pNav = document.createElementNS(ns, "path");
+        pNav.setAttribute("d", buildPath(nav, function(v) { return padT + (1 - (v - mn) / span) * plotH; }));
+        pNav.setAttribute("fill", "none"); pNav.setAttribute("stroke", "#94A3B8"); pNav.setAttribute("stroke-width", "1.4");
+        m3Svg.appendChild(pNav);
       }
-      const totalN = raw.d.length;
-      const startIdx = Math.max(0, totalN - m3Win);
-      const dates = raw.d.slice(startIdx);
-      const crowd = (raw.c || []).slice(startIdx);
-      const como = (raw.s_como || []).slice(startIdx);
-      const nav = (raw.nav_full || []).slice(startIdx);
-      const states = (raw.st || []).slice(startIdx);
-      const n = dates.length;
-      if (m3Sub) m3Sub.textContent = "区间 " + dates[0] + " → " + dates[n - 1] + "（" + n + " 交易日）· 蓝=拥挤度 紫=CoMo_20 灰=净值";
+    }
+    if (chkComo && chkComo.checked) {
+      const pComo = document.createElementNS(ns, "path");
+      pComo.setAttribute("d", buildPath(como, yScore));
+      pComo.setAttribute("fill", "none"); pComo.setAttribute("stroke", "#7C3AED"); pComo.setAttribute("stroke-width", "1.8");
+      m3Svg.appendChild(pComo);
+    }
+    const pCrowd = document.createElementNS(ns, "path");
+    pCrowd.setAttribute("d", buildPath(crowd, yScore));
+    pCrowd.setAttribute("fill", "none"); pCrowd.setAttribute("stroke", "#1D4ED8"); pCrowd.setAttribute("stroke-width", "2.2");
+    m3Svg.appendChild(pCrowd);
 
-      const W = 920, H = 300, padL = 44, padR = 52, padT = 18, padB = 30;
-      const plotW = W - padL - padR, plotH = H - padT - padB;
+    [0, Math.floor((n - 1) / 2), n - 1].forEach(function(idx) {
+      const t = document.createElementNS(ns, "text");
+      t.setAttribute("x", xAt(idx)); t.setAttribute("y", H - 8);
+      t.setAttribute("text-anchor", idx === 0 ? "start" : (idx === n - 1 ? "end" : "middle"));
+      t.setAttribute("font-size", "10"); t.setAttribute("fill", "#64748B");
+      t.textContent = dates[idx];
+      m3Svg.appendChild(t);
+    });
 
-      function xAt(i) { return padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2); }
-      function yScore(v) { return padT + (1 - Math.max(0, Math.min(10, v)) / 10) * plotH; }
+    const cross = document.createElementNS(ns, "line");
+    cross.setAttribute("y1", padT); cross.setAttribute("y2", H - padB);
+    cross.setAttribute("stroke", "#334155"); cross.setAttribute("stroke-dasharray", "3 3");
+    cross.style.display = "none";
+    m3Svg.appendChild(cross);
 
-      // Warning bands: yellow [6.5..8.0], red [8.0..10.0]
-      function rect(x, y, rw, rh, fill) {
-        const r = document.createElementNS(ns, "rect");
-        r.setAttribute("x", x); r.setAttribute("y", y); r.setAttribute("width", rw); r.setAttribute("height", rh);
-        r.setAttribute("fill", fill);
-        m3Svg.appendChild(r);
+    const overlay = document.createElementNS(ns, "rect");
+    overlay.setAttribute("x", padL); overlay.setAttribute("y", padT);
+    overlay.setAttribute("width", plotW); overlay.setAttribute("height", plotH);
+    overlay.setAttribute("fill", "transparent");
+    overlay.addEventListener("mousemove", function(ev) {
+      const box = m3Svg.getBoundingClientRect();
+      const relX = (ev.clientX - box.left) * (W / box.width);
+      const idx = Math.max(0, Math.min(n - 1, Math.round(((relX - padL) / plotW) * Math.max(1, n - 1))));
+      const cx = xAt(idx);
+      cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.style.display = "";
+      if (m3Tooltip) {
+        m3Tooltip.style.display = "block";
+        m3Tooltip.innerHTML =
+          "<strong>" + escHtml(dates[idx]) + "</strong> · " + escHtml(states[idx] || "") + "<br>" +
+          "拥挤度：<strong>" + fmtNum(crowd[idx], 2) + "</strong> · CoMo_20：<strong>" + fmtNum(como[idx], 2) + "</strong><br>" +
+          "净值：" + fmtNum(nav[idx], 1);
       }
-      rect(padL, yScore(10), plotW, yScore(8) - yScore(10), "#FEE2E2");
-      rect(padL, yScore(8), plotW, yScore(6.5) - yScore(8), "#FEF9C3");
-
-      // Grid lines & Y axis labels (0..10)
-      [0, 2, 4, 6.5, 8, 10].forEach(function(lv) {
-        const y = yScore(lv);
-        const ln = document.createElementNS(ns, "line");
-        ln.setAttribute("x1", padL); ln.setAttribute("x2", W - padR);
-        ln.setAttribute("y1", y); ln.setAttribute("y2", y);
-        ln.setAttribute("stroke", lv === 8 ? "#EF4444" : (lv === 6.5 ? "#D97706" : "#E5E7EB"));
-        ln.setAttribute("stroke-dasharray", lv === 8 || lv === 6.5 ? "4 3" : "");
-        m3Svg.appendChild(ln);
-        const txt = document.createElementNS(ns, "text");
-        txt.setAttribute("x", padL - 6); txt.setAttribute("y", y + 4);
-        txt.setAttribute("text-anchor", "end"); txt.setAttribute("font-size", "10"); txt.setAttribute("fill", "#64748B");
-        txt.textContent = String(lv);
-        m3Svg.appendChild(txt);
-      });
-
-      function buildPath(arr, yFn) {
-        let dStr = "", open = false;
-        for (let i = 0; i < n; i++) {
-          const v = arr[i];
-          if (v === null || v === undefined || Number.isNaN(v)) { open = false; continue; }
-          dStr += (open ? "L" : "M") + xAt(i).toFixed(1) + "," + yFn(v).toFixed(1);
-          open = true;
-        }
-        return dStr;
-      }
-
-      if (chkNav && chkNav.checked) {
-        const validNav = nav.filter(function(v) { return v !== null && v !== undefined; });
-        if (validNav.length >= 2) {
-          const mn = Math.min.apply(null, validNav), mx = Math.max.apply(null, validNav);
-          const span = (mx - mn) || 1;
-          const pNav = document.createElementNS(ns, "path");
-          pNav.setAttribute("d", buildPath(nav, function(v) { return padT + (1 - (v - mn) / span) * plotH; }));
-          pNav.setAttribute("fill", "none"); pNav.setAttribute("stroke", "#94A3B8"); pNav.setAttribute("stroke-width", "1.4");
-          m3Svg.appendChild(pNav);
-        }
-      }
-
-      if (chkComo && chkComo.checked) {
-        const pComo = document.createElementNS(ns, "path");
-        pComo.setAttribute("d", buildPath(como, yScore));
-        pComo.setAttribute("fill", "none"); pComo.setAttribute("stroke", "#7C3AED"); pComo.setAttribute("stroke-width", "1.8");
-        m3Svg.appendChild(pComo);
-      }
-
-      const pCrowd = document.createElementNS(ns, "path");
-      pCrowd.setAttribute("d", buildPath(crowd, yScore));
-      pCrowd.setAttribute("fill", "none"); pCrowd.setAttribute("stroke", "#1D4ED8"); pCrowd.setAttribute("stroke-width", "2.2");
-      m3Svg.appendChild(pCrowd);
-
-      // X axis labels
-      [0, Math.floor((n - 1) / 2), n - 1].forEach(function(idx) {
-        const t = document.createElementNS(ns, "text");
-        t.setAttribute("x", xAt(idx)); t.setAttribute("y", H - 8);
-        t.setAttribute("text-anchor", idx === 0 ? "start" : (idx === n - 1 ? "end" : "middle"));
-        t.setAttribute("font-size", "10"); t.setAttribute("fill", "#64748B");
-        t.textContent = dates[idx];
-        m3Svg.appendChild(t);
-      });
-
-      // Interactive hover crosshair
-      const cross = document.createElementNS(ns, "line");
-      cross.setAttribute("y1", padT); cross.setAttribute("y2", H - padB);
-      cross.setAttribute("stroke", "#334155"); cross.setAttribute("stroke-dasharray", "3 3");
+    });
+    overlay.addEventListener("mouseleave", function() {
       cross.style.display = "none";
-      m3Svg.appendChild(cross);
-
-      const overlay = document.createElementNS(ns, "rect");
-      overlay.setAttribute("x", padL); overlay.setAttribute("y", padT);
-      overlay.setAttribute("width", plotW); overlay.setAttribute("height", plotH);
-      overlay.setAttribute("fill", "transparent");
-      overlay.addEventListener("mousemove", function(ev) {
-        const box = m3Svg.getBoundingClientRect();
-        const relX = (ev.clientX - box.left) * (W / box.width);
-        const idx = Math.max(0, Math.min(n - 1, Math.round(((relX - padL) / plotW) * Math.max(1, n - 1))));
-        const cx = xAt(idx);
-        cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.style.display = "";
-        if (m3Tooltip) {
-          m3Tooltip.style.display = "block";
-          m3Tooltip.innerHTML =
-            "<strong>" + esc(dates[idx]) + "</strong> · " + esc(states[idx] || "") + "<br>" +
-            "拥挤度：<strong>" + fmtNum(crowd[idx], 2) + "</strong> · CoMo_20：<strong>" + fmtNum(como[idx], 2) + "</strong><br>" +
-            "净值：" + fmtNum(nav[idx], 1);
-        }
-      });
-      overlay.addEventListener("mouseleave", function() {
-        cross.style.display = "none";
-        if (m3Tooltip) m3Tooltip.style.display = "none";
-      });
-      m3Svg.appendChild(overlay);
-
-      if (m3Const) {
-        const topC = b.constituents_top || [];
-        m3Const.innerHTML = topC.length
-          ? '<span class="muted">重仓成分股：</span>' + topC.slice(0, 12).map(function(c) {
-              const wt = c.rebalance_weight_pct != null ? " " + fmtNum(c.rebalance_weight_pct, 1) + "%" : "";
-              return '<span class="const-pill"><strong>' + esc(c.symbol) + "</strong>" + wt + "</span>";
-            }).join("")
-          : "";
-      }
-    }
-
-    function setPart(p, activeBtn) {
-      m3Part = p;
-      [btnMain, btnBench, btnAll].forEach(function(b) { if (b) b.classList.remove("active"); });
-      if (activeBtn) activeBtn.classList.add("active");
-      const first = (m3.baskets || []).find(function(b) { return m3Part === "ALL" || b.partition === m3Part; });
-      if (first) activeCode = first.code;
-      renderM3Table();
-      renderM3Chart();
-    }
-    if (btnMain) btnMain.addEventListener("click", function() { setPart("MAIN_20", btnMain); });
-    if (btnBench) btnBench.addEventListener("click", function() { setPart("BENCHMARK_7", btnBench); });
-    if (btnAll) btnAll.addEventListener("click", function() { setPart("ALL", btnAll); });
-    if (chkComo) chkComo.addEventListener("change", renderM3Chart);
-    if (chkNav) chkNav.addEventListener("change", renderM3Chart);
-    if (btn1y) btn1y.addEventListener("click", function() {
-      m3Win = 252; btn1y.classList.add("active"); if (btn2y) btn2y.classList.remove("active"); renderM3Chart();
+      if (m3Tooltip) m3Tooltip.style.display = "none";
     });
-    if (btn2y) btn2y.addEventListener("click", function() {
-      m3Win = 504; btn2y.classList.add("active"); if (btn1y) btn1y.classList.remove("active"); renderM3Chart();
-    });
+    m3Svg.appendChild(overlay);
 
+    if (m3Const) {
+      const topC = b.constituents_top || [];
+      m3Const.innerHTML = topC.length
+        ? '<span class="muted">重仓成分股：</span>' + topC.map(function(c) {
+            const sym = Array.isArray(c) ? c[0] : c.symbol;
+            const wtVal = Array.isArray(c) ? c[1] : c.rebalance_weight_pct;
+            const wt = wtVal != null ? " " + fmtNum(wtVal, 1) + "%" : "";
+            return '<span class="const-pill"><strong>' + escHtml(sym) + "</strong>" + wt + "</span>";
+          }).join("")
+        : "";
+    }
+  }
+
+  function setPart(p, activeBtn) {
+    m3Part = p;
+    [btnMain, btnBench, btnAll].forEach(function(b) { if (b) b.classList.remove("active"); });
+    if (activeBtn) activeBtn.classList.add("active");
+    const first = (m3.baskets || []).find(function(b) { return m3Part === "ALL" || b.partition === m3Part; });
+    if (first) activeCode = first.code;
     renderM3Table();
     renderM3Chart();
   }
+  if (btnMain) btnMain.addEventListener("click", function() { setPart("MAIN_20", btnMain); });
+  if (btnBench) btnBench.addEventListener("click", function() { setPart("BENCHMARK_7", btnBench); });
+  if (btnAll) btnAll.addEventListener("click", function() { setPart("ALL", btnAll); });
+  if (chkComo) chkComo.addEventListener("change", renderM3Chart);
+  if (chkNav) chkNav.addEventListener("change", renderM3Chart);
+  if (btn1y) btn1y.addEventListener("click", function() {
+    m3Win = 252; btn1y.classList.add("active"); if (btn2y) btn2y.classList.remove("active"); renderM3Chart();
+  });
+  if (btn2y) btn2y.addEventListener("click", function() {
+    m3Win = 504; btn2y.classList.add("active"); if (btn1y) btn1y.classList.remove("active"); renderM3Chart();
+  });
+
+  renderM3Table();
+  renderM3Chart();
 })();
 """
 
@@ -1030,11 +1542,12 @@ def render_us_weekly_html(payload: Mapping[str, Any], *, ai_overlay: Mapping[str
         else '<span class="meta-pill" style="color:#991B1B;border-color:#FECACA;background:#FEF2F2;">目标周校验：含降级项</span>'
     )
 
-    client_bundle = {
-        "as_of": as_of,
-        "module1_bubbles": payload.get("module1_bubbles") or {},
-        "module3_crowding": payload.get("module3_crowding") or {},
-    }
+    macro_strip = payload.get("macro_strip") or {}
+    spy_ret_1w = _extract_spy_ret_1w(macro_strip)
+    mod1_html, m1_compact = _render_module1(payload.get("module1_bubbles") or {}, spy_ret_1w)
+    mod3_raw = payload.get("module3_crowding") or {}
+    m3_compact = _compact_m3_payload(mod3_raw)
+    bundle_json = _serialize_multiline_bundle(as_of, m1_compact, m3_compact)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1057,13 +1570,16 @@ def render_us_weekly_html(payload: Mapping[str, Any], *, ai_overlay: Mapping[str
       {gate_badge}
     </div>
   </header>
-  {_render_macro_strip(payload.get("macro_strip") or {})}
+  {_render_macro_strip(macro_strip)}
   {_render_ai_overlay(ai_overlay)}
-  {_render_module1(payload.get("module1_bubbles") or {})}
+  {mod1_html}
   {_render_module2(payload.get("module2_prosperity") or {})}
-  {_render_module3(payload.get("module3_crowding") or {})}
+  {_render_module3(mod3_raw)}
 </main>
-<script id="weekly-us-data" type="application/json">{_safe_json(client_bundle)}</script>
+<div id="hover-tip"></div>
+<script id="weekly-us-data" type="application/json">
+{bundle_json}
+</script>
 <script>{_US_JS}</script>
 </body>
 </html>
