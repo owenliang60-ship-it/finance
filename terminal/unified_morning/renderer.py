@@ -688,15 +688,20 @@ def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | No
         }
         for ap in aps:
             s = ap.get("summary") or {}
-            act = ap.get("stop_action") or "—"
+            is_unavail = ap.get("status") not in (None, "ok") and not ap.get("stop_action")
+            act = "数据不可用" if is_unavail else (ap.get("stop_action") or "—")
             state = ap.get("stop_state") or ""
-            act_cls = state_cls_map.get(
-                state,
-                "b-panic" if "双破" in act else ("b-climax" if "清一半" in act else "b-bull"),
-            )
+            if is_unavail:
+                act_cls = "b-neutral"
+            else:
+                act_cls = state_cls_map.get(
+                    state,
+                    "b-panic" if "双破" in act else ("b-climax" if "清一半" in act else "b-bull"),
+                )
+            note_text = ap.get("stop_note") or (ap.get("reason") if is_unavail else "")
             note_html = (
-                f"<div class='muted' style='font-size:11px;margin-top:2px'>{_esc(ap.get('stop_note'))}</div>"
-                if ap.get("stop_note")
+                f"<div class='muted' style='font-size:11px;margin-top:2px'>{_esc(note_text)}</div>"
+                if note_text
                 else ""
             )
             ap_rows += (

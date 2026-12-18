@@ -667,6 +667,20 @@ def test_renderer_top_alerts_only_fire_on_new_stop_trigger():
     assert "🚨 清一半 (50%)" in banner
     assert "当日 ST 翻空" in banner
 
+    # Explicit stop_is_new_trigger=False must override keyword in stop_action
+    payload_override = {
+        "module_3_macro": {
+            "active_positions": [{
+                "ticker": "SOXX",
+                "close": 148.78,
+                "stop_action": "⚠️ 清一半",
+                "stop_is_new_trigger": False,
+                "summary": {"st_dir": "做多", "cow_dir": "做空"},
+            }],
+        }
+    }
+    assert _render_top_alerts(payload_override) == ""
+
     # Legacy payload without stop_is_new_trigger falls back to stop_action check
     payload_legacy = {
         "module_3_macro": {
@@ -679,3 +693,23 @@ def test_renderer_top_alerts_only_fire_on_new_stop_trigger():
         }
     }
     assert "NVDA" in _render_top_alerts(payload_legacy)
+
+    # Unavailable holding renders neutral badge (never misleading green b-bull)
+    from terminal.unified_morning.renderer import _render_module_3
+    m3_html = _render_module_3({
+        "active_positions": [{
+            "ticker": "000660",
+            "market": "KR",
+            "category": "Fundamental",
+            "status": "unavailable",
+            "reason": "TradingView 缺失",
+        }],
+        "benchmarks": [],
+        "volume_concentration": {"available": False, "reason": "test"},
+        "crypto_breadth": {"available": False, "reason": "test"},
+        "vol_env": {"available": False, "reason": "test"},
+        "semi_vol": {"available": False, "reason": "test"},
+    }, ai_overlay=None)
+    assert "b-neutral" in m3_html
+    assert "数据不可用" in m3_html
+    assert "b-bull" not in m3_html

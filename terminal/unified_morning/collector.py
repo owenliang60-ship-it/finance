@@ -1439,7 +1439,7 @@ def collect_unified_payload(
 
     sg_tz = timezone(timedelta(hours=8))
     effective_now_sg_date = (
-        date.fromisoformat(trade_date) + timedelta(days=1)
+        date.fromisoformat(as_of[:10]) + timedelta(days=1)
         if as_of
         else datetime.now(sg_tz).date()
     )
