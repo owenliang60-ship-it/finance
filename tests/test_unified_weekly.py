@@ -1136,14 +1136,25 @@ def test_us_weekly_compact_encoding_lossless_shared_dates_custom_axis_and_unknow
             else:
                 cur = (prev + v) if started else v
                 started, prev = True, cur
-                out.append(round(cur / scale, 2 if scale == 100 else 1))
+                out.append(round(cur / scale, 2))
         return out
 
     assert m3["series_enc"] == "delta_fp"
-    assert _dec_delta(by_code["B1"]["series"]["nav_full"], 10) == [150.1, 152.3, 155.6]
+    assert _dec_delta(by_code["B1"]["series"]["nav_full"], 100) == [150.12, 152.34, 155.56]
     assert _dec_delta(by_code["B1"]["series"]["c"], 100) == [7.81, 8.11, 8.44]
     assert _dec_delta(by_code["B1"]["series"]["s_como"], 100) == [7.5, 7.9, 8.2]
-    assert by_code["B1"]["constituents_top"] == [["NVDA", 12.3]]
+    assert by_code["B1"]["constituents_top"] == [["NVDA", 12.34]]
+
+    # Direct delta_fp edge cases: leading None, consecutive middle Nones + recovery, empty, single-point
+    from terminal.unified_weekly.us_renderer import _encode_delta_fp
+    for seq in (
+        [],
+        [100.05],
+        [None],
+        [None, 10.25, None, None, 10.75, 9.50],
+    ):
+        enc = _encode_delta_fp(seq, 100)
+        assert _dec_delta(enc, 100) == seq
 
 
 def test_render_crypto_weekly_html_visual_contract_and_escape():

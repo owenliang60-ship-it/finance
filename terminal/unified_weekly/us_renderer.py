@@ -661,7 +661,7 @@ def _compact_m3_payload(mod3: Mapping[str, Any]) -> dict[str, Any]:
         da = b.get("dual_action") or {}
         adm = b.get("admission") or {}
         const_compact = [
-            [str(c.get("symbol") or ""), _round_opt(c.get("rebalance_weight_pct"), 1)]
+            [str(c.get("symbol") or ""), c.get("rebalance_weight_pct")]
             for c in (b.get("constituents_top") or [])[:12]
         ]
         ser = b.get("series")
@@ -673,7 +673,7 @@ def _compact_m3_payload(mod3: Mapping[str, Any]) -> dict[str, Any]:
                 compact_ser["d"] = list(d_tuple)
             compact_ser["c"] = _encode_delta_fp(ser.get("c") or [], 100)
             compact_ser["s_como"] = _encode_delta_fp(ser.get("s_como") or [], 100)
-            compact_ser["nav_full"] = _encode_delta_fp(ser.get("nav_full") or [], 10)
+            compact_ser["nav_full"] = _encode_delta_fp(ser.get("nav_full") or [], 100)
             compact_ser["st"] = "".join(_encode_state(v) for v in (ser.get("st") or []))
 
         compact_baskets.append({
@@ -1383,7 +1383,7 @@ if (M1_DATA.l2 && M1_DATA.l2.length) {
     const dates = fullDates.slice(startIdx);
     const crowd = decodeDelta(raw.c, 100).slice(startIdx);
     const como = decodeDelta(raw.s_como, 100).slice(startIdx);
-    const nav = decodeDelta(raw.nav_full, 10).slice(startIdx);
+    const nav = decodeDelta(raw.nav_full, 100).slice(startIdx);
     const states = decodeStates(raw.st).slice(startIdx);
     const n = dates.length;
     if (m3Sub) m3Sub.textContent = "区间 " + dates[0] + " → " + dates[n - 1] + "（" + n + " 交易日）· 蓝=拥挤度 紫=CoMo_20 灰=净值";
