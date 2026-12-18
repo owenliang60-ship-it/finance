@@ -405,13 +405,17 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
     stale_m = mod3.get("stale_members") or []
     charts_ok = bool(mod3.get("charts_available"))
 
+    watch_cnt = int(tc.get("warn") or 0) + int(tc.get("watch") or 0)
+    na_cnt = int(tc.get("na") or 0)
+    na_pill = f'<div class="tier-pill t-na">未准入/待定 <strong>{na_cnt}</strong></div>' if na_cnt > 0 else ""
     banner = (
         '<div class="tier-banner">'
         f'<div class="tier-pill t-danger">红灯+高抱团 <strong>{int(tc.get("danger") or 0)}</strong></div>'
         f'<div class="tier-pill t-opps">E7 S级错杀 <strong>{int(tc.get("opportunity_s") or 0)}</strong></div>'
         f'<div class="tier-pill t-oppa">E7 A级分化 <strong>{int(tc.get("opportunity_a") or 0)}</strong></div>'
-        f'<div class="tier-pill t-watch">升温/观察 <strong>{int(tc.get("watch") or 0)}</strong></div>'
+        f'<div class="tier-pill t-watch">升温/观察 <strong>{watch_cnt}</strong></div>'
         f'<div class="tier-pill t-norm">常态 <strong>{int(tc.get("normal") or 0)}</strong></div>'
+        f"{na_pill}"
         "</div>"
     )
 
@@ -486,7 +490,7 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
           <th>双轨行动</th>
           <th>拥挤度</th>
           <th>CoMo_20</th>
-          <th>4日高点</th>
+          <th>高位四维综合分</th>
           <th>60日回撤</th>
           <th>交易量得分</th>
           <th>季度准入</th>
@@ -791,7 +795,7 @@ _US_JS = r"""
 
     function tierBadge(da) {
       const t = da && da.tier ? da.tier : "normal";
-      const cls = t === "danger" ? "b-danger" : (t === "opportunity_s" ? "b-ok" : (t === "opportunity_a" ? "b-new" : (t === "watch" ? "b-warn" : "")));
+      const cls = t === "danger" ? "b-danger" : (t === "opportunity_s" ? "b-ok" : (t === "opportunity_a" ? "b-new" : (t === "warn" || t === "watch" ? "b-warn" : "")));
       return '<span class="badge ' + cls + '">' + esc(da && da.label ? da.label : "常态") + "</span>";
     }
 
@@ -825,9 +829,24 @@ _US_JS = r"""
     function renderM3Chart() {
       if (!m3.charts_available || !m3Svg || !activeCode) return;
       const b = byCode[activeCode];
-      if (!b || !b.series || !(b.series.d || []).length) return;
+      if (!b) return;
       const ns = m3Svg.namespaceURI;
+      if (m3Tooltip) m3Tooltip.style.display = "none";
+      if (m3Title) m3Title.textContent = b.name + " (" + b.code + ") · " + (b.dual_action ? b.dual_action.label : "");
+      while (m3Svg.firstChild) m3Svg.removeChild(m3Svg.firstChild);
+
       const raw = b.series;
+      if (!raw || !(raw.d || []).length) {
+        if (m3Sub) m3Sub.textContent = "暂无走势数据";
+        const emptyTxt = document.createElementNS(ns, "text");
+        emptyTxt.setAttribute("x", "460"); emptyTxt.setAttribute("y", "155");
+        emptyTxt.setAttribute("text-anchor", "middle"); emptyTxt.setAttribute("font-size", "14");
+        emptyTxt.setAttribute("fill", "#64748B");
+        emptyTxt.textContent = "暂无走势数据";
+        m3Svg.appendChild(emptyTxt);
+        if (m3Const) m3Const.innerHTML = "";
+        return;
+      }
       const totalN = raw.d.length;
       const startIdx = Math.max(0, totalN - m3Win);
       const dates = raw.d.slice(startIdx);
@@ -836,14 +855,10 @@ _US_JS = r"""
       const nav = (raw.nav_full || []).slice(startIdx);
       const states = (raw.st || []).slice(startIdx);
       const n = dates.length;
-      if (!n) return;
-
-      if (m3Title) m3Title.textContent = b.name + " (" + b.code + ") · " + (b.dual_action ? b.dual_action.label : "");
       if (m3Sub) m3Sub.textContent = "区间 " + dates[0] + " → " + dates[n - 1] + "（" + n + " 交易日）· 蓝=拥挤度 紫=CoMo_20 灰=净值";
 
       const W = 920, H = 300, padL = 44, padR = 52, padT = 18, padB = 30;
       const plotW = W - padL - padR, plotH = H - padT - padB;
-      while (m3Svg.firstChild) m3Svg.removeChild(m3Svg.firstChild);
 
       function xAt(i) { return padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2); }
       function yScore(v) { return padT + (1 - Math.max(0, Math.min(10, v)) / 10) * plotH; }

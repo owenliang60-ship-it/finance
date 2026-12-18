@@ -224,7 +224,7 @@ def _sample_crowding_summary(as_of: str = "2026-12-11") -> dict:
         "counts": {"unknown_asof": 0, "unadmitted_triggered": 0},
         "signals": {
             "l1_semiconductor": {
-                "cls": "hot_alert",
+                "cls": "HOT",
                 "n_hit_days": 2,
                 "last_hit_day": as_of,
                 "active_at_as_of": True,
@@ -427,11 +427,22 @@ def test_resolve_us_target_week_normal_holidays_and_missing_db(tmp_path):
         assert missing["expected_week_end"] == "2027-01-08"
         assert missing["week_end_in_db"] is False
 
-        # Explicit as_of resolves MAX(date) <= as_of
+        # Explicit as_of on Sat 2026-12-12 resolves to Fri 2026-12-11 (in DB)
         explicit = resolve_us_target_week(conn, as_of="2026-12-12")
         assert explicit["week_end"] == "2026-12-11"
         assert explicit["week_end_in_db"] is True
         assert explicit["prosperity_saturday"] == "2026-12-12"
+
+        # Explicit as_of for a missing week must NOT silently fall back to an earlier week
+        conn_short = sqlite3.connect(":memory:")
+        conn_short.execute("CREATE TABLE daily_price (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        conn_short.execute("INSERT INTO daily_price VALUES ('SPY', '2026-12-04', 500, 500, 500, 500, 1)")
+        conn_short.execute("INSERT INTO daily_price VALUES ('SPY', '2026-12-11', 510, 510, 510, 510, 1)")
+        missing_asof = resolve_us_target_week(conn_short, as_of="2026-12-18")
+        assert missing_asof["expected_week_end"] == "2026-12-18"
+        assert missing_asof["week_end"] == "2026-12-18"
+        assert missing_asof["week_end_in_db"] is False
+        conn_short.close()
     finally:
         conn.close()
 
@@ -474,9 +485,10 @@ def test_sync_cloud_weekly_cache_writes_present_and_unlinks_missing_stale(tmp_pa
     assert written["prosperity_reconcile"] is None
     assert not stale_series.exists()
     assert not stale_reconcile.exists()
-    # Remote script must target exact dates 2026-12-11 and 2026-12-12
+    # Remote script must target exact dates 2026-12-11, 2026-12-12, and exact prev_sat 2026-12-05 (no glob fallback)
     remote_script = captured_cmds[0][-1]
-    assert "2026-12-12" in remote_script and "2026-12-11" in remote_script
+    assert "2026-12-12" in remote_script and "2026-12-11" in remote_script and "2026-12-05" in remote_script
+    assert "ledger_dir.glob" not in remote_script
 
     # Crypto sync: missing file also deletes stale local crypto_weekly.json
     stale_crypto = cache_dir / "crypto_weekly.json"
@@ -572,6 +584,7 @@ def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_pat
         cut=0,
         unavailable={"MU": "split_suspect"},
     )
+    curr_ledger = {"as_of": "2026-12-12", "items": {}, "pool_members": ["NVDA", "MU"]}
     prev_ledger = {"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}
     reconcile = {"NVDA": {"status": "verified"}, "MU": {"status": "mismatch"}}
 
@@ -579,7 +592,7 @@ def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_pat
         db_path,
         pool_data=pool,
         momentum_data=mom,
-        ledger_data={"as_of": "2026-12-12", "items": {}},
+        ledger_data=curr_ledger,
         prev_ledger_data=prev_ledger,
         reconcile_data=reconcile,
         expected_saturday="2026-12-12",
@@ -597,6 +610,40 @@ def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_pat
     assert res["reconcile_summary"]["mismatch_count"] == 1
     assert res["unscored_pool"] and res["unscored_pool"][0]["symbol"] == "MU"
     assert "拆股" in res["unscored_pool"][0]["reason_label"]
+
+    # Two-weeks-old prev_ledger (2026-11-28 instead of 2026-12-05) -> MUST be diff_available=False
+    res_two_weeks_old = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=pool,
+        momentum_data=mom,
+        ledger_data=curr_ledger,
+        prev_ledger_data={"as_of": "2026-11-28", "pool_members": ["NVDA", "OLDX"]},
+        reconcile_data=None,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_two_weeks_old["available"] is True
+    assert res_two_weeks_old["diff_available"] is False
+
+    # Current week ledger missing pool_members -> MUST be diff_available=False
+    res_curr_no_members = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=pool,
+        momentum_data=mom,
+        ledger_data={"as_of": "2026-12-12", "items": {}},
+        prev_ledger_data=prev_ledger,
+        reconcile_data=None,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_curr_no_members["available"] is True
+    assert res_curr_no_members["diff_available"] is False
 
     # Missing previous ledger -> diff_available=False (never pretend unchanged)
     res_no_prev = collect_prosperity_momentum_weekly(
@@ -671,6 +718,7 @@ def test_collect_crowding_como_weekly_gate_dvol_label_and_series_fallback():
     semi = next(b for b in ok["baskets"] if b["code"] == "l1_semiconductor")
     assert semi["dual_action"]["code"] == "HOT_CROWDED_HIGH_COMO"
     assert semi["series"]["d"] == ["2026-12-09", "2026-12-10", "2026-12-11"]
+    assert ok["triggered_signals"][0]["cls_label"] == "真过热"
 
     # Missing series degrades cleanly to table-only
     degraded = collect_crowding_como_weekly(
@@ -718,6 +766,9 @@ def test_collect_us_weekly_payload_end_to_end_and_gate_errors(tmp_path):
     cache_dir.mkdir()
     (cache_dir / "prosperity_pool.json").write_text(json.dumps(_sample_pool("2026-12-12")), encoding="utf-8")
     (cache_dir / "prosperity_momentum.json").write_text(json.dumps(_sample_momentum("2026-12-12", "2026-12-11")), encoding="utf-8")
+    (cache_dir / "prosperity_ledger.json").write_text(
+        json.dumps({"as_of": "2026-12-12", "items": {}, "pool_members": ["NVDA", "MU"]}), encoding="utf-8"
+    )
     (cache_dir / "prosperity_prev_ledger.json").write_text(
         json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
     )
@@ -793,6 +844,9 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
     assert "</script><!--bad-->" not in html_no_ai
     assert "交易量得分" in html_no_ai
     assert "波动分位" not in html_no_ai
+    assert "高位四维综合分" in html_no_ai
+    assert "4日高点" not in html_no_ai
+    assert "暂无走势数据" in html_no_ai
     assert 'id="m1-bubble-svg"' in html_no_ai
     assert 'id="m1-detail-panel"' in html_no_ai
     assert 'id="m3-basket-table"' in html_no_ai
@@ -814,6 +868,12 @@ def test_render_us_weekly_html_visual_contract_xss_escape_and_degradation(tmp_pa
     payload_deg["module3_crowding"] = {"available": False, "reason": "缺少拥挤度缓存"}
     html_deg = render_us_weekly_html(payload_deg)
     assert "缺少景气缓存" in html_deg and "缺少拥挤度缓存" in html_deg
+
+    # Module 3 banner includes na badge when tier_counts['na'] > 0
+    payload_na = json.loads(json.dumps(payload))
+    payload_na["module3_crowding"]["tier_counts"]["na"] = 2
+    html_na = render_us_weekly_html(payload_na)
+    assert "未准入/待定" in html_na and "<strong>2</strong>" in html_na
 
 
 def test_render_crypto_weekly_html_visual_contract_and_escape():
@@ -876,6 +936,9 @@ def test_unified_weekly_cli_us_collect_render_and_strict_gate_exit_3(tmp_path, c
     # 2. Seed valid caches -> collect + summary + render exits 0
     (cache_dir / "prosperity_pool.json").write_text(json.dumps(_sample_pool("2026-12-12")), encoding="utf-8")
     (cache_dir / "prosperity_momentum.json").write_text(json.dumps(_sample_momentum("2026-12-12", "2026-12-11")), encoding="utf-8")
+    (cache_dir / "prosperity_ledger.json").write_text(
+        json.dumps({"as_of": "2026-12-12", "items": {}, "pool_members": ["NVDA", "MU"]}), encoding="utf-8"
+    )
     (cache_dir / "prosperity_prev_ledger.json").write_text(
         json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
     )
@@ -966,3 +1029,88 @@ def test_unified_weekly_cli_crypto_strict_gate_and_render(tmp_path, capsys):
     assert rc_ok == 0
     assert out_json.is_file() and out_summary.is_file() and out_html2.is_file()
     assert "Crypto 统一周报" in out_html2.read_text(encoding="utf-8")
+
+
+def test_unified_weekly_cli_explicit_as_of_missing_week_exits_3(tmp_path, capsys):
+    from scripts import unified_weekly_report as cli
+
+    # DB only goes up to 2026-12-11
+    db_path = tmp_path / "short.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE daily_price (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL);
+        CREATE TABLE stock_splits (symbol TEXT, date TEXT, numerator REAL, denominator REAL);
+        CREATE TABLE theme_baskets (basket_id TEXT, label_zh TEXT, tier TEXT, parent_l1_id TEXT, sort_order INT, is_active INT);
+        CREATE TABLE stock_themes (symbol TEXT, l2_id TEXT, in_us_basket_calc INT);
+        CREATE TABLE stock_cross_themes (symbol TEXT, theme_id TEXT);
+        INSERT INTO daily_price VALUES ('SPY', '2026-12-04', 500, 500, 500, 500, 100);
+        INSERT INTO daily_price VALUES ('SPY', '2026-12-11', 510, 510, 510, 510, 100);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    out_html = tmp_path / "missing_week.html"
+    rc = cli.main(
+        [
+            "--kind", "us",
+            "--db", str(db_path),
+            "--cache-dir", str(cache_dir),
+            "--as-of", "2026-12-18",
+            "--collect",
+            "--render",
+            "--out-html", str(out_html),
+        ]
+    )
+    assert rc == 3
+    assert not out_html.exists()
+    assert "2026-12-18" in capsys.readouterr().err
+
+
+def test_unified_weekly_cli_standalone_render_enforces_strict_week_gate(tmp_path):
+    from scripts import unified_weekly_report as cli
+
+    # 1. Stale US JSON (as_of=2026-12-04 when target week is 2026-12-11)
+    stale_us = tmp_path / "stale_us.json"
+    stale_us.write_text(
+        json.dumps({"kind": "us", "as_of": "2026-12-04", "gate_passed": True, "week": {"week_end": "2026-12-04"}}),
+        encoding="utf-8",
+    )
+    out_us = tmp_path / "us_standalone.html"
+    rc_us_block = cli.main(
+        ["--kind", "us", "--render", "--input", str(stale_us), "--out-html", str(out_us)],
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+    )
+    assert rc_us_block == 3
+    assert not out_us.exists()
+
+    rc_us_allow = cli.main(
+        ["--kind", "us", "--render", "--input", str(stale_us), "--allow-stale", "--out-html", str(out_us)],
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+    )
+    assert rc_us_allow == 0
+    assert out_us.is_file()
+
+    # 2. Stale Crypto JSON (as_of=2026-12-07 when target cutoff is 2026-12-14)
+    stale_crypto = tmp_path / "stale_crypto.json"
+    stale_crypto.write_text(
+        json.dumps({"kind": "crypto", "available": True, "gate_passed": True, "as_of": "2026-12-07", "week_end": "2026-12-07"}),
+        encoding="utf-8",
+    )
+    out_cr = tmp_path / "crypto_standalone.html"
+    rc_cr_block = cli.main(
+        ["--kind", "crypto", "--render", "--input", str(stale_crypto), "--out-html", str(out_cr)],
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert rc_cr_block == 3
+    assert not out_cr.exists()
+
+    rc_cr_allow = cli.main(
+        ["--kind", "crypto", "--render", "--input", str(stale_crypto), "--allow-stale", "--out-html", str(out_cr)],
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert rc_cr_allow == 0
+    assert out_cr.is_file()

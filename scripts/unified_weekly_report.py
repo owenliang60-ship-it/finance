@@ -19,11 +19,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.crypto_weekly_report import resolve_cutoff as crypto_resolve_cutoff  # noqa: E402
-from scripts.theme_crowding_weekly import SHANGHAI  # noqa: E402
+from scripts.theme_crowding_weekly import SHANGHAI, expected_week_end  # noqa: E402
 from terminal.unified_morning.collector import _load_json_optional  # noqa: E402
 from terminal.unified_weekly.collector import (  # noqa: E402
     DEFAULT_MARKET_DB,
     DEFAULT_WEEKLY_CACHE_DIR,
+    _expected_us_week_end_for_as_of,
     collect_crypto_weekly_payload,
     collect_us_weekly_payload,
     summarize_crypto_weekly,
@@ -118,6 +119,35 @@ def main(argv: Sequence[str] | None = None, *, now_shanghai: datetime | None = N
             if args.input is None:
                 parser.error("--render requires --input when --collect is not specified")
             payload = json.loads(args.input.read_text(encoding="utf-8"))
+            if not args.allow_stale:
+                if args.kind == "us":
+                    expected_end = (
+                        _expected_us_week_end_for_as_of(args.as_of)
+                        if args.as_of
+                        else expected_week_end(clock).isoformat()
+                    )
+                    if payload.get("gate_passed") is not True or str(payload.get("as_of") or "") != expected_end:
+                        print(
+                            f"Strict week gate BLOCKED (us render): expected as_of={expected_end} & gate_passed=True, "
+                            f"got as_of={payload.get('as_of')} gate_passed={payload.get('gate_passed')}",
+                            file=sys.stderr,
+                        )
+                        return 3
+                else:
+                    expected_cutoff_date = crypto_resolve_cutoff(
+                        as_of=args.as_of, now=clock.astimezone(timezone.utc)
+                    ).strftime("%Y-%m-%d")
+                    if (
+                        payload.get("available") is not True
+                        or payload.get("gate_passed") is not True
+                        or str(payload.get("as_of") or "") != expected_cutoff_date
+                    ):
+                        print(
+                            f"Strict week gate BLOCKED (crypto render): expected as_of={expected_cutoff_date} & available=True, "
+                            f"got as_of={payload.get('as_of')} available={payload.get('available')}",
+                            file=sys.stderr,
+                        )
+                        return 3
         ai_overlay = _load_json_optional(args.ai_overlay)
         html_doc = (
             render_us_weekly_html(payload, ai_overlay=ai_overlay)

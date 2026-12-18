@@ -29,13 +29,13 @@ from backtest.research.momentum_board import (
     exit_label,
 )
 from backtest.theme_crowding.engine import classify_dual_track_action
-from backtest.theme_crowding.weekly import MAIN_20_IDS
+from backtest.theme_crowding.weekly import MAIN_20_IDS, _SIGNAL_LABELS
 from scripts.crypto_weekly_report import (
     format_amount as crypto_format_amount,
     resolve_cutoff as crypto_resolve_cutoff,
     symbol_label as crypto_symbol_label,
 )
-from scripts.theme_crowding_weekly import SHANGHAI, expected_week_end
+from scripts.theme_crowding_weekly import NYSE_CLOSED_FRIDAYS, SHANGHAI, expected_week_end
 from src.data.prosperity_delivery import pool_diff
 from terminal.unified_morning.bubble_layout import layout_bubbles, short_label_for
 from terminal.unified_morning.collector import (
@@ -66,13 +66,19 @@ US_CACHE_KEYS: tuple[str, ...] = (
 )
 CRYPTO_CACHE_KEYS: tuple[str, ...] = ("crypto_weekly",)
 
-CROWDING_SIGNAL_LABELS: dict[str, str] = {
-    "hot_alert": "过热警示",
-    "e7_s": "E7 S级错杀",
-    "e7_a": "E7 A级分化",
-    "e7_na": "E7 放量回调(抱团不足)",
-    "warm_watch": "升温观察",
-}
+CROWDING_SIGNAL_LABELS: dict[str, str] = dict(_SIGNAL_LABELS)
+
+
+def _expected_us_week_end_for_as_of(as_of_iso: str) -> str:
+    """Resolve the exact expected US week-end date for an explicit --as-of without DB fallback."""
+    d = date.fromisoformat(as_of_iso[:10])
+    if d.weekday() >= 5:
+        friday = d - timedelta(days=d.weekday() - 4)
+        end = friday - timedelta(days=1) if friday.isoformat() in NYSE_CLOSED_FRIDAYS else friday
+        return end.isoformat()
+    if d.weekday() == 4 and d.isoformat() in NYSE_CLOSED_FRIDAYS:
+        return (d - timedelta(days=1)).isoformat()
+    return d.isoformat()
 
 
 def _shanghai_now(now_shanghai: datetime | None = None) -> datetime:
@@ -106,23 +112,15 @@ def resolve_us_target_week(
     if as_of is None:
         clock = _shanghai_now(now_shanghai)
         expected_end = expected_week_end(clock).isoformat()
-        hit = conn.execute(
-            "SELECT 1 FROM daily_price WHERE symbol = 'SPY' AND date = ? LIMIT 1",
-            (expected_end,),
-        ).fetchone()
-        week_end_in_db = hit is not None
-        week_end = expected_end
     else:
-        target = as_of[:10]
-        row = conn.execute(
-            "SELECT MAX(date) FROM daily_price WHERE symbol = 'SPY' AND date <= ?",
-            (target,),
-        ).fetchone()
-        if not row or not row[0]:
-            raise ValueError(f"SPY has no trading date <= {target} in market.db")
-        week_end = str(row[0])
-        expected_end = week_end
-        week_end_in_db = True
+        expected_end = _expected_us_week_end_for_as_of(as_of)
+
+    hit = conn.execute(
+        "SELECT 1 FROM daily_price WHERE symbol = 'SPY' AND date = ? LIMIT 1",
+        (expected_end,),
+    ).fetchone()
+    week_end_in_db = hit is not None
+    week_end = expected_end
 
     monday_iso, sat_iso, prev_sat_iso = _prosperity_saturday_for_week_end(week_end)
     prev_row = conn.execute(
@@ -200,8 +198,10 @@ def sync_cloud_weekly_cache(
     want_us = kind in ("us", "all")
     want_crypto = kind in ("crypto", "all")
 
-    target_week_end = as_of[:10] if (as_of and want_us) else expected_week_end(clock).isoformat()
-    _, target_sat, _ = _prosperity_saturday_for_week_end(target_week_end)
+    target_week_end = (
+        _expected_us_week_end_for_as_of(as_of) if (as_of and want_us) else expected_week_end(clock).isoformat()
+    )
+    _, target_sat, prev_sat = _prosperity_saturday_for_week_end(target_week_end)
     sat_compact = target_sat.replace("-", "")
 
     crypto_date: str | None = None
@@ -221,6 +221,7 @@ want_us = {want_us!r}
 want_crypto = {want_crypto!r}
 target_week_end = {target_week_end!r}
 target_sat = {target_sat!r}
+prev_sat = {prev_sat!r}
 sat_compact = {sat_compact!r}
 crypto_date = {crypto_date!r}
 
@@ -231,18 +232,7 @@ if want_us:
     out["prosperity_reconcile"] = read_json(p_out / f"reconcile-{{target_sat}}.json")
     ledger_dir = Path("/root/workspace/Finance/data/prosperity-delivery/ledger")
     out["prosperity_ledger"] = read_json(ledger_dir / f"{{target_sat}}.json")
-    prev_ledger = None
-    if ledger_dir.is_dir():
-        for lp in sorted(ledger_dir.glob("*.json"), reverse=True):
-            if lp.stem < target_sat:
-                try:
-                    data = json.loads(lp.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if isinstance(data, dict) and isinstance(data.get("pool_members"), list):
-                    prev_ledger = data
-                    break
-    out["prosperity_prev_ledger"] = prev_ledger
+    out["prosperity_prev_ledger"] = read_json(ledger_dir / f"{{prev_sat}}.json")
     c_out = Path("/root/workspace/Finance/data/theme-crowding-weekly/out") / target_week_end
     out["crowding_summary"] = read_json(c_out / "summary.json")
     out["crowding_series"] = read_json(c_out / "series_2y.json")
@@ -789,11 +779,23 @@ def collect_prosperity_momentum_weekly(
                 "price_date": mom_price_date,
             }
 
-    # Cross-week pool diff strictly from prev_ledger_data['pool_members']
-    if isinstance(prev_ledger_data, Mapping) and isinstance(prev_ledger_data.get("pool_members"), list):
+    # Cross-week pool diff requires BOTH exact current Saturday and previous Saturday ledgers with pool_members
+    prev_expected_saturday = (date.fromisoformat(expected_saturday) - timedelta(days=7)).isoformat()
+    curr_ledger_ok = (
+        isinstance(ledger_data, Mapping)
+        and str(ledger_data.get("as_of") or "") == expected_saturday
+        and isinstance(ledger_data.get("pool_members"), list)
+    )
+    prev_ledger_ok = (
+        isinstance(prev_ledger_data, Mapping)
+        and str(prev_ledger_data.get("as_of") or "") == prev_expected_saturday
+        and isinstance(prev_ledger_data.get("pool_members"), list)
+    )
+    if curr_ledger_ok and prev_ledger_ok:
+        curr_ledger_members = [str(s) for s in ledger_data["pool_members"]]
         prev_members = [str(s) for s in prev_ledger_data["pool_members"]]
-        prev_as_of = str(prev_ledger_data.get("as_of") or "")
-        added, removed = pool_diff(prev_members, curr_members)
+        prev_as_of = str(prev_ledger_data["as_of"])
+        added, removed = pool_diff(prev_members, curr_ledger_members)
         diff_available = True
     else:
         prev_as_of = None
@@ -1108,7 +1110,9 @@ def collect_crowding_como_weekly(
 
     baskets_out: list[dict[str, Any]] = []
     triggered_signals: list[dict[str, Any]] = []
-    tier_counts: dict[str, int] = {"danger": 0, "opportunity_s": 0, "opportunity_a": 0, "watch": 0, "normal": 0}
+    tier_counts: dict[str, int] = {
+        "danger": 0, "opportunity_s": 0, "opportunity_a": 0, "warn": 0, "watch": 0, "normal": 0, "na": 0,
+    }
 
     for code in ordered_codes:
         b = summary_baskets[code]

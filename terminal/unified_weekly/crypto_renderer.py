@@ -277,7 +277,7 @@ body {
 }
 .seg-btn.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
 .search-input {
-  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; min-width: 190px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; min-width: 260px;
   background: var(--surface); color: var(--ink);
 }
 .info-strip { padding: 8px 12px; border-radius: 8px; background: #F8FAFC; border: 1px solid var(--border); font-size: 13px; margin-bottom: 12px; }
