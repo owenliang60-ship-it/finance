@@ -843,3 +843,126 @@ def test_render_crypto_weekly_html_visual_contract_and_escape():
     bad = collect_crypto_weekly_payload(None, expected_cutoff="2026-12-14", strict_week_gate=True)
     html_bad = render_crypto_weekly_html(bad)
     assert "缺少 Crypto 周报 JSON 缓存" in html_bad
+
+
+# ── Task 5: Unified CLI End-to-End Tests ────────────────────────────────────
+
+
+def test_unified_weekly_cli_us_collect_render_and_strict_gate_exit_3(tmp_path, capsys):
+    from scripts import unified_weekly_report as cli
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    # 1. Missing cloud caches -> strict gate fails with exit code 3 and no HTML written
+    out_html_fail = tmp_path / "us_fail.html"
+    rc_fail = cli.main(
+        [
+            "--kind", "us",
+            "--db", str(db_path),
+            "--cache-dir", str(cache_dir),
+            "--collect",
+            "--render",
+            "--out-html", str(out_html_fail),
+        ],
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+    )
+    assert rc_fail == 3
+    assert not out_html_fail.exists()
+    assert capsys.readouterr().err.strip() != ""
+
+    # 2. Seed valid caches -> collect + summary + render exits 0
+    (cache_dir / "prosperity_pool.json").write_text(json.dumps(_sample_pool("2026-12-12")), encoding="utf-8")
+    (cache_dir / "prosperity_momentum.json").write_text(json.dumps(_sample_momentum("2026-12-12", "2026-12-11")), encoding="utf-8")
+    (cache_dir / "prosperity_prev_ledger.json").write_text(
+        json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
+    )
+    (cache_dir / "crowding_summary.json").write_text(json.dumps(_sample_crowding_summary("2026-12-11")), encoding="utf-8")
+    (cache_dir / "crowding_series.json").write_text(json.dumps(_sample_crowding_series("2026-12-11")), encoding="utf-8")
+
+    btc_json = tmp_path / "btc.json"
+    btc_json.write_text(json.dumps({"dates": ["2026-12-04", "2026-12-11"], "closes": [90000.0, 94500.0]}), encoding="utf-8")
+    out_json = tmp_path / "us_payload.json"
+    out_summary = tmp_path / "us_summary.json"
+    out_html = tmp_path / "us_report.html"
+
+    rc_ok = cli.main(
+        [
+            "--kind", "us",
+            "--db", str(db_path),
+            "--cache-dir", str(cache_dir),
+            "--btc-json", str(btc_json),
+            "--collect",
+            "--out-json", str(out_json),
+            "--out-summary", str(out_summary),
+            "--render",
+            "--out-html", str(out_html),
+        ],
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+    )
+    assert rc_ok == 0
+    assert out_json.is_file() and out_summary.is_file() and out_html.is_file()
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["gate_passed"] is True
+    assert "美股统一周报" in out_html.read_text(encoding="utf-8")
+
+
+def test_unified_weekly_cli_crypto_strict_gate_and_render(tmp_path, capsys):
+    from scripts import unified_weekly_report as cli
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    # Stale crypto report (2026-12-07 when target cutoff is 2026-12-14)
+    (cache_dir / "crypto_weekly.json").write_text(json.dumps(_sample_crypto_report("2026-12-07")), encoding="utf-8")
+    out_html = tmp_path / "crypto.html"
+
+    rc_stale = cli.main(
+        [
+            "--kind", "crypto",
+            "--cache-dir", str(cache_dir),
+            "--collect",
+            "--render",
+            "--out-html", str(out_html),
+        ],
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert rc_stale == 3
+    assert not out_html.exists()
+
+    # --allow-stale overrides strict gate and renders
+    rc_override = cli.main(
+        [
+            "--kind", "crypto",
+            "--cache-dir", str(cache_dir),
+            "--collect",
+            "--allow-stale",
+            "--render",
+            "--out-html", str(out_html),
+        ],
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert rc_override == 0
+    assert out_html.is_file()
+
+    # Fresh crypto report passes strict gate
+    (cache_dir / "crypto_weekly.json").write_text(json.dumps(_sample_crypto_report("2026-12-14")), encoding="utf-8")
+    out_json = tmp_path / "crypto_payload.json"
+    out_summary = tmp_path / "crypto_summary.json"
+    out_html2 = tmp_path / "crypto_fresh.html"
+    rc_ok = cli.main(
+        [
+            "--kind", "crypto",
+            "--cache-dir", str(cache_dir),
+            "--collect",
+            "--out-json", str(out_json),
+            "--out-summary", str(out_summary),
+            "--render",
+            "--out-html", str(out_html2),
+        ],
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert rc_ok == 0
+    assert out_json.is_file() and out_summary.is_file() and out_html2.is_file()
+    assert "Crypto 统一周报" in out_html2.read_text(encoding="utf-8")
