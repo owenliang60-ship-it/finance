@@ -1,0 +1,749 @@
+"""Tests for unified weekly report collector, renderers, and CLI (OWE-56)."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+from zoneinfo import ZoneInfo
+
+import pytest
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _create_mini_market_db(db_path: Path) -> None:
+    """Create a minimal read-only-compatible market.db fixture with theme tables & daily prices."""
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE daily_price (
+            symbol TEXT NOT NULL,
+            date TEXT NOT NULL,
+            open REAL,
+            high REAL,
+            low REAL,
+            close REAL,
+            volume REAL,
+            PRIMARY KEY (symbol, date)
+        );
+        CREATE TABLE stock_splits (
+            symbol TEXT NOT NULL,
+            date TEXT NOT NULL,
+            numerator REAL,
+            denominator REAL
+        );
+        CREATE TABLE theme_baskets (
+            basket_id TEXT PRIMARY KEY,
+            label_zh TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            parent_l1_id TEXT,
+            sort_order INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1
+        );
+        CREATE TABLE stock_themes (
+            symbol TEXT PRIMARY KEY,
+            l2_id TEXT,
+            in_us_basket_calc INTEGER DEFAULT 1
+        );
+        CREATE TABLE stock_cross_themes (
+            symbol TEXT NOT NULL,
+            theme_id TEXT NOT NULL,
+            PRIMARY KEY (symbol, theme_id)
+        );
+        """
+    )
+
+    # Theme metadata
+    conn.executemany(
+        "INSERT INTO theme_baskets(basket_id, label_zh, tier, parent_l1_id, sort_order, is_active) VALUES (?,?,?,?,?,1)",
+        [
+            ("l1_semi", "半导体", "l1", None, 1),
+            ("l2_gpu", "算力芯片", "l2", "l1_semi", 1),
+            ("l2_mem", "存储芯片", "l2", "l1_semi", 2),
+            ("cross_ai", "AI 基建", "cross", None, 1),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO stock_themes(symbol, l2_id, in_us_basket_calc) VALUES (?,?,1)",
+        [
+            ("NVDA", "l2_gpu"),
+            ("SPLITX", "l2_gpu"),
+            ("MU", "l2_mem"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO stock_cross_themes(symbol, theme_id) VALUES (?,?)",
+        [
+            ("NVDA", "cross_ai"),
+            ("MU", "cross_ai"),
+        ],
+    )
+
+    # Dates spanning normal week (2026-12-04..2026-12-11), Christmas week (2026-12-21..2026-12-24),
+    # and New Year week (2026-12-28..2026-12-31)
+    spy_days = [
+        ("2026-12-04", 500.0),
+        ("2026-12-07", 502.0),
+        ("2026-12-08", 504.0),
+        ("2026-12-09", 506.0),
+        ("2026-12-10", 508.0),
+        ("2026-12-11", 510.0),  # +2.00%
+        ("2026-12-18", 515.0),
+        ("2026-12-21", 516.0),
+        ("2026-12-22", 517.0),
+        ("2026-12-23", 518.0),
+        ("2026-12-24", 520.0),
+        ("2026-12-28", 521.0),
+        ("2026-12-29", 522.0),
+        ("2026-12-30", 523.0),
+        ("2026-12-31", 525.0),
+    ]
+    rows = []
+    for d, c in spy_days:
+        rows.append(("SPY", d, c, c, c, c, 1_000_000.0))
+        rows.append(("QQQ", d, c * 0.8, c * 0.8, c * 0.8, c * 0.8, 1_000_000.0))
+        rows.append(("SOXX", d, c * 0.5, c * 0.5, c * 0.5, c * 0.5, 500_000.0))
+
+    # NVDA: clean +10% across 2026-12-04 -> 2026-12-11, volume 1000/day
+    nvda_px = [
+        ("2026-12-04", 100.0),
+        ("2026-12-07", 102.0),
+        ("2026-12-08", 104.0),
+        ("2026-12-09", 106.0),
+        ("2026-12-10", 108.0),
+        ("2026-12-11", 110.0),
+    ]
+    for d, c in nvda_px:
+        rows.append(("NVDA", d, c, c, c, c, 1000.0))
+
+    # SPLITX: unadjusted 10:1 split on Wednesday 2026-12-09 (100 -> 10)
+    splitx_px = [
+        ("2026-12-04", 100.0),
+        ("2026-12-07", 100.0),
+        ("2026-12-08", 100.0),
+        ("2026-12-09", 10.0),
+        ("2026-12-10", 10.2),
+        ("2026-12-11", 10.5),
+    ]
+    for d, c in splitx_px:
+        rows.append(("SPLITX", d, c, c, c, c, 500.0))
+    conn.execute("INSERT INTO stock_splits(symbol, date, numerator, denominator) VALUES ('SPLITX', '2026-12-09', 10, 1)")
+
+    # MU: clean -5% across 2026-12-04 -> 2026-12-11
+    mu_px = [
+        ("2026-12-04", 100.0),
+        ("2026-12-07", 99.0),
+        ("2026-12-08", 98.0),
+        ("2026-12-09", 97.0),
+        ("2026-12-10", 96.0),
+        ("2026-12-11", 95.0),
+    ]
+    for d, c in mu_px:
+        rows.append(("MU", d, c, c, c, c, 2000.0))
+
+    conn.executemany(
+        "INSERT OR REPLACE INTO daily_price(symbol, date, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def _sample_pool(as_of: str = "2026-12-12", symbols=("NVDA", "MU")) -> dict:
+    return {
+        "as_of": as_of,
+        "criteria": {"scheme_id": "F2"},
+        "members": [
+            {
+                "rank": idx,
+                "symbol": sym,
+                "grade": "STRICT",
+                "score": 90.0 - idx,
+                "family_scores": {"expectation": 85.0},
+            }
+            for idx, sym in enumerate(symbols, 1)
+        ],
+    }
+
+
+def _sample_momentum(
+    as_of: str = "2026-12-12",
+    price_date: str = "2026-12-11",
+    pool_symbols=("MU", "NVDA"),
+    cut: int = 15,
+    unavailable: dict | None = None,
+) -> dict:
+    from src.data.prosperity_pool import POOL_SCHEME_ID
+    from terminal.prosperity.schemes import SCHEMES, scheme_hash
+
+    sorted_pool = sorted(set(pool_symbols))
+    return {
+        "as_of": as_of,
+        "price_date": price_date,
+        "scoring": "mom2",
+        "code_version": "54ff40da0c964532",
+        "universe": {"count": 100, "symbols": sorted(set(pool_symbols) | {"NVDA", "MU"})},
+        "chain": {"weeks": 3, "first_as_of": "2026-11-28", "prev_as_of": "2026-12-05"},
+        "pool_binding": {
+            "as_of": as_of,
+            "scheme_id": POOL_SCHEME_ID,
+            "scheme_hash": scheme_hash(SCHEMES[POOL_SCHEME_ID]),
+            "code_version": "54ff40da0c964532",
+            "pool_symbols": sorted_pool,
+        },
+        "selection": {
+            "cut": cut,
+            "max_holdings": 10,
+            "selected_picks": [
+                {"symbol": "NVDA", "status": "new", "streak_weeks": 1, "rank": 1, "m2_ens": 88.2, "return": 0.25, "in_e70": True},
+            ],
+            "exited_picks": [
+                {"symbol": "OLDX", "reason": "dropped_pool", "streak_weeks": 2},
+            ],
+        },
+        "boards": {
+            "14w": {
+                "days": 70,
+                "scored": [
+                    {"rank": 1, "symbol": "NVDA", "score": 88.2, "return": 0.25, "drawdown": -0.04, "udv": 1.32},
+                    {"rank": 2, "symbol": "MU", "score": 71.0, "return": 0.10, "drawdown": -0.09, "udv": 1.05},
+                ],
+                "unavailable": unavailable or {},
+            }
+        },
+    }
+
+
+def _sample_crowding_summary(as_of: str = "2026-12-11") -> dict:
+    return {
+        "version": "weekly_v1",
+        "as_of": as_of,
+        "week_days": ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"],
+        "counts": {"unknown_asof": 0, "unadmitted_triggered": 0},
+        "signals": {
+            "l1_semiconductor": {
+                "cls": "hot_alert",
+                "n_hit_days": 2,
+                "last_hit_day": as_of,
+                "active_at_as_of": True,
+                "tags": [],
+            },
+            "SOXX": {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": False, "tags": []},
+        },
+        "admission": {
+            "l1_semiconductor": {"quarter": "2026Q4", "status": "ADMITTED", "reason": None, "n_elig": 20, "vol_252": 0.35, "vol_threshold": 0.20},
+            "SOXX": {"quarter": "2026Q4", "status": "NA", "reason": None, "n_elig": None, "vol_252": None, "vol_threshold": None},
+        },
+        "members": {
+            "l1_semiconductor": {"n": 2, "sha256": "abc", "symbols": ["NVDA", "MU"]},
+        },
+        "member_changes": {
+            "l1_semiconductor": {"added": ["MU"], "removed": ["INTC"]},
+        },
+        "stale_members": [],
+        "baskets": {
+            "l1_semiconductor": {
+                "name": "半导体",
+                "state_code": "CROWDED",
+                "crowding": 8.4,
+                "s_como": 8.2,
+                "crowd_4d_hi": 8.5,
+                "dd60_pct": -2.1,
+                "d_vol": 7.6,
+            },
+            "SOXX": {
+                "name": "半导体基准(SOXX)",
+                "state_code": "NORMAL",
+                "crowding": 5.2,
+                "s_como": 4.9,
+                "crowd_4d_hi": 5.5,
+                "dd60_pct": -5.4,
+                "d_vol": 5.1,
+            },
+        },
+    }
+
+
+def _sample_crowding_series(as_of: str = "2026-12-11") -> dict:
+    return {
+        "version": "series_2y_v1",
+        "as_of": as_of,
+        "generated_at": "2026-12-12T10:00:00Z",
+        "max_days": 504,
+        "partitions": [
+            {"id": "MAIN_20", "label": "核心 20 桶", "codes": ["l1_semiconductor"]},
+            {"id": "BENCHMARK_7", "label": "原 7 基准", "codes": ["SOXX"]},
+        ],
+        "admission": _sample_crowding_summary(as_of)["admission"],
+        "weekly": {"week_days": _sample_crowding_summary(as_of)["week_days"]},
+        "baskets": {
+            "l1_semiconductor": {
+                "id": "l1_semiconductor",
+                "name": "半导体",
+                "kind": "main20",
+                "n_members": 2,
+                "latest": {"date": as_of, "crowding": 8.4, "s_como": 8.2},
+                "constituents_top": [{"symbol": "NVDA", "rebalance_weight_pct": 12.0}],
+                "constituents_total_count": 2,
+                "series": {
+                    "d": ["2026-12-09", "2026-12-10", "2026-12-11"],
+                    "c": [7.8, 8.1, 8.4],
+                    "s_como": [7.5, 7.9, 8.2],
+                    "nav_full": [150.0, 152.0, 155.0],
+                    "st": ["ELEVATED", "CROWDED", "CROWDED"],
+                },
+            },
+            "SOXX": {
+                "id": "SOXX",
+                "name": "半导体基准(SOXX)",
+                "kind": "official_etf",
+                "n_members": 30,
+                "latest": {"date": as_of, "crowding": 5.2, "s_como": 4.9},
+                "constituents_top": [{"symbol": "NVDA", "rebalance_weight_pct": 8.5}],
+                "constituents_total_count": 30,
+                "series": {
+                    "d": ["2026-12-09", "2026-12-10", "2026-12-11"],
+                    "c": [5.0, 5.1, 5.2],
+                    "s_como": [4.7, 4.8, 4.9],
+                    "nav_full": [120.0, 121.0, 122.0],
+                    "st": ["NORMAL", "NORMAL", "NORMAL"],
+                },
+            },
+        },
+    }
+
+
+def _sample_crypto_report(week_end: str = "2026-12-14") -> dict:
+    return {
+        "schema_version": 4,
+        "report_type": "crypto_weekly",
+        "week_start": "2026-12-07",
+        "week_end": week_end,
+        "cutoff_utc": f"{week_end}T00:00:00+00:00",
+        "beijing_close": f"{week_end}T08:00:00+08:00",
+        "generated_at": f"{week_end}T00:15:00+00:00",
+        "top_n": 100,
+        "rvol_lookback_weeks": 52,
+        "fisher_length": 9,
+        "pool_method": "当前可交易合约回看",
+        "weights": {"absolute_return": 0.45, "er": 0.125, "r_squared": 0.125, "drawdown": 0.05, "turnover": 0.25},
+        "rvol": {
+            "valid_count": 98,
+            "denominator": 100,
+            "unavailable_count": 2,
+            "top20": [
+                {"rank": 1, "symbol": "BTCUSDT", "score": 96.5, "sigma": 2.41, "quote_volume": 12_500_000_000.0, "turnover_rank": 1},
+                {"rank": 2, "symbol": "SOLUSDT", "score": 89.0, "sigma": 1.85, "quote_volume": 4_200_000_000.0, "turnover_rank": 3},
+            ],
+        },
+        "fisher": {
+            "denominator": 100,
+            "valid_count": 97,
+            "unknown_count": 3,
+            "up_count": 12,
+            "up_rate": 12.0,
+            "up_crossings": ["BTCUSDT", "SOLUSDT"],
+            "down_count": 5,
+            "down_rate": 5.0,
+            "down_crossings": ["DOGEUSDT"],
+        },
+        "trend": {
+            "periods": {
+                label: {
+                    "min_top100_weeks": 4,
+                    "pool_size": 50,
+                    "valid_count": 49,
+                    "uptrend_count": 15,
+                    "top10": [
+                        {
+                            "rank": 1,
+                            "symbol": "BTCUSDT",
+                            "score": 88.5,
+                            "return": 0.42,
+                            "er": 0.78,
+                            "r_squared": 0.91,
+                            "drawdown": 0.06,
+                            "quote_volume": 1_800_000_000.0,
+                        }
+                    ],
+                    "ranked": [
+                        {
+                            "rank": 1,
+                            "symbol": "BTCUSDT",
+                            "score": 88.5,
+                            "return": 0.42,
+                            "er": 0.78,
+                            "r_squared": 0.91,
+                            "drawdown": 0.06,
+                            "quote_volume": 1_800_000_000.0,
+                        }
+                    ],
+                }
+                for label in ("30w", "14w", "7w")
+            }
+        },
+    }
+
+
+# ── Task 3: Collector & Strict Week Gate Tests ──────────────────────────────
+
+
+def test_resolve_us_target_week_normal_holidays_and_missing_db(tmp_path):
+    from terminal.unified_weekly.collector import resolve_us_target_week
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        # Normal week: Sat 2026-12-12 -> Fri 2026-12-11, prosperity Sat 2026-12-12
+        normal = resolve_us_target_week(conn, now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI))
+        assert normal["expected_week_end"] == "2026-12-11"
+        assert normal["week_end"] == "2026-12-11"
+        assert normal["week_end_in_db"] is True
+        assert normal["monday"] == "2026-12-07"
+        assert normal["prev_week_end"] == "2026-12-04"
+        assert normal["week_dates"] == ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+        assert normal["prosperity_saturday"] == "2026-12-12"
+        assert normal["prev_prosperity_saturday"] == "2026-12-05"
+
+        # Christmas week: Fri 2026-12-25 closed -> Thu 2026-12-24, prosperity Sat 2026-12-26
+        xmas = resolve_us_target_week(conn, now_shanghai=datetime(2026, 12, 26, 21, tzinfo=SHANGHAI))
+        assert xmas["expected_week_end"] == "2026-12-24"
+        assert xmas["week_end_in_db"] is True
+        assert xmas["prosperity_saturday"] == "2026-12-26"
+        assert xmas["prev_prosperity_saturday"] == "2026-12-19"
+
+        # New Year week: Fri 2027-01-01 closed -> Thu 2026-12-31, prosperity Sat 2027-01-02
+        ny = resolve_us_target_week(conn, now_shanghai=datetime(2027, 1, 2, 21, tzinfo=SHANGHAI))
+        assert ny["expected_week_end"] == "2026-12-31"
+        assert ny["week_end_in_db"] is True
+        assert ny["prosperity_saturday"] == "2027-01-02"
+        assert ny["prev_prosperity_saturday"] == "2026-12-26"
+
+        # Future week not in DB -> week_end_in_db=False
+        missing = resolve_us_target_week(conn, now_shanghai=datetime(2027, 1, 9, 21, tzinfo=SHANGHAI))
+        assert missing["expected_week_end"] == "2027-01-08"
+        assert missing["week_end_in_db"] is False
+
+        # Explicit as_of resolves MAX(date) <= as_of
+        explicit = resolve_us_target_week(conn, as_of="2026-12-12")
+        assert explicit["week_end"] == "2026-12-11"
+        assert explicit["week_end_in_db"] is True
+        assert explicit["prosperity_saturday"] == "2026-12-12"
+    finally:
+        conn.close()
+
+
+def test_sync_cloud_weekly_cache_writes_present_and_unlinks_missing_stale(tmp_path, monkeypatch):
+    from terminal.unified_weekly.collector import sync_cloud_weekly_cache
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    # Pre-seed stale files that must be deleted if cloud returns None
+    stale_series = cache_dir / "crowding_series.json"
+    stale_reconcile = cache_dir / "prosperity_reconcile.json"
+    stale_series.write_text('{"as_of": "2026-12-04"}', encoding="utf-8")
+    stale_reconcile.write_text('{"OLD": {"status": "verified"}}', encoding="utf-8")
+
+    captured_cmds = []
+
+    def fake_run(cmd, **kw):
+        captured_cmds.append(cmd)
+        bundle = {
+            "prosperity_pool": _sample_pool("2026-12-12"),
+            "prosperity_momentum": _sample_momentum("2026-12-12", "2026-12-11"),
+            "prosperity_reconcile": None,
+            "prosperity_ledger": {"as_of": "2026-12-12", "items": {}},
+            "prosperity_prev_ledger": {"as_of": "2026-12-05", "pool_members": ["NVDA"]},
+            "crowding_summary": _sample_crowding_summary("2026-12-11"),
+            "crowding_series": None,
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(bundle), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    written = sync_cloud_weekly_cache(
+        cache_dir,
+        kind="us",
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+    )
+    assert (cache_dir / "prosperity_pool.json").is_file()
+    assert (cache_dir / "crowding_summary.json").is_file()
+    assert written["crowding_series"] is None
+    assert written["prosperity_reconcile"] is None
+    assert not stale_series.exists()
+    assert not stale_reconcile.exists()
+    # Remote script must target exact dates 2026-12-11 and 2026-12-12
+    remote_script = captured_cmds[0][-1]
+    assert "2026-12-12" in remote_script and "2026-12-11" in remote_script
+
+    # Crypto sync: missing file also deletes stale local crypto_weekly.json
+    stale_crypto = cache_dir / "crypto_weekly.json"
+    stale_crypto.write_text('{"week_end": "2026-12-07"}', encoding="utf-8")
+
+    crypto_cmds = []
+
+    def fake_crypto_run(cmd, **kw):
+        crypto_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"crypto_weekly": None}), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_crypto_run)
+    # Sunday 2026-12-13 UTC -> Monday 2026-12-14 UTC cutoff filename
+    res_c = sync_cloud_weekly_cache(
+        cache_dir,
+        kind="crypto",
+        as_of="2026-12-13",
+        now_shanghai=datetime(2026, 12, 14, 10, tzinfo=SHANGHAI),
+    )
+    assert res_c["crypto_weekly"] is None
+    assert not stale_crypto.exists()
+    assert "2026-12-14" in crypto_cmds[0][-1]
+
+
+def test_collect_macro_weekly_strip_returns_and_btc_fail_closed(tmp_path):
+    from terminal.unified_weekly.collector import collect_macro_weekly_strip
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    week_dates = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+
+    # Without BTC -> fail-closed
+    strip = collect_macro_weekly_strip(
+        db_path, prev_week_end="2026-12-04", week_end="2026-12-11", week_dates=week_dates, btc_series=None
+    )
+    by_sym = {it["symbol"]: it for it in strip["items"]}
+    assert by_sym["SPY"]["available"] is True and by_sym["SPY"]["ret_1w_pct"] == pytest.approx(2.0)
+    assert by_sym["QQQ"]["available"] is True and by_sym["QQQ"]["ret_1w_pct"] == pytest.approx(2.0)
+    assert by_sym["SOXX"]["available"] is True and by_sym["SOXX"]["ret_1w_pct"] == pytest.approx(2.0)
+    assert by_sym["BTC"]["available"] is False and by_sym["BTC"]["ret_1w_pct"] is None
+
+    # With BTC in {dates, closes} format
+    btc_in = {"dates": ["2026-12-04", "2026-12-11"], "closes": [90000.0, 94500.0]}
+    strip2 = collect_macro_weekly_strip(
+        db_path, prev_week_end="2026-12-04", week_end="2026-12-11", week_dates=week_dates, btc_series=btc_in
+    )
+    by_sym2 = {it["symbol"]: it for it in strip2["items"]}
+    assert by_sym2["BTC"]["available"] is True and by_sym2["BTC"]["ret_1w_pct"] == pytest.approx(5.0)
+
+
+def test_collect_theme_bubbles_weekly_quarantines_midweek_split(tmp_path):
+    from terminal.unified_weekly.collector import collect_theme_bubbles_weekly
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    week_dates = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    res = collect_theme_bubbles_weekly(
+        db_path,
+        crowding_summary=_sample_crowding_summary("2026-12-11"),
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+    )
+    gpu = next(b for b in res["l2"] if b["basket_id"] == "l2_gpu")
+    assert gpu["split_cnt"] == 1
+    assert gpu["up_cnt"] == 1 and gpu["dn_cnt"] == 0
+    # Only NVDA (+10%) counts; SPLITX split on Wed 12-09 must be isolated
+    assert gpu["avg_ret_1w_pct"] == pytest.approx(10.0)
+    assert gpu["dv_ret_1w_pct"] == pytest.approx(10.0)
+    members_by = {m["symbol"]: m for m in gpu["members"]}
+    assert members_by["SPLITX"]["split_suspect"] is True
+    assert members_by["SPLITX"]["ret_1w_pct"] is None
+    assert members_by["NVDA"]["ret_1w_pct"] == pytest.approx(10.0)
+    # Weekly dollar volume sums 5 trading days of NVDA + SPLITX
+    expected_nvda_dv = (102 + 104 + 106 + 108 + 110) * 1000.0
+    expected_splitx_dv = (100 + 100 + 10 + 10.2 + 10.5) * 500.0
+    assert gpu["weekly_dv_usd"] == pytest.approx(expected_nvda_dv + expected_splitx_dv)
+    assert len(res["layout_l2"]["nodes"]) == len(res["l2"])
+
+
+def test_collect_prosperity_momentum_weekly_diff_cut0_unscored_and_gates(tmp_path):
+    from terminal.unified_weekly.collector import collect_prosperity_momentum_weekly
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    week_dates = ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+
+    pool = _sample_pool("2026-12-12", symbols=("NVDA", "MU"))
+    mom = _sample_momentum(
+        "2026-12-12",
+        "2026-12-11",
+        pool_symbols=("MU", "NVDA"),
+        cut=0,
+        unavailable={"MU": "split_suspect"},
+    )
+    prev_ledger = {"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}
+    reconcile = {"NVDA": {"status": "verified"}, "MU": {"status": "mismatch"}}
+
+    res = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=pool,
+        momentum_data=mom,
+        ledger_data={"as_of": "2026-12-12", "items": {}},
+        prev_ledger_data=prev_ledger,
+        reconcile_data=reconcile,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res["available"] is True
+    assert res["cut"] == 0  # MUST preserve real cut=0, never coerce to 15!
+    assert res["diff_available"] is True
+    assert res["pool_added"] == ["MU"]
+    assert res["pool_removed"] == ["OLDX"]
+    assert res["reconcile_available"] is True
+    assert res["reconcile_summary"]["mismatch_count"] == 1
+    assert res["unscored_pool"] and res["unscored_pool"][0]["symbol"] == "MU"
+    assert "拆股" in res["unscored_pool"][0]["reason_label"]
+
+    # Missing previous ledger -> diff_available=False (never pretend unchanged)
+    res_no_prev = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=pool,
+        momentum_data=mom,
+        ledger_data=None,
+        prev_ledger_data=None,
+        reconcile_data=None,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_no_prev["available"] is True
+    assert res_no_prev["diff_available"] is False
+    assert res_no_prev["reconcile_available"] is False
+
+    # Stale pool date -> strict gate rejects
+    stale_pool = _sample_pool("2026-12-05", symbols=("NVDA", "MU"))
+    res_stale = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=stale_pool,
+        momentum_data=mom,
+        ledger_data=None,
+        prev_ledger_data=prev_ledger,
+        reconcile_data=None,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_stale["available"] is False
+    assert "2026-12-12" in res_stale["reason"]
+
+    # Binding mismatch -> strict gate rejects
+    bad_mom = _sample_momentum("2026-12-12", "2026-12-11", pool_symbols=("NVDA",))
+    res_bind = collect_prosperity_momentum_weekly(
+        db_path,
+        pool_data=pool,
+        momentum_data=bad_mom,
+        ledger_data=None,
+        prev_ledger_data=prev_ledger,
+        reconcile_data=None,
+        expected_saturday="2026-12-12",
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=week_dates,
+        strict_week_gate=True,
+    )
+    assert res_bind["available"] is False
+
+
+def test_collect_crowding_como_weekly_gate_dvol_label_and_series_fallback():
+    from terminal.unified_weekly.collector import collect_crowding_como_weekly
+
+    summary = _sample_crowding_summary("2026-12-11")
+    series = _sample_crowding_series("2026-12-11")
+
+    ok = collect_crowding_como_weekly(
+        crowding_summary=summary,
+        crowding_series=series,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert ok["available"] is True
+    assert ok["charts_available"] is True
+    assert ok["d_vol_label"] == "交易量得分"
+    assert "波动分位" not in json.dumps(ok, ensure_ascii=False)
+    semi = next(b for b in ok["baskets"] if b["code"] == "l1_semiconductor")
+    assert semi["dual_action"]["code"] == "HOT_CROWDED_HIGH_COMO"
+    assert semi["series"]["d"] == ["2026-12-09", "2026-12-10", "2026-12-11"]
+
+    # Missing series degrades cleanly to table-only
+    degraded = collect_crowding_como_weekly(
+        crowding_summary=summary,
+        crowding_series=None,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert degraded["available"] is True
+    assert degraded["charts_available"] is False
+
+    # Stale summary rejected under strict gate
+    stale = collect_crowding_como_weekly(
+        crowding_summary=_sample_crowding_summary("2026-12-04"),
+        crowding_series=None,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert stale["available"] is False
+
+
+def test_collect_crypto_weekly_payload_and_gate():
+    from terminal.unified_weekly.collector import collect_crypto_weekly_payload, summarize_crypto_weekly
+
+    raw = _sample_crypto_report("2026-12-14")
+    ok = collect_crypto_weekly_payload(raw, expected_cutoff="2026-12-14", strict_week_gate=True)
+    assert ok["available"] is True and ok["gate_passed"] is True
+    assert ok["as_of"] == "2026-12-14"
+    assert len(ok["rvol"]["top20"]) == 2
+    assert ok["fisher"]["up_count"] == 12
+    assert set(ok["trend"]["periods"].keys()) == {"30w", "14w", "7w"}
+    summary = summarize_crypto_weekly(ok)
+    assert summary["as_of"] == "2026-12-14"
+
+    stale = collect_crypto_weekly_payload(raw, expected_cutoff="2026-12-21", strict_week_gate=True)
+    assert stale["available"] is False and stale["gate_passed"] is False
+
+
+def test_collect_us_weekly_payload_end_to_end_and_gate_errors(tmp_path):
+    from terminal.unified_weekly.collector import collect_us_weekly_payload, summarize_us_weekly
+
+    db_path = tmp_path / "market.db"
+    _create_mini_market_db(db_path)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "prosperity_pool.json").write_text(json.dumps(_sample_pool("2026-12-12")), encoding="utf-8")
+    (cache_dir / "prosperity_momentum.json").write_text(json.dumps(_sample_momentum("2026-12-12", "2026-12-11")), encoding="utf-8")
+    (cache_dir / "prosperity_prev_ledger.json").write_text(
+        json.dumps({"as_of": "2026-12-05", "pool_members": ["NVDA", "OLDX"]}), encoding="utf-8"
+    )
+    (cache_dir / "crowding_summary.json").write_text(json.dumps(_sample_crowding_summary("2026-12-11")), encoding="utf-8")
+    (cache_dir / "crowding_series.json").write_text(json.dumps(_sample_crowding_series("2026-12-11")), encoding="utf-8")
+
+    payload = collect_us_weekly_payload(
+        db_path=db_path,
+        cache_dir=cache_dir,
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+        strict_week_gate=True,
+    )
+    assert payload["gate_passed"] is True
+    assert payload["gate_errors"] == []
+    assert payload["as_of"] == "2026-12-11"
+    summary = summarize_us_weekly(payload)
+    assert summary["gate_passed"] is True
+    assert summary["prosperity"]["pool_added"] == ["MU"]
+
+    # Missing crowding_summary -> gate_passed=False
+    (cache_dir / "crowding_summary.json").unlink()
+    bad_payload = collect_us_weekly_payload(
+        db_path=db_path,
+        cache_dir=cache_dir,
+        now_shanghai=datetime(2026, 12, 12, 21, tzinfo=SHANGHAI),
+        strict_week_gate=True,
+    )
+    assert bad_payload["gate_passed"] is False
+    assert any("拥挤度" in e for e in bad_payload["gate_errors"])
