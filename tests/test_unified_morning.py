@@ -971,3 +971,207 @@ def test_benchmark_chart_series_export_length_ema20_wsma50_and_events():
     kinds = {e["kind"] for e in series["events"]}
     assert {"st_flip_long", "cow_flip_short", "red_diamond", "spike_up", "spike_down"} <= kinds
 
+
+def test_render_d2_trend_svg_handles_outlier_wsma50_gaps_and_zero_url():
+    from terminal.unified_morning.charts import (
+        extract_symbol_tech_levels,
+        render_d2_trend_svg,
+    )
+
+    n = 20
+    dates = [f"2026-11-{i + 1:02d}" for i in range(n)]
+    closes = [100.0 + i * 0.5 for i in range(n)]
+    opens = [c - 0.3 for c in closes]
+    highs = [c + 1.0 for c in closes]
+    lows = [c - 1.0 for c in closes]
+    # Deliberate None gaps in st, cow, ema20 and a far-outlier w_sma50 (e.g. BTC style +55%)
+    st = [None, None] + [97.0 + i * 0.4 for i in range(2, 10)] + [None] + [102.0 + i * 0.4 for i in range(11, n)]
+    st_dir = [None, None] + [-1] * 8 + [None] + [1] * (n - 11)
+    cow_u = [None] * 4 + [104.0 + i * 0.4 for i in range(4, 12)] + [None] + [106.0 + i * 0.4 for i in range(13, n)]
+    cow_l = [None] * 4 + [96.0 + i * 0.4 for i in range(4, 12)] + [None] + [98.0 + i * 0.4 for i in range(13, n)]
+    ema20 = [None] * 5 + [99.0 + i * 0.45 for i in range(5, n)]
+    rvol = [None] * 3 + [1.1] * (n - 3)
+
+    bench = {
+        "symbol": "BTC",
+        "status": "ok",
+        "close": closes[-1],
+        "summary": {
+            "st_val": st[-1],
+            "cow_upper": cow_u[-1],
+            "cow_lower": cow_l[-1],
+            "w_sma50": 168.5,
+        },
+        "chart_series": {
+            "bars": n,
+            "dates": dates,
+            "o": opens,
+            "h": highs,
+            "l": lows,
+            "c": closes,
+            "st": st,
+            "st_dir": st_dir,
+            "cow_u": cow_u,
+            "cow_l": cow_l,
+            "ema20": ema20,
+            "rvol": rvol,
+            "w_sma50": 168.5,
+            "events": [
+                {"idx": 5, "date": dates[5], "kind": "st_flip_long", "price": lows[5]},
+                {"idx": 12, "date": dates[12], "kind": "red_diamond", "price": lows[12], "is_first_30d": True},
+                {"idx": 14, "date": dates[14], "kind": "spike_up", "price": closes[14]},
+            ],
+        },
+    }
+
+    svg, js_data = render_d2_trend_svg(bench, chart_id="d2-btc")
+    assert svg.startswith("<svg ")
+    assert js_data is not None
+    # Outlier w_sma50 (168.5 vs ~100-110 candles) must NOT stretch y_max above 130
+    assert js_data["y_max"] < 130.0
+    assert "50W SMA" in svg
+    # Zero URL / zero xmlns / zero NaN / zero None attributes
+    low_svg = svg.lower()
+    assert "http://" not in low_svg
+    assert "https://" not in low_svg
+    assert "xmlns" not in low_svg
+    assert "nan" not in low_svg
+    assert "None" not in svg
+    assert 'data-kind="d2"' in svg
+    assert 'data-cid="d2-btc"' in svg
+
+    # Missing chart_series degrades cleanly
+    empty_svg, empty_js = render_d2_trend_svg({"symbol": "QQQ", "status": "ok"}, chart_id="d2-qqq")
+    assert empty_svg == ""
+    assert empty_js is None
+
+    # Tech levels extraction
+    levels = extract_symbol_tech_levels("btc", [bench])
+    lbls = [k for k, _ in levels]
+    assert lbls == ["ST", "奶牛上", "奶牛下", "50W"]
+    assert extract_symbol_tech_levels("UNKNOWN", [bench]) == []
+
+
+def test_compute_strategy_payoff_vertical_collar_and_diagonal():
+    from terminal.unified_morning.charts import compute_strategy_payoff, render_d4_payoff_svg
+
+    # 1. Bull Call Spread (single expiry, defined risk/reward)
+    bcs = compute_strategy_payoff(
+        [
+            {"kind": "call", "side": "long", "strike": 100.0, "dte": 30, "qty": 1},
+            {"kind": "call", "side": "short", "strike": 110.0, "dte": 30, "qty": 1},
+        ],
+        spot=100.0,
+        iv_30d_pct=35.0,
+        iv_status="FRESH",
+    )
+    assert bcs is not None
+    assert bcs["extrema_scope"] == "theoretical"
+    assert bcs["max_profit_unbounded"] is False
+    assert bcs["max_loss_unbounded"] is False
+    assert bcs["option_net_debit"] > 0
+    assert bcs["net_debit"] == bcs["option_net_debit"]
+    # Max loss = -option_net_debit, Max profit = 1000 - option_net_debit
+    assert abs(bcs["max_loss"] - (-bcs["option_net_debit"])) < 0.05
+    assert abs(bcs["max_profit"] - (1000.0 - bcs["option_net_debit"])) < 0.05
+    assert len(bcs["breakevens"]) == 1
+    assert 100.0 < bcs["breakevens"][0] < 110.0
+
+    # 2. Collar (100 shares stock + 1 long put + 1 short call) -> dual debit reporting + bounded risk/reward
+    collar = compute_strategy_payoff(
+        [
+            {"kind": "stock", "side": "long", "qty": 100},
+            {"kind": "put", "side": "long", "strike": 95.0, "dte": 30, "qty": 1},
+            {"kind": "call", "side": "short", "strike": 110.0, "dte": 30, "qty": 1},
+        ],
+        spot=100.0,
+        iv_30d_pct=30.0,
+        iv_status="FRESH",
+    )
+    assert collar is not None
+    assert collar["has_stock_leg"] is True
+    assert collar["extrema_scope"] == "theoretical"
+    assert collar["max_profit_unbounded"] is False
+    assert collar["max_loss_unbounded"] is False
+    # Net debit includes $10,000 stock purchase while option_net_debit is small
+    assert abs((collar["net_debit"] - collar["option_net_debit"]) - 10000.0) < 0.05
+    assert abs(collar["max_loss"] - (-500.0 - collar["option_net_debit"])) < 0.05
+    assert abs(collar["max_profit"] - (1000.0 - collar["option_net_debit"])) < 0.05
+
+    # 3. Short Put (single expiry): true theoretical max loss MUST be at S=0, NOT chart grid S_lo
+    sp = compute_strategy_payoff(
+        [{"kind": "put", "side": "short", "strike": 100.0, "dte": 30, "qty": 1}],
+        spot=105.0,
+        iv_30d_pct=30.0,
+        iv_status="FRESH",
+    )
+    assert sp is not None
+    assert sp["extrema_scope"] == "theoretical"
+    assert sp["max_profit_unbounded"] is False
+    assert sp["max_loss_unbounded"] is False
+    # Option net debit is negative (credit received); at S=0 loss is -10000 + credit
+    credit = -sp["option_net_debit"]
+    assert credit > 0
+    assert abs(sp["max_profit"] - credit) < 0.05
+    assert abs(sp["max_loss"] - (-10000.0 + credit)) < 0.05
+    # Verify chart grid min pnl is much smaller in magnitude than true S=0 max loss
+    assert min(sp["pnls"]) > sp["max_loss"] + 3000.0
+
+    # 4. Long Diagonal Call (multi-expiry): S=0 analytic limit never triggers log(0), far leg retains positive time value at near expiry
+    diag = compute_strategy_payoff(
+        [
+            {"kind": "call", "side": "long", "strike": 95.0, "dte": 60, "qty": 1},
+            {"kind": "call", "side": "short", "strike": 105.0, "dte": 20, "qty": 1},
+        ],
+        spot=100.0,
+        iv_30d_pct=40.0,
+        iv_status="FRESH",
+    )
+    assert diag is not None
+    assert diag["is_multi_expiry"] is True
+    assert diag["eval_dte"] == 20
+    assert diag["extrema_scope"] == "theoretical"
+    assert diag["max_profit"] > 0
+    assert diag["max_loss"] < 0
+    # At S=105 (near strike), far leg has 40 DTE left -> payoff > intrinsic spread width - debit
+    idx_105 = min(range(len(diag["prices"])), key=lambda i: abs(diag["prices"][i] - 105.0))
+    intrinsic_only_pnl = (105.0 - 95.0) * 100.0 - diag["option_net_debit"]
+    assert diag["pnls"][idx_105] > intrinsic_only_pnl + 100.0
+
+    # 5. Render payoff SVG with crowded tech levels: zero URL / zero NaN / overflow moved to tech_legend
+    svg, js_p = render_d4_payoff_svg(
+        bcs,
+        chart_id="d4-0",
+        tech_levels=[("ST", 100.5), ("奶牛上", 101.2), ("奶牛下", 99.8), ("50W", 100.2)],
+    )
+    assert svg.startswith("<svg ")
+    low_svg = svg.lower()
+    assert "http://" not in low_svg
+    assert "https://" not in low_svg
+    assert "xmlns" not in low_svg
+    assert "nan" not in low_svg
+    assert "None" not in svg
+    assert 'data-kind="d4"' in svg
+    assert len(js_p["tech_legend"]) >= 1
+
+
+def test_compute_strategy_payoff_fail_closed_on_missing_or_invalid_inputs():
+    from terminal.unified_morning.charts import compute_strategy_payoff
+
+    valid_leg = [{"kind": "call", "side": "long", "strike": 100.0, "dte": 30}]
+    # Non-FRESH iv_status must ALWAYS fail closed
+    for bad_status in (None, "STALE", "MISSING", ""):
+        assert compute_strategy_payoff(valid_leg, spot=100.0, iv_30d_pct=35.0, iv_status=bad_status) is None
+    # Invalid spot / iv / legs
+    assert compute_strategy_payoff([], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff([{"kind": "stock", "side": "long", "qty": 100}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff(valid_leg, spot=None, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff(valid_leg, spot=0.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    for bad_iv in (None, 0.0, -5.0, 600.0, float("nan")):
+        assert compute_strategy_payoff(valid_leg, spot=100.0, iv_30d_pct=bad_iv, iv_status="FRESH") is None
+    assert compute_strategy_payoff([{"kind": "future", "side": "long", "strike": 100.0, "dte": 30}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff([{"kind": "call", "side": "hold", "strike": 100.0, "dte": 30}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff([{"kind": "call", "side": "long", "strike": 100.0, "dte": 0}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+    assert compute_strategy_payoff([{"kind": "call", "side": "long", "strike": -10.0, "dte": 30}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
+
+
