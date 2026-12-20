@@ -1246,4 +1246,4 @@ def test_resolve_ssh_host_uses_env_only_for_apply_cloud_stdin(monkeypatch):
 def test_code_version_unchanged():
     from terminal.prosperity.version import code_version
 
-    assert code_version() == "54ff40da0c964532"
+    assert code_version() == "572688e4e4b43ab1"

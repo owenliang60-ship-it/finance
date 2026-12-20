@@ -758,5 +758,124 @@
     "disclosed_at": "2026-10-14",
     "source": "https://www.sec.gov/Archives/edgar/data/937966/000162828026065813/financial_statementsxusx.htm",
     "reviewed_at": "2026-12-13"
+  },
+  {
+    "id": "MU-cashflow-2026-12-03-ocf-capex",
+    "kind": "statement",
+    "symbol": "MU",
+    "cik": "0000723125",
+    "currency": "USD",
+    "table": "cashflow",
+    "fiscal_date": "2026-12-03",
+    "before": {
+      "operating_cash_flow": 89675000000,
+      "capital_expenditure": -30712000000,
+      "free_cash_flow": 58963000000
+    },
+    "after": {
+      "operating_cash_flow": 48248000000,
+      "capital_expenditure": -13210000000,
+      "free_cash_flow": 35038000000
+    },
+    "disclosed_at": "2026-12-18",
+    "source": "https://www.sec.gov/Archives/edgar/data/723125/000072312526000044/R6.htm",
+    "reviewed_at": "2026-12-20",
+    "basis": "按 Q1 FY27 10-Q 单季现金流量表修正：FMP 误填 FY26 四季合计数（OCF 896.75亿 / CapEx -307.12亿），SEC 原文单季 OCF 482.48亿、CapEx -132.10亿"
+  },
+  {
+    "id": "MPC-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "MPC",
+    "cik": "0001510295",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 34809000000,
+      "cost_of_revenue": 32041000000,
+      "gross_profit": 2768000000,
+      "operating_expenses": 55000000
+    },
+    "after": {
+      "revenue": 34809000000,
+      "cost_of_revenue": 31200000000,
+      "gross_profit": 3609000000,
+      "operating_expenses": 896000000
+    },
+    "disclosed_at": "2026-11-03",
+    "source": "https://www.sec.gov/Archives/edgar/data/1510295/000151029526000071/R2.htm",
+    "reviewed_at": "2026-12-20",
+    "basis": "按 2026 Q3 10-Q 利润表口径将 D&A 8.41亿美元从营业成本移至营业费用，对齐 2026 Q3 不含折旧口径，营业利润 27.13亿不变"
+  },
+  {
+    "id": "VRT-cashflow-2025-09-30-ocf-capex",
+    "kind": "statement",
+    "symbol": "VRT",
+    "cik": "0001674101",
+    "currency": "USD",
+    "table": "cashflow",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "operating_cash_flow": 508700000,
+      "capital_expenditure": -46700000,
+      "free_cash_flow": 462000000
+    },
+    "after": {
+      "operating_cash_flow": 482700000,
+      "capital_expenditure": -45200000,
+      "free_cash_flow": 437500000
+    },
+    "disclosed_at": "2026-10-28",
+    "source": "https://www.sec.gov/Archives/edgar/data/1674101/000162828026067893/R6.htm",
+    "reviewed_at": "2026-12-20",
+    "basis": "按 2026 Q3 10-Q 比较列：9M25 经营现金流由 11.349亿重分类调减 0.26亿至 11.089亿（6M25 6.262亿不变），且 CapEx 剔除 150万软件资本化对齐 2026 Q3 纯 PP&E 口径"
+  },
+  {
+    "id": "CVX-income-2025-09-30-cost",
+    "kind": "statement",
+    "symbol": "CVX",
+    "cik": "0000093410",
+    "currency": "USD",
+    "table": "income",
+    "fiscal_date": "2025-09-30",
+    "before": {
+      "revenue": 48169000000,
+      "cost_of_revenue": 33179000000,
+      "gross_profit": 14990000000,
+      "operating_expenses": 10693000000
+    },
+    "after": {
+      "revenue": 48169000000,
+      "cost_of_revenue": 27398000000,
+      "gross_profit": 20771000000,
+      "operating_expenses": 16474000000
+    },
+    "disclosed_at": "2026-11-05",
+    "source": "https://www.sec.gov/Archives/edgar/data/93410/000009341026000200/R2.htm",
+    "reviewed_at": "2026-12-20",
+    "basis": "按 2026 Q3 10-Q 利润表口径仅计入原油及产品采购成本 273.98亿美元，将 DD&A 57.81亿从营业成本移至营业费用，对齐 2026 Q3 口径且营业利润 42.97亿不变"
+  },
+  {
+    "id": "CRWD-cashflow-2025-10-31-capex",
+    "kind": "statement",
+    "symbol": "CRWD",
+    "cik": "0001535527",
+    "currency": "USD",
+    "table": "cashflow",
+    "fiscal_date": "2025-10-31",
+    "before": {
+      "operating_cash_flow": 397541000,
+      "capital_expenditure": -100165000,
+      "free_cash_flow": 297376000
+    },
+    "after": {
+      "operating_cash_flow": 397541000,
+      "capital_expenditure": -83395000,
+      "free_cash_flow": 314146000
+    },
+    "disclosed_at": "2026-11-23",
+    "source": "https://www.sec.gov/Archives/edgar/data/1535527/000153552726000038/R7.htm",
+    "reviewed_at": "2026-12-20",
+    "basis": "按 2026 Q3 10-Q 现金流量表纯 PP&E 购置 -8339.5万美元（剔除内部软件资本化 1677万），对齐 2026 Q3 纯 PP&E 口径"
   }
 ]

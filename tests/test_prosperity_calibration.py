@@ -69,3 +69,35 @@ def test_disclosure_requires_all_three_prior_rows_and_never_uses_late_observatio
     vintage["balance"][0]["total_assets"] += 1
     assert "review_changed" in packet("2026-12-12").flags
     assert packet("2026-12-12").current_fiscal == "2026-06-28"
+
+
+def test_2026_12_20_sec_reconcile_calibrations_preserve_identities_and_pit():
+    from datetime import date, timedelta
+
+    targets = {
+        "MU-cashflow-2026-12-03-ocf-capex": ("MU", "cashflow"),
+        "MPC-income-2025-09-30-cost": ("MPC", "income"),
+        "VRT-cashflow-2025-09-30-ocf-capex": ("VRT", "cashflow"),
+        "CVX-income-2025-09-30-cost": ("CVX", "income"),
+        "CRWD-cashflow-2025-10-31-capex": ("CRWD", "cashflow"),
+    }
+    by_id = {r["id"]: r for r in LEDGER}
+    for entry_id, (symbol, table) in targets.items():
+        rule = by_id[entry_id]
+        row = dict(rule["before"], date=rule["fiscal_date"], cik=rule["cik"],
+                   symbol=symbol, reported_currency=rule["currency"])
+        v = VisibleStatements({table: [row]}, "strict", None)
+        day_before = (date.fromisoformat(rule["disclosed_at"]) - timedelta(days=1)).isoformat()
+        assert calibrate(symbol, v, day_before) == (v, [])
+        corrected, flags = calibrate(symbol, v, rule["disclosed_at"])
+        assert flags == ["calibrated"]
+        out = corrected.rows[table][0]
+        for k, val in rule["after"].items():
+            assert out[k] == val
+        if table == "income":
+            assert out["revenue"] - out["cost_of_revenue"] == out["gross_profit"]
+            assert (rule["before"]["gross_profit"] - rule["before"]["operating_expenses"]
+                    == out["gross_profit"] - out["operating_expenses"])
+        else:
+            assert out["operating_cash_flow"] + out["capital_expenditure"] == out["free_cash_flow"]
+
