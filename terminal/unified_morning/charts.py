@@ -221,16 +221,12 @@ def render_d2_trend_svg(
         '<rect x="0" y="0" width="460" height="215" fill="#FFFFFF"/>',
     ]
 
-    # Layer 1: 3 horizontal dashed grid lines + right-axis gray reference ticks
+    # Layer 1: 3 horizontal dashed grid lines (right-axis gray ticks omitted so colored pills never collide)
     for frac in (0.25, 0.50, 0.75):
         gy = plot_y0 + frac * plot_h
-        gv = y_max - frac * y_span
         parts.append(
             f'<line x1="{plot_x0:.1f}" y1="{gy:.1f}" x2="{plot_x1:.1f}" y2="{gy:.1f}" '
             f'stroke="#EAECEF" stroke-width="1" stroke-dasharray="3,3"/>'
-        )
-        parts.append(
-            f'<text x="398" y="{gy + 3.5:.1f}" font-size="10" fill="#94A3B8">{_esc(_fmt_price(gv))}</text>'
         )
     parts.append(
         f'<line x1="{plot_x0:.1f}" y1="{plot_y1:.1f}" x2="{plot_x1:.1f}" y2="{plot_y1:.1f}" '
@@ -255,16 +251,12 @@ def render_d2_trend_svg(
         if b - a < 1:
             continue
         top_pts = [f"{x_of(i):.1f},{y_of(cow_u[i]):.1f}" for i in range(a, b + 1)]  # type: ignore[arg-type]
-        bot_pts = [f"{x_of(i):.1f},{y_of(cow_l[i]):.1f}" for i in range(b, a - 1, -1)]  # type: ignore[arg-type]
-        poly_d = "M" + " L".join(top_pts) + " L" + " L".join(bot_pts) + " Z"
+        bot_pts = [f"{x_of(i):.1f},{y_of(cow_l[i]):.1f}" for i in range(a, b + 1)]  # type: ignore[arg-type]
+        poly_d = "M" + "L".join(top_pts) + "L" + "L".join(reversed(bot_pts)) + "Z"
         parts.append(f'<path d="{poly_d}" fill="#3B82F6" fill-opacity="0.09" stroke="none"/>')
-        up_d = "M" + " L".join(top_pts)
-        lo_d = "M" + " L".join(f"{x_of(i):.1f},{y_of(cow_l[i]):.1f}" for i in range(a, b + 1))  # type: ignore[arg-type]
+        edge_d = "M" + "L".join(top_pts) + "M" + "L".join(bot_pts)
         parts.append(
-            f'<path d="{up_d}" fill="none" stroke="#60A5FA" stroke-width="1" stroke-dasharray="3,2"/>'
-        )
-        parts.append(
-            f'<path d="{lo_d}" fill="none" stroke="#60A5FA" stroke-width="1" stroke-dasharray="3,2"/>'
+            f'<path d="{edge_d}" fill="none" stroke="#60A5FA" stroke-width="1" stroke-dasharray="3,2"/>'
         )
 
     # Layer 3: 50W SMA (in-range purple dashed line OR out-of-range compact edge badge)
@@ -524,7 +516,6 @@ def render_d2_trend_svg(
         "l": l,
         "c": c,
         "st": st,
-        "sd": st_dir,
         "cu": cow_u,
         "cl": cow_l,
         "e20": ema20,
@@ -783,15 +774,13 @@ def compute_strategy_payoff(
             breakevens = _find_roots_on_grid(search_pts)
         else:
             extrema_scope = "chart_range"
-            max_profit_unbounded = net_upside_slope > 1e-6
-            max_loss_unbounded = net_upside_slope < -1e-6
-            search_pts = sorted(set([0.0] + prices))
-            search_pnls = [_eval_pnl(p) for p in search_pts]
-            max_profit = None if max_profit_unbounded else round(max(search_pnls), 2)
-            max_loss = None if max_loss_unbounded else round(min(search_pnls), 2)
-            breakevens = _find_roots_on_grid(search_pts)
+            max_profit_unbounded = False
+            max_loss_unbounded = False
+            max_profit = round(max(pnls), 2)
+            max_loss = round(min(pnls), 2)
+            breakevens = _find_roots_on_grid(prices)
 
-    breakevens_in_chart = [b for b in breakevens if s_lo <= b <= s_hi]
+    breakevens_in_chart = breakevens if extrema_scope == "chart_range" else [b for b in breakevens if s_lo <= b <= s_hi]
     eval_dte_out: int | float = int(round(eval_dte)) if abs(eval_dte - round(eval_dte)) < 1e-6 else round(eval_dte, 1)
 
     return {
@@ -842,6 +831,37 @@ def render_d4_payoff_svg(
     eval_dte = payoff["eval_dte"]
     is_multi = bool(payoff.get("is_multi_expiry"))
     breakevens_in_chart = [float(b) for b in (payoff.get("breakevens_in_chart") or [])]
+
+    # Single-expiry payoffs are piecewise linear: reduce to exact key nodes (zero precision loss)
+    if not is_multi and len(prices) >= 2:
+        raw_knots = [s_lo, s_hi, spot, *breakevens_in_chart]
+        for lg in payoff.get("legs") or ():
+            if isinstance(lg, Mapping) and lg.get("strike") is not None:
+                raw_knots.append(float(lg["strike"]))
+        knots = sorted(p for p in raw_knots if s_lo - 1e-6 <= p <= s_hi + 1e-6)
+        dedup_s: list[float] = []
+        for kp in knots:
+            kc = max(s_lo, min(s_hi, kp))
+            if not dedup_s or abs(kc - dedup_s[-1]) > 1e-4:
+                dedup_s.append(kc)
+
+        def _interp(x: float) -> float:
+            if x <= prices[0]:
+                return pnls[0]
+            if x >= prices[-1]:
+                return pnls[-1]
+            lo, hi = 0, len(prices) - 1
+            while hi - lo > 1:
+                mid = (lo + hi) >> 1
+                if prices[mid] <= x:
+                    lo = mid
+                else:
+                    hi = mid
+            span = prices[hi] - prices[lo]
+            return pnls[lo] + ((x - prices[lo]) / span if span > 0 else 0.0) * (pnls[hi] - pnls[lo])
+
+        prices = dedup_s
+        pnls = [_interp(x) for x in dedup_s]
 
     plot_x0, plot_x1 = 48.0, 424.0
     plot_y0, plot_y1 = 26.0, 166.0
@@ -988,17 +1008,17 @@ def render_d4_payoff_svg(
     line_d = "M" + " L".join(f"{x_of(s):.1f},{y_of(p):.1f}" for s, p in zip(prices, pnls))
     parts.append(f'<path d="{line_d}" fill="none" stroke="#0F172A" stroke-width="1.9"/>')
 
-    # Evaluation-scope micro badge inside top-right of plot
-    scope_txt = f"近月到期 ({eval_dte}D) BS 残值" if is_multi else f"到期 ({eval_dte}D) 理论盈亏"
-    bw = max(98.0, len(scope_txt) * 7.2 + 12.0)
+    # Evaluation-scope micro badge clamped strictly inside plot right edge (x <= plot_x1=424)
+    scope_txt = f"{eval_dte}D 近月BS残值" if is_multi else f"{eval_dte}D 到期理论"
+    bw = min(130.0, max(78.0, len(scope_txt) * 8.6 + 12.0))
     bx = plot_x1 - bw - 4.0
     by = plot_y0 + 4.0
     parts.append(
         f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="15" rx="3" '
-        f'fill="#FFFFFF" fill-opacity="0.88" stroke="#E2E8F0" stroke-width="0.8"/>'
+        f'fill="#FFFFFF" fill-opacity="0.90" stroke="#E2E8F0" stroke-width="0.8"/>'
     )
     parts.append(
-        f'<text x="{bx + bw * 0.5:.1f}" y="{by + 10.5:.1f}" text-anchor="middle" '
+        f'<text x="{plot_x1 - 9.0:.1f}" y="{by + 10.5:.1f}" text-anchor="end" '
         f'font-size="9.5" fill="#475569">{_esc(scope_txt)}</text>'
     )
 

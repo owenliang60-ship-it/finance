@@ -763,15 +763,10 @@ def _render_d2_commentary(d2_ai: Mapping[str, Any] | None) -> str:
         if not isinstance(b, Mapping):
             continue
         stance = str(b.get("stance") or "")
-        st_badge_cls = (
-            "b-bull"
-            if any(w in stance for w in ("多", "强", "稳", "买"))
-            else ("b-bear" if any(w in stance for w in ("空", "弱", "跌", "减")) else "b-neutral")
-        )
         bench_cards.append(
             f'<div class="d2-mini">'
             f'<div class="d2-mini-top"><strong>{_esc(b.get("symbol"))}</strong>'
-            f'<span class="badge {st_badge_cls}">{_esc(stance or "观察")}</span></div>'
+            f'<span class="badge b-neutral">{_esc(stance or "观察")}</span></div>'
             f'<div class="d2-mini-trig"><span class="muted">关键触发：</span>{_esc(b.get("key_trigger") or "—")}</div>'
             f'<div class="d2-mini-act">{_esc(b.get("action_note") or "")}</div>'
             f"</div>"

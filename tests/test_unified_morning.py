@@ -1039,6 +1039,8 @@ def test_render_d2_trend_svg_handles_outlier_wsma50_gaps_and_zero_url():
     assert "None" not in svg
     assert 'data-kind="d2"' in svg
     assert 'data-cid="d2-btc"' in svg
+    assert "sd" not in js_data
+    assert '<text x="398"' not in svg
 
     # Missing chart_series degrades cleanly
     empty_svg, empty_js = render_d2_trend_svg({"symbol": "QQQ", "status": "ok"}, chart_id="d2-qqq")
@@ -1138,7 +1140,25 @@ def test_compute_strategy_payoff_vertical_collar_and_diagonal():
     intrinsic_only_pnl = (105.0 - 95.0) * 100.0 - diag["option_net_debit"]
     assert diag["pnls"][idx_105] > intrinsic_only_pnl + 100.0
 
-    # 5. Render payoff SVG with crowded tech levels: zero URL / zero NaN / overflow moved to tech_legend
+    # 5. Complex multi-expiry ratio spread (chart_range): must match plotted range, never S=0 or unbounded
+    ratio_multi = compute_strategy_payoff(
+        [
+            {"kind": "put", "side": "short", "strike": 145.0, "dte": 30, "qty": 2},
+            {"kind": "put", "side": "long", "strike": 145.0, "dte": 60, "qty": 1},
+        ],
+        spot=148.74,
+        iv_30d_pct=47.8,
+        iv_status="FRESH",
+    )
+    assert ratio_multi is not None
+    assert ratio_multi["extrema_scope"] == "chart_range"
+    assert ratio_multi["max_profit_unbounded"] is False
+    assert ratio_multi["max_loss_unbounded"] is False
+    assert ratio_multi["max_loss"] == round(min(ratio_multi["pnls"]), 2)
+    assert ratio_multi["max_profit"] == round(max(ratio_multi["pnls"]), 2)
+    assert ratio_multi["breakevens_in_chart"] == ratio_multi["breakevens"]
+
+    # 6. Render payoff SVG with crowded tech levels: compact single-expiry nodes, anti-clip badge, zero URL/NaN
     svg, js_p = render_d4_payoff_svg(
         bcs,
         chart_id="d4-0",
@@ -1153,6 +1173,9 @@ def test_compute_strategy_payoff_vertical_collar_and_diagonal():
     assert "None" not in svg
     assert 'data-kind="d4"' in svg
     assert len(js_p["tech_legend"]) >= 1
+    assert len(js_p["prices"]) <= 12
+    assert 'text-anchor="end"' in svg
+    assert "30D 到期理论" in svg
 
 
 def test_compute_strategy_payoff_fail_closed_on_missing_or_invalid_inputs():
@@ -1314,13 +1337,15 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
     semi_rows = [
         {"symbol": "SOXX", "close": 225.0, "ret_5d_pct": 1.2, "ret_20d_pct": 4.0, "iv_30d_pct": 34.0, "hv_20d_pct": 28.0, "iv_minus_hv_pp": 6.0, "iv_rank": 45, "iv_percentile": 50, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
         {"symbol": "NVDA", "close": 140.0, "ret_5d_pct": 2.1, "ret_20d_pct": 7.5, "iv_30d_pct": 48.0, "hv_20d_pct": 42.0, "iv_minus_hv_pp": 6.0, "iv_rank": 52, "iv_percentile": 58, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
+        {"symbol": "MU", "close": 105.0, "ret_5d_pct": 1.5, "ret_20d_pct": 5.0, "iv_30d_pct": 52.0, "hv_20d_pct": 46.0, "iv_minus_hv_pp": 6.0, "iv_rank": 48, "iv_percentile": 52, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
+        {"symbol": "TSM", "close": 195.0, "ret_5d_pct": 0.9, "ret_20d_pct": 3.1, "iv_30d_pct": 38.0, "hv_20d_pct": 33.0, "iv_minus_hv_pp": 5.0, "iv_rank": 44, "iv_percentile": 49, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
         {"symbol": "AMD", "close": 125.0, "ret_5d_pct": -1.0, "ret_20d_pct": -3.2, "iv_30d_pct": 46.0, "hv_20d_pct": 40.0, "iv_minus_hv_pp": 6.0, "iv_rank": 40, "iv_percentile": 44, "iv_status": "STALE", "earnings_zone": "CLEAR"},
     ]
     structured_ai = {
         "d2_commentary": {
             "headline": "大盘趋势完整，维持高胜率顺势持有",
             "benchmarks": [
-                {"symbol": "BTC", "stance": "偏多", "key_trigger": "守住 ST", "action_note": "不追高"},
+                {"symbol": "BTC", "stance": "多转空", "key_trigger": "守住 ST", "action_note": "不追高"},
                 {"symbol": "QQQ", "stance": "双多", "key_trigger": "回踩 EMA20", "action_note": "持有底仓"},
                 {"symbol": "SOXX", "stance": "强势", "key_trigger": "放量突破", "action_note": "关注期权增强"},
                 {"symbol": "SPY", "stance": "稳健", "key_trigger": "奶牛下沿", "action_note": "维持配置"},
@@ -1359,6 +1384,26 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
                     ],
                 },
                 {
+                    "title": "MU 45D 牛市看跌价差",
+                    "symbol": "MU",
+                    "thesis": "收权利金押注支撑",
+                    "structure": "Short 100P / Long 90P (45D)",
+                    "legs": [
+                        {"kind": "put", "side": "short", "strike": 100.0, "dte": 45, "qty": 1},
+                        {"kind": "put", "side": "long", "strike": 90.0, "dte": 45, "qty": 1},
+                    ],
+                },
+                {
+                    "title": "TSM 60D/25D 看涨对角",
+                    "symbol": "TSM",
+                    "thesis": "利用期限结构滚动增厚",
+                    "structure": "Long 60D 190C / Short 25D 210C",
+                    "legs": [
+                        {"kind": "call", "side": "long", "strike": 190.0, "dte": 60, "qty": 1},
+                        {"kind": "call", "side": "short", "strike": 210.0, "dte": 25, "qty": 1},
+                    ],
+                },
+                {
                     "title": "AMD 对角价差（STALE 应降级）",
                     "symbol": "AMD",
                     "thesis": "IV 过期应拒绝定价",
@@ -1377,7 +1422,10 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
     doc_full = render_unified_morning_html(_make_base_payload(benchmarks_with_chart, semi_rows), ai_overlay=structured_ai)
 
     assert len(re.findall(r'class="d2-svg"', doc_full)) == 4
-    assert len(re.findall(r'class="d4-svg"', doc_full)) == 2
+    assert len(re.findall(r'class="d4-svg"', doc_full)) == 4
+    # Free-text D2 stance like "多转空" must use neutral badge (never substring-guessed b-bull)
+    assert '<span class="badge b-neutral">多转空</span>' in doc_full
+    assert '<span class="badge b-bull">多转空</span>' not in doc_full
     assert "未生成理论曲线" in doc_full
     assert "STALE" in doc_full
     assert "BS 理论参考" in doc_full
