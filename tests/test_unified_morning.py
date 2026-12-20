@@ -19,11 +19,14 @@ from terminal.unified_morning.bubble_layout import (
 from terminal.unified_morning.collector import (
     CROWDING_STATE_LABELS,
     SplitTableContext,
+    _compute_weekly_sma50,
+    _extract_benchmark_chart_series,
     collect_crypto_breadth,
     collect_prosperity_momentum,
     collect_theme_bubbles,
     detect_unadjusted_split_gap,
     evaluate_active_position_stop,
+    evaluate_ohlcv_tv_suite,
     sanitize_semi_vol_public,
     sanitize_vol_env_public,
 )
@@ -317,13 +320,40 @@ def test_sanitizers_strip_private_nav_and_dollar_amounts():
                 "iv_percentile": 60,
                 "iv_status": "FRESH",
                 "earnings": {"zone": "CLEAR"},
-            }
+            },
+            "NVDA": {
+                "price_date": "2026-12-15",
+                "close": 140.2,
+                "ret_5d_pct": 1.2,
+                "ret_20d_pct": 5.4,
+                "iv_30d": 0.51,
+                "hv20_clean": 0.44,
+                "hv30_clean": 0.45,
+                "iv_minus_hv_pp": 6.0,
+                "iv_rank": 62,
+                "iv_percentile": 68,
+                "iv_freshness": {"status": "FRESH", "age_days": 0},
+                "earnings": {"zone": "CLEAR"},
+            },
+            "AMD": {
+                "price_date": "2026-12-15",
+                "close": 122.0,
+                "iv_30d": 0.48,
+                "iv_freshness": {"status": "STALE", "age_days": 5},
+                "iv_status": "FRESH",
+                "earnings": {"zone": "APPROACHING"},
+            },
         },
     }
     pub = sanitize_semi_vol_public(semi_raw)
     assert pub["available"] is True
     assert "portfolio_nav" not in pub
     assert "9999999" not in str(pub)
+    by_sym = {r["symbol"]: r for r in pub["rows"]}
+    # Nested iv_freshness.status takes precedence; top-level iv_status remains backward-compatible
+    assert by_sym["SOXX"]["iv_status"] == "FRESH"
+    assert by_sym["NVDA"]["iv_status"] == "FRESH"
+    assert by_sym["AMD"]["iv_status"] == "STALE"
 
     ve_raw = {
         "generated_at_sg": "2026-12-16 08:05 +08",
@@ -803,3 +833,141 @@ def test_renderer_spy_mode_uses_dv_weighted_excess():
         assert out["spy"] == pytest.approx(3.0)
         assert out["spy_null"] == pytest.approx(3.5)
         assert out["dv_null"] is None
+
+
+def test_benchmark_chart_series_export_length_ema20_wsma50_and_events():
+    from datetime import timedelta
+    import numpy as np
+    from src.indicators.tv_suite import _pine_ema
+
+    # 1. _compute_weekly_sma50: <50 ISO weeks -> None; >=50 ISO weeks -> mean of last 50 weekly closes
+    start_d = date(2025, 1, 6)  # Monday
+    short_dates = []
+    short_closes = []
+    for w in range(49):
+        for dow in range(5):
+            short_dates.append((start_d + timedelta(days=w * 7 + dow)).isoformat())
+            short_closes.append(100.0 + w)
+    assert _compute_weekly_sma50(short_dates, short_closes) is None
+
+    # 60 trading weeks (300 weekday bars) -> last 50 weeks are w=10..59, weekly close = 100 + w + 0.4
+    long_dates = []
+    long_ts = []
+    long_opens = []
+    long_highs = []
+    long_lows = []
+    long_closes = []
+    long_vols = []
+    for w in range(60):
+        for dow in range(5):
+            d = start_d + timedelta(days=w * 7 + dow)
+            c = 100.0 + w + dow * 0.1
+            long_dates.append(d.isoformat())
+            long_ts.append(float((d - date(1970, 1, 1)).days * 86400))
+            long_opens.append(c - 0.5)
+            long_highs.append(c + 1.0)
+            long_lows.append(c - 1.2)
+            long_closes.append(c)
+            long_vols.append(1_000_000.0 + (dow * 50_000.0))
+
+    expected_w_sma50 = round(sum(100.0 + w + 0.4 for w in range(10, 60)) / 50.0, 2)
+    assert _compute_weekly_sma50(long_dates, long_closes) == expected_w_sma50
+
+    # 2. evaluate_ohlcv_tv_suite with chart_bars=0 (default) must NOT export chart_series
+    res_no_chart = evaluate_ohlcv_tv_suite(
+        "QQQ",
+        market="equity",
+        dates=long_dates,
+        timestamps_sec=long_ts,
+        opens=long_opens,
+        highs=long_highs,
+        lows=long_lows,
+        closes=long_closes,
+        volumes=long_vols,
+        source="tradingview",
+    )
+    assert res_no_chart["status"] == "ok"
+    assert "chart_series" not in res_no_chart
+    assert "ema20" not in res_no_chart["summary"]
+    assert "w_sma50" not in res_no_chart["summary"]
+
+    # 3. evaluate_ohlcv_tv_suite with chart_bars=75 exports 75-bar series + syncs summary ema20/w_sma50
+    res_with_chart = evaluate_ohlcv_tv_suite(
+        "QQQ",
+        market="equity",
+        dates=long_dates,
+        timestamps_sec=long_ts,
+        opens=long_opens,
+        highs=long_highs,
+        lows=long_lows,
+        closes=long_closes,
+        volumes=long_vols,
+        source="tradingview",
+        chart_bars=75,
+    )
+    assert res_with_chart["status"] == "ok"
+    cs = res_with_chart["chart_series"]
+    assert cs["bars"] == 75
+    assert len(cs["dates"]) == 75
+    assert len(cs["o"]) == 75 and len(cs["c"]) == 75
+    assert len(cs["st"]) == 75 and len(cs["st_dir"]) == 75
+    assert len(cs["cow_u"]) == 75 and len(cs["cow_l"]) == 75
+    assert len(cs["ema20"]) == 75 and len(cs["rvol"]) == 75
+    expected_ema20_last = round(float(_pine_ema(np.asarray(long_closes, dtype=np.float64), 20)[-1]), 2)
+    assert cs["ema20"][-1] == expected_ema20_last
+    assert cs["w_sma50"] == expected_w_sma50
+    assert res_with_chart["summary"]["ema20"] == expected_ema20_last
+    assert res_with_chart["summary"]["w_sma50"] == expected_w_sma50
+
+    # 4. Per-bar red_diamond first-in-30d classification (never inferred from last bar)
+    n = 40
+    d40 = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(n)]
+    px = [100.0 + i * 0.1 for i in range(n)]
+    tr = {
+        "st_val": np.full(n, 95.0),
+        "st_dir": np.full(n, -1.0),
+        "st_ready": np.ones(n, dtype=bool),
+        "st_flip_long": np.zeros(n, dtype=bool),
+        "st_flip_short": np.zeros(n, dtype=bool),
+        "cow_upper": np.full(n, 105.0),
+        "cow_lower": np.full(n, 95.0),
+        "cow_ready": np.ones(n, dtype=bool),
+        "cow_flip_long": np.zeros(n, dtype=bool),
+        "cow_flip_short": np.zeros(n, dtype=bool),
+        "mid_dir": np.full(n, -1, dtype=np.int64),
+    }
+    # Bull bar at idx=5, then red diamonds at idx=10 (true first) and idx=15 (subsequent),
+    # then another bull bar at idx=20, then red diamond at idx=25 (new wave true first)
+    tr["mid_dir"][5] = 1
+    tr["mid_dir"][20] = 1
+    tr["st_flip_long"][8] = True
+    tr["cow_flip_short"][12] = True
+    ex = {
+        "panic_bottom": np.zeros(n, dtype=bool),
+        "live": np.ones(n, dtype=bool),
+    }
+    ex["panic_bottom"][10] = True
+    ex["panic_bottom"][15] = True
+    ex["panic_bottom"][25] = True
+    vr = {
+        "rvol": np.full(n, 1.2),
+        "ready": np.ones(n, dtype=bool),
+        "spike_up": np.zeros(n, dtype=bool),
+        "spike_down": np.zeros(n, dtype=bool),
+    }
+    vr["spike_up"][18] = True
+    vr["spike_down"][22] = True
+
+    series, _ema_last, _wsma = _extract_benchmark_chart_series(
+        d40, px, [p + 2 for p in px], [p - 2 for p in px], px, tr, ex, vr, bars=35
+    )
+    # start = 40 - 35 = 5, so idx=10->rel 5, idx=15->rel 10, idx=25->rel 20
+    reds = [e for e in series["events"] if e["kind"] == "red_diamond"]
+    assert [(e["idx"], e["is_first_30d"]) for e in reds] == [
+        (5, True),
+        (10, False),
+        (20, True),
+    ]
+    kinds = {e["kind"] for e in series["events"]}
+    assert {"st_flip_long", "cow_flip_short", "red_diamond", "spike_up", "spike_down"} <= kinds
+

@@ -25,6 +25,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from src.indicators.tv_suite import (
+    _pine_ema,
     compute_extremity_v6_1,
     compute_supertrend_cow,
     compute_vol_rvol,
@@ -1039,6 +1040,152 @@ def evaluate_active_position_stop(
     }
 
 
+def _round2_or_none(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    return round(v, 2) if math.isfinite(v) else None
+
+
+def _compute_weekly_sma50(dates: Sequence[str], closes: Sequence[float]) -> float | None:
+    """Compute 50-week SMA using each ISO week's last closing price (including current partial week)."""
+    weekly_closes: dict[tuple[int, int], float] = {}
+    for d_raw, c_raw in zip(dates, closes):
+        try:
+            dt = date.fromisoformat(str(d_raw)[:10])
+            c_val = float(c_raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(c_val):
+            continue
+        iso = dt.isocalendar()
+        weekly_closes[(iso.year, iso.week)] = c_val
+    if len(weekly_closes) < 50:
+        return None
+    ordered_keys = sorted(weekly_closes.keys())
+    last_50 = [weekly_closes[k] for k in ordered_keys[-50:]]
+    return round(sum(last_50) / 50.0, 2)
+
+
+def _extract_benchmark_chart_series(
+    dates: Sequence[str],
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    tr: Mapping[str, np.ndarray],
+    ex: Mapping[str, np.ndarray],
+    vr: Mapping[str, np.ndarray],
+    *,
+    bars: int = 75,
+) -> tuple[dict, float | None, float | None]:
+    """Slice trailing benchmark OHLCV + tv_suite indicator series and sparse events for D2 charts."""
+    n = len(dates)
+    ema20_arr = _pine_ema(np.asarray(closes, dtype=np.float64), 20)
+    ema20_last = _round2_or_none(ema20_arr[-1]) if ema20_arr.size > 0 else None
+    w_sma50 = _compute_weekly_sma50(dates, closes)
+
+    k = min(n, max(0, int(bars)))
+    start = n - k
+
+    out_dates: list[str] = []
+    out_o: list[float | None] = []
+    out_h: list[float | None] = []
+    out_l: list[float | None] = []
+    out_c: list[float | None] = []
+    out_st: list[float | None] = []
+    out_st_dir: list[int | None] = []
+    out_cow_u: list[float | None] = []
+    out_cow_l: list[float | None] = []
+    out_ema20: list[float | None] = []
+    out_rvol: list[float | None] = []
+    events: list[dict[str, Any]] = []
+
+    st_ready_arr = tr["st_ready"]
+    st_val_arr = tr["st_val"]
+    st_dir_arr = tr["st_dir"]
+    st_flip_long_arr = tr["st_flip_long"]
+    st_flip_short_arr = tr["st_flip_short"]
+    cow_ready_arr = tr["cow_ready"]
+    cow_upper_arr = tr["cow_upper"]
+    cow_lower_arr = tr["cow_lower"]
+    cow_flip_long_arr = tr["cow_flip_long"]
+    cow_flip_short_arr = tr["cow_flip_short"]
+    panic_arr = ex["panic_bottom"]
+    live_arr = ex["live"]
+    rvol_arr = vr["rvol"]
+    spike_up_arr = vr["spike_up"]
+    spike_down_arr = vr["spike_down"]
+
+    for i in range(start, n):
+        i_rel = i - start
+        d_str = str(dates[i])
+        out_dates.append(d_str)
+        out_o.append(_round2_or_none(opens[i]))
+        out_h.append(_round2_or_none(highs[i]))
+        out_l.append(_round2_or_none(lows[i]))
+        out_c.append(_round2_or_none(closes[i]))
+
+        st_rdy = bool(st_ready_arr[i])
+        if st_rdy:
+            st_v = _round2_or_none(st_val_arr[i])
+            sd_raw = float(st_dir_arr[i])
+            out_st.append(st_v)
+            out_st_dir.append(int(sd_raw) if math.isfinite(sd_raw) and st_v is not None else None)
+        else:
+            out_st.append(None)
+            out_st_dir.append(None)
+
+        cow_rdy = bool(cow_ready_arr[i])
+        out_cow_u.append(_round2_or_none(cow_upper_arr[i]) if cow_rdy else None)
+        out_cow_l.append(_round2_or_none(cow_lower_arr[i]) if cow_rdy else None)
+        out_ema20.append(_round2_or_none(ema20_arr[i]))
+        out_rvol.append(_round2_or_none(rvol_arr[i]))
+
+        if st_rdy and bool(st_flip_long_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "st_flip_long", "price": _round2_or_none(lows[i])})
+        if st_rdy and bool(st_flip_short_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "st_flip_short", "price": _round2_or_none(highs[i])})
+        if cow_rdy and bool(cow_flip_long_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "cow_flip_long", "price": _round2_or_none(lows[i])})
+        if cow_rdy and bool(cow_flip_short_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "cow_flip_short", "price": _round2_or_none(highs[i])})
+        if bool(panic_arr[i]) and bool(live_arr[i]):
+            rd = detect_first_red_diamond(tr, ex, dates=dates, lookback_bars=30, idx=i)
+            events.append({
+                "idx": i_rel,
+                "date": d_str,
+                "kind": "red_diamond",
+                "price": _round2_or_none(lows[i]),
+                "is_first_30d": rd["status"] == "first_today",
+            })
+        if bool(spike_up_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "spike_up", "price": _round2_or_none(closes[i])})
+        if bool(spike_down_arr[i]):
+            events.append({"idx": i_rel, "date": d_str, "kind": "spike_down", "price": _round2_or_none(closes[i])})
+
+    chart_series = {
+        "bars": k,
+        "dates": out_dates,
+        "o": out_o,
+        "h": out_h,
+        "l": out_l,
+        "c": out_c,
+        "st": out_st,
+        "st_dir": out_st_dir,
+        "cow_u": out_cow_u,
+        "cow_l": out_cow_l,
+        "ema20": out_ema20,
+        "rvol": out_rvol,
+        "w_sma50": w_sma50,
+        "events": events,
+    }
+    return chart_series, ema20_last, w_sma50
+
+
 def evaluate_ohlcv_tv_suite(
     symbol: str,
     *,
@@ -1053,6 +1200,7 @@ def evaluate_ohlcv_tv_suite(
     source: str,
     check_split_gap: bool = False,
     split_ctx: SplitTableContext | None = None,
+    chart_bars: int = 0,
 ) -> dict:
     """Run all three locked tv_suite indicators + 30d red diamond check on one OHLCV series."""
     if check_split_gap:
@@ -1084,7 +1232,7 @@ def evaluate_ohlcv_tv_suite(
     prev_c = float(closes[-2]) if len(closes) >= 2 else math.nan
     ret_1d_pct = round((last_c / prev_c - 1.0) * 100.0, 2) if math.isfinite(prev_c) and prev_c > 0 else None
 
-    return {
+    result: dict[str, Any] = {
         "symbol": symbol,
         "market": market,
         "status": "ok",
@@ -1094,6 +1242,14 @@ def evaluate_ohlcv_tv_suite(
         "summary": summary,
         "red_diamond": red_diamond,
     }
+    if chart_bars > 0:
+        chart_series, ema20_last, w_sma50 = _extract_benchmark_chart_series(
+            dates, opens, highs, lows, closes, tr, ex, vr, bars=chart_bars
+        )
+        summary["ema20"] = ema20_last
+        summary["w_sma50"] = w_sma50
+        result["chart_series"] = chart_series
+    return result
 
 
 def sanitize_semi_vol_public(semi_vol: Mapping[str, Any] | None) -> dict:
@@ -1107,6 +1263,8 @@ def sanitize_semi_vol_public(semi_vol: Mapping[str, Any] | None) -> dict:
         if not isinstance(s, dict):
             continue
         earnings = s.get("earnings") or {}
+        iv_fresh = s.get("iv_freshness") if isinstance(s.get("iv_freshness"), Mapping) else {}
+        iv_status = iv_fresh.get("status") or s.get("iv_status")
         rows.append({
             "symbol": sym,
             "price_date": s.get("price_date"),
@@ -1119,7 +1277,7 @@ def sanitize_semi_vol_public(semi_vol: Mapping[str, Any] | None) -> dict:
             "iv_minus_hv_pp": s.get("iv_minus_hv_pp"),
             "iv_rank": s.get("iv_rank"),
             "iv_percentile": s.get("iv_percentile"),
-            "iv_status": s.get("iv_status"),
+            "iv_status": iv_status,
             "iv_date": s.get("iv_date"),
             "earnings_zone": earnings.get("zone") if isinstance(earnings, dict) else s.get("earnings_zone"),
             "earnings_date": earnings.get("next_date") if isinstance(earnings, dict) else None,
@@ -1395,6 +1553,7 @@ def collect_unified_payload(
                         volumes=tv_in["volumes"],
                         source=tv_in.get("source", "tradingview"),
                         check_split_gap=False,
+                        chart_bars=75,
                     )
                 )
             elif market == "crypto":
@@ -1434,6 +1593,7 @@ def collect_unified_payload(
                             source="market_db_fallback",
                             check_split_gap=True,
                             split_ctx=split_ctx,
+                            chart_bars=75,
                         )
                     )
 
