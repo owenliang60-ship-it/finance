@@ -1177,6 +1177,37 @@ def test_compute_strategy_payoff_vertical_collar_and_diagonal():
     assert 'text-anchor="end"' in svg
     assert "30D 到期理论" in svg
 
+    # 7. Exact js_payoff value alignment on single-expiry Bull Call Spread (150/160) & Collar
+    def _lin_interp(xs: list[float], ys: list[float], x: float) -> float:
+        if x <= xs[0]:
+            return ys[0]
+        if x >= xs[-1]:
+            return ys[-1]
+        for j in range(len(xs) - 1):
+            if xs[j] <= x <= xs[j + 1]:
+                t = (x - xs[j]) / (xs[j + 1] - xs[j]) if xs[j + 1] > xs[j] else 0.0
+                return ys[j] + t * (ys[j + 1] - ys[j])
+        return ys[-1]
+
+    soxx_bcs = compute_strategy_payoff(
+        [
+            {"kind": "call", "side": "long", "strike": 150.0, "dte": 30, "qty": 1},
+            {"kind": "call", "side": "short", "strike": 160.0, "dte": 30, "qty": 1},
+        ],
+        spot=148.74,
+        iv_30d_pct=47.8,
+        iv_status="FRESH",
+    )
+    assert soxx_bcs is not None
+    _s_svg, soxx_js = render_d4_payoff_svg(soxx_bcs, chart_id="d4-soxx-bcs")
+    assert abs(_lin_interp(soxx_js["prices"], soxx_js["pnls"], 150.0) - soxx_bcs["max_loss"]) < 1.0
+    assert abs(_lin_interp(soxx_js["prices"], soxx_js["pnls"], 160.0) - soxx_bcs["max_profit"]) < 1.0
+    assert abs(_lin_interp(soxx_js["prices"], soxx_js["pnls"], 155.0) - (soxx_bcs["max_loss"] + 500.0)) < 1.0
+
+    _c_svg, collar_js = render_d4_payoff_svg(collar, chart_id="d4-collar")
+    assert abs(_lin_interp(collar_js["prices"], collar_js["pnls"], 110.0) - collar["max_profit"]) < 1.0
+    assert abs(_lin_interp(collar_js["prices"], collar_js["pnls"], 95.0) - collar["max_loss"]) < 1.0
+
 
 def test_compute_strategy_payoff_fail_closed_on_missing_or_invalid_inputs():
     from terminal.unified_morning.charts import compute_strategy_payoff

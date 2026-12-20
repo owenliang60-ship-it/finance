@@ -657,7 +657,7 @@ def compute_strategy_payoff(
     if s_hi <= s_lo:
         s_hi = s_lo + max(spot_f * 0.1, 1.0)
 
-    n_grid = 81
+    n_grid = 81 if is_multi_expiry else 2
     raw_prices = [s_lo + (s_hi - s_lo) * (i / float(n_grid - 1)) for i in range(n_grid)]
     raw_prices.append(spot_f)
     raw_prices.extend(option_strikes)
@@ -831,37 +831,6 @@ def render_d4_payoff_svg(
     eval_dte = payoff["eval_dte"]
     is_multi = bool(payoff.get("is_multi_expiry"))
     breakevens_in_chart = [float(b) for b in (payoff.get("breakevens_in_chart") or [])]
-
-    # Single-expiry payoffs are piecewise linear: reduce to exact key nodes (zero precision loss)
-    if not is_multi and len(prices) >= 2:
-        raw_knots = [s_lo, s_hi, spot, *breakevens_in_chart]
-        for lg in payoff.get("legs") or ():
-            if isinstance(lg, Mapping) and lg.get("strike") is not None:
-                raw_knots.append(float(lg["strike"]))
-        knots = sorted(p for p in raw_knots if s_lo - 1e-6 <= p <= s_hi + 1e-6)
-        dedup_s: list[float] = []
-        for kp in knots:
-            kc = max(s_lo, min(s_hi, kp))
-            if not dedup_s or abs(kc - dedup_s[-1]) > 1e-4:
-                dedup_s.append(kc)
-
-        def _interp(x: float) -> float:
-            if x <= prices[0]:
-                return pnls[0]
-            if x >= prices[-1]:
-                return pnls[-1]
-            lo, hi = 0, len(prices) - 1
-            while hi - lo > 1:
-                mid = (lo + hi) >> 1
-                if prices[mid] <= x:
-                    lo = mid
-                else:
-                    hi = mid
-            span = prices[hi] - prices[lo]
-            return pnls[lo] + ((x - prices[lo]) / span if span > 0 else 0.0) * (pnls[hi] - pnls[lo])
-
-        prices = dedup_s
-        pnls = [_interp(x) for x in dedup_s]
 
     plot_x0, plot_x1 = 48.0, 424.0
     plot_y0, plot_y1 = 26.0, 166.0
