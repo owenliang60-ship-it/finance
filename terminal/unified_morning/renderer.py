@@ -697,7 +697,7 @@ def _render_macro_card(
     {_pct_bar(s.get('z_rank'), label='Extremity Z (2Y分位)', value_txt=f"{_fmt_num(s.get('z_sigma_signed'), signed=True, suffix='σ')} · {_fmt_num(s.get('z_rank'), digits=0, suffix='%')}")}
   </div>
   <details class="mc-fold">
-    <summary>展开 7 项精确点位（{_esc(s.get('bar_date'))}）</summary>
+    <summary>展开 {8 if ema_w50_row else 7} 项精确点位（{_esc(s.get('bar_date'))}）</summary>
     <dl class="kv-grid">
       <dt>ST 逆转价</dt><dd>{_fmt_num(s.get('st_val'))}（下/上 {_fmt_num(s.get('st_lower'))} / {_fmt_num(s.get('st_upper'))}）</dd>
       <dt>奶牛通道</dt><dd>上/下沿 {_fmt_num(s.get('cow_upper'))} / {_fmt_num(s.get('cow_lower'))}</dd>
@@ -778,8 +778,10 @@ def _render_d2_commentary(d2_ai: Mapping[str, Any] | None) -> str:
     if isinstance(gauges_raw, Mapping):
         default_titles = {
             "cow": "奶牛隐波慢层",
+            "cow_iv": "奶牛隐波慢层",
             "cow_vol": "奶牛隐波慢层",
             "yuren": "余人筹码清算",
+            "yuren_flow": "余人筹码清算",
             "yuren_chips": "余人筹码清算",
         }
         for gk, gv in gauges_raw.items():
@@ -794,7 +796,7 @@ def _render_d2_commentary(d2_ai: Mapping[str, Any] | None) -> str:
             gauge_cards.append(
                 f'<div class="d2-gauge">'
                 f'<div class="d2-gauge-top"><strong>{_esc(g_title)}</strong>'
-                f'{f"<span class=badge>{_esc(g_read)}</span>" if g_read else ""}</div>'
+                f'{f"<span class=\"badge b-neutral\">{_esc(g_read)}</span>" if g_read else ""}</div>'
                 f'<div class="d2-gauge-det">{_esc_multiline(g_det)}</div>'
                 f"</div>"
             )
@@ -808,7 +810,7 @@ def _render_d2_commentary(d2_ai: Mapping[str, Any] | None) -> str:
             gauge_cards.append(
                 f'<div class="d2-gauge">'
                 f'<div class="d2-gauge-top"><strong>{_esc(g_title)}</strong>'
-                f'{f"<span class=badge>{_esc(g_read)}</span>" if g_read else ""}</div>'
+                f'{f"<span class=\"badge b-neutral\">{_esc(g_read)}</span>" if g_read else ""}</div>'
                 f'<div class="d2-gauge-det">{_esc_multiline(g_det)}</div>'
                 f"</div>"
             )
@@ -888,6 +890,9 @@ def _render_d4_options(
         )
 
         sym_badge = f'<span class="badge b-neutral">{_esc(sym)}</span>' if sym else ""
+        strat_type = str(it.get("strategy_type") or "").strip()
+        strat_badge = f'<span class="badge b-neutral">{_esc(strat_type)}</span>' if strat_type else ""
+        head_badges = f'<span class="idea-badges">{strat_badge}{sym_badge}</span>' if (strat_badge or sym_badge) else ""
         if payoff is not None:
             opt_deb = float(payoff["option_net_debit"])
             deb_lbl = "期权净支出" if opt_deb >= 0 else "期权净收"
@@ -958,7 +963,7 @@ def _render_d4_options(
 
         idea_cards.append(f"""
 <div class="idea-card">
-  <div class="idea-head"><strong>{_esc(it.get('title'))}</strong>{sym_badge}</div>
+  <div class="idea-head"><strong>{_esc(it.get('title'))}</strong>{head_badges}</div>
   {viz_html}
   <div class="idea-meta">{"".join(meta_rows)}</div>
 </div>
@@ -1023,8 +1028,8 @@ def _render_module_3(
                 f"<td><span class='badge {act_cls}'>{_esc(act)}</span>{note_html}</td>"
                 f"<td class='num'>{_fmt_num(ap.get('close'))}</td>"
                 f"<td class='num {_ret_cls(ap.get('ret_1d_pct'))}'>{_fmt_pct(ap.get('ret_1d_pct'))}</td>"
-                f"<td>{_esc(s.get('st_dir'))} ({_fmt_num(s.get('st_val'))})</td>"
-                f"<td>{_esc(s.get('cow_dir'))} ({_fmt_num(s.get('cow_lower'))})</td>"
+                f"<td>{_esc(s.get('st_dir') or '—')} ({_fmt_num(s.get('st_val'))})</td>"
+                f"<td>{_esc(s.get('cow_dir') or '—')} ({_fmt_num(s.get('cow_lower'))})</td>"
                 f"<td>{_esc(s.get('bar_date'))} {_esc(ap.get('bar_note'))}</td>"
                 f"</tr>"
             )
@@ -1596,6 +1601,7 @@ def render_unified_morning_html(
   @media (max-width: 560px) {{ .idea-grid {{ grid-template-columns: 1fr; }} }}
   .idea-card {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; padding: 12px 13px; display: flex; flex-direction: column; gap: 8px; }}
   .idea-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13.8px; }}
+  .idea-badges {{ display: inline-flex; flex-wrap: wrap; gap: 5px; align-items: center; justify-content: flex-end; }}
   .d4-kpi-row {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }}
   @media (max-width: 520px) {{ .d4-kpi-row {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
   .d4-kpi {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 7px; padding: 6px 7px; text-align: center; }}

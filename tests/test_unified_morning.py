@@ -743,6 +743,7 @@ def test_renderer_top_alerts_only_fire_on_new_stop_trigger():
     assert "b-neutral" in m3_html
     assert "数据不可用" in m3_html
     assert "b-bull" not in m3_html
+    assert "<td>— (—)</td>" in m3_html
 
 
 def test_renderer_spy_mode_uses_dv_weighted_excess():
@@ -1382,8 +1383,8 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
                 {"symbol": "SPY", "stance": "稳健", "key_trigger": "奶牛下沿", "action_note": "维持配置"},
             ],
             "gauges": {
-                "cow": {"title": "奶牛隐波慢层", "reading": "偏温和", "detail": "VIX 处于中位区间"},
-                "yuren": {"title": "余人筹码清算", "reading": "无恐慌", "detail": "未见连续放量杀跌"},
+                "cow_iv": {"reading": "偏温和", "detail": "VIX 处于中位区间"},
+                "yuren_flow": "未见连续放量杀跌",
             },
             "risk_checks": ["若 SOXX 跌破奶牛下沿则降风险预算", "严禁财报周裸卖腿"],
         },
@@ -1394,6 +1395,7 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
                 {
                     "title": "SOXX 30D 牛市看涨价差",
                     "symbol": "SOXX",
+                    "strategy_type": "Bull Call Spread",
                     "thesis": "顺趋势控制权利金成本",
                     "structure": "Long 225C / Short 240C (30D)",
                     "risk_budget_note": "单笔风险可控",
@@ -1457,6 +1459,15 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
     # Free-text D2 stance like "多转空" must use neutral badge (never substring-guessed b-bull)
     assert '<span class="badge b-neutral">多转空</span>' in doc_full
     assert '<span class="badge b-bull">多转空</span>' not in doc_full
+    # Sidecar gauge keys (cow_iv / yuren_flow) must map to Chinese titles and proper badge classes
+    assert "奶牛隐波慢层" in doc_full
+    assert "余人筹码清算" in doc_full
+    assert ">cow_iv<" not in doc_full
+    assert ">yuren_flow<" not in doc_full
+    assert '<span class="badge b-neutral">偏温和</span>' in doc_full
+    # Sidecar strategy_type must render in idea header
+    assert "Bull Call Spread" in doc_full
+    assert "展开 8 项精确点位" in doc_full
     assert "未生成理论曲线" in doc_full
     assert "STALE" in doc_full
     assert "BS 理论参考" in doc_full
