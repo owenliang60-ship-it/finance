@@ -1175,3 +1175,256 @@ def test_compute_strategy_payoff_fail_closed_on_missing_or_invalid_inputs():
     assert compute_strategy_payoff([{"kind": "call", "side": "long", "strike": -10.0, "dte": 30}], spot=100.0, iv_30d_pct=35.0, iv_status="FRESH") is None
 
 
+def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
+    from datetime import timedelta
+    import re
+
+    def _make_base_payload(benchmarks, semi_rows):
+        return {
+            "as_of": "2026-12-15",
+            "generated_at_utc": "2026-12-16T00:00:00Z",
+            "module_1_themes": {
+                "as_of": "2026-12-15",
+                "prev_date": "2026-12-14",
+                "crowding_as_of": "2026-12-11",
+                "l2_count": 0,
+                "cross_count": 0,
+                "l2_crowding_covered": 0,
+                "l2": [],
+                "cross": [],
+            },
+            "module_2_prosperity": {"available": False, "reason": "test"},
+            "module_3_macro": {
+                "active_positions": [],
+                "benchmarks": benchmarks,
+                "volume_concentration": {"available": False, "reason": "test"},
+                "crypto_breadth": {"available": False, "reason": "test"},
+                "vol_env": {"available": False, "reason": "test"},
+                "semi_vol": {"available": bool(semi_rows), "rows": semi_rows},
+            },
+            "module_4_top100": {
+                "as_of": "2026-12-15",
+                "universe_size": 100,
+                "clean_scanned": 95,
+                "trend_triggered": [],
+                "extremity_active": [],
+                "split_flagged": [],
+                "unready_short": [],
+            },
+        }
+
+    # 1. Legacy payload + legacy 3-string ai_overlay with XSS attempt
+    legacy_payload = _make_base_payload([], [])
+    legacy_ai = {
+        "d2_commentary": {
+            "verdict": "偏谨慎</script><img src=x onerror=alert(1)>\n维持底仓观察",
+            "trader_readings": "奶牛：慢层中性\n余人：筹码偏松",
+            "risk_note": "跌破 50W 减仓",
+        },
+        "d4_options": {
+            "stance": "🟡 精选结构",
+            "summary": "半导体验证期权思路",
+            "ideas": [
+                {"title": "SOXX 温和看多", "symbol": "SOXX", "thesis": "回调企稳", "structure": "Call Spread"},
+            ],
+            "avoid": "财报前裸卖 Put",
+        },
+    }
+    legacy_doc = render_unified_morning_html(legacy_payload, ai_overlay=legacy_ai)
+    assert "</script><img" not in legacy_doc
+    assert "&lt;/script&gt;" in legacy_doc
+    assert "偏谨慎" in legacy_doc
+    assert "维持底仓观察" in legacy_doc
+    assert "奶牛：慢层中性" in legacy_doc
+    assert "未生成理论曲线" in legacy_doc
+
+    # 2. Upgraded payload with 4 x 75-bar chart_series + structured D2 + 3 D4 ideas (2 FRESH + 1 STALE)
+    start_d = date(2026, 9, 1)
+    d75 = [(start_d + timedelta(days=i)).isoformat() for i in range(75)]
+    bench_specs = [
+        ("BTC", 92000.0, 71322.0),
+        ("QQQ", 510.0, 495.0),
+        ("SOXX", 220.0, 212.0),
+        ("SPY", 600.0, 580.0),
+    ]
+    benchmarks_no_chart = []
+    benchmarks_with_chart = []
+    for sym, base_p, w50 in bench_specs:
+        closes = [round(base_p * (0.94 + 0.0012 * i + 0.005 * math.sin(i * 0.3)), 2) for i in range(75)]
+        opens = [round(c * 0.996, 2) for c in closes]
+        highs = [round(c * 1.008, 2) for c in closes]
+        lows = [round(c * 0.991, 2) for c in closes]
+        st_vals = [round(c * 0.96, 2) for c in closes]
+        cow_u = [round(c * 1.03, 2) for c in closes]
+        cow_l = [round(c * 0.97, 2) for c in closes]
+        ema20 = [round(c * 0.995, 2) for c in closes]
+        base_item = {
+            "symbol": sym,
+            "market": "crypto" if sym == "BTC" else "equity",
+            "status": "ok",
+            "source": "tradingview",
+            "close": closes[-1],
+            "ret_1d_pct": 0.65,
+            "summary": {
+                "bar_date": d75[-1],
+                "sync_state": "双多共振",
+                "st_dir": "做多",
+                "cow_dir": "做多",
+                "st_val": st_vals[-1],
+                "st_lower": st_vals[-1],
+                "st_upper": round(closes[-1] * 1.04, 2),
+                "cow_upper": cow_u[-1],
+                "cow_lower": cow_l[-1],
+                "ext_state_code": 0,
+                "ext_state_label": "常态",
+                "vol_rvol": 1.1,
+                "vol_is_spike": False,
+                "d_val": 0.4,
+                "d_pct": 55.0,
+                "z_sigma_signed": 0.3,
+                "z_rank": 58.0,
+                "ema20": ema20[-1],
+                "w_sma50": w50,
+            },
+            "red_diamond": {"status": "none"},
+        }
+        benchmarks_no_chart.append(base_item)
+        with_cs = dict(base_item)
+        with_cs["chart_series"] = {
+            "bars": 75,
+            "dates": d75,
+            "o": opens,
+            "h": highs,
+            "l": lows,
+            "c": closes,
+            "st": st_vals,
+            "st_dir": [-1] * 75,
+            "cow_u": cow_u,
+            "cow_l": cow_l,
+            "ema20": ema20,
+            "rvol": [1.05] * 75,
+            "w_sma50": w50,
+            "events": [
+                {"idx": 15, "date": d75[15], "kind": "st_flip_long", "price": lows[15]},
+                {"idx": 45, "date": d75[45], "kind": "spike_up", "price": closes[45]},
+            ],
+        }
+        benchmarks_with_chart.append(with_cs)
+
+    semi_rows = [
+        {"symbol": "SOXX", "close": 225.0, "ret_5d_pct": 1.2, "ret_20d_pct": 4.0, "iv_30d_pct": 34.0, "hv_20d_pct": 28.0, "iv_minus_hv_pp": 6.0, "iv_rank": 45, "iv_percentile": 50, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
+        {"symbol": "NVDA", "close": 140.0, "ret_5d_pct": 2.1, "ret_20d_pct": 7.5, "iv_30d_pct": 48.0, "hv_20d_pct": 42.0, "iv_minus_hv_pp": 6.0, "iv_rank": 52, "iv_percentile": 58, "iv_status": "FRESH", "earnings_zone": "CLEAR"},
+        {"symbol": "AMD", "close": 125.0, "ret_5d_pct": -1.0, "ret_20d_pct": -3.2, "iv_30d_pct": 46.0, "hv_20d_pct": 40.0, "iv_minus_hv_pp": 6.0, "iv_rank": 40, "iv_percentile": 44, "iv_status": "STALE", "earnings_zone": "CLEAR"},
+    ]
+    structured_ai = {
+        "d2_commentary": {
+            "headline": "大盘趋势完整，维持高胜率顺势持有",
+            "benchmarks": [
+                {"symbol": "BTC", "stance": "偏多", "key_trigger": "守住 ST", "action_note": "不追高"},
+                {"symbol": "QQQ", "stance": "双多", "key_trigger": "回踩 EMA20", "action_note": "持有底仓"},
+                {"symbol": "SOXX", "stance": "强势", "key_trigger": "放量突破", "action_note": "关注期权增强"},
+                {"symbol": "SPY", "stance": "稳健", "key_trigger": "奶牛下沿", "action_note": "维持配置"},
+            ],
+            "gauges": {
+                "cow": {"title": "奶牛隐波慢层", "reading": "偏温和", "detail": "VIX 处于中位区间"},
+                "yuren": {"title": "余人筹码清算", "reading": "无恐慌", "detail": "未见连续放量杀跌"},
+            },
+            "risk_checks": ["若 SOXX 跌破奶牛下沿则降风险预算", "严禁财报周裸卖腿"],
+        },
+        "d4_options": {
+            "stance": "🟢 顺势有限风险",
+            "summary": "IV 略高于 HV，优先构建有限风险借方与领口结构。",
+            "ideas": [
+                {
+                    "title": "SOXX 30D 牛市看涨价差",
+                    "symbol": "SOXX",
+                    "thesis": "顺趋势控制权利金成本",
+                    "structure": "Long 225C / Short 240C (30D)",
+                    "risk_budget_note": "单笔风险可控",
+                    "invalidation": "收盘跌破 212",
+                    "legs": [
+                        {"kind": "call", "side": "long", "strike": 225.0, "dte": 30, "qty": 1},
+                        {"kind": "call", "side": "short", "strike": 240.0, "dte": 30, "qty": 1},
+                    ],
+                },
+                {
+                    "title": "NVDA 30D 领口保护",
+                    "symbol": "NVDA",
+                    "thesis": "锁住浮盈同时保留上行空间",
+                    "structure": "Long 100sh + Long 130P + Short 155C (30D)",
+                    "legs": [
+                        {"kind": "stock", "side": "long", "qty": 100},
+                        {"kind": "put", "side": "long", "strike": 130.0, "dte": 30, "qty": 1},
+                        {"kind": "call", "side": "short", "strike": 155.0, "dte": 30, "qty": 1},
+                    ],
+                },
+                {
+                    "title": "AMD 对角价差（STALE 应降级）",
+                    "symbol": "AMD",
+                    "thesis": "IV 过期应拒绝定价",
+                    "structure": "Long 60D 120C / Short 20D 135C",
+                    "legs": [
+                        {"kind": "call", "side": "long", "strike": 120.0, "dte": 60, "qty": 1},
+                        {"kind": "call", "side": "short", "strike": 135.0, "dte": 20, "qty": 1},
+                    ],
+                },
+            ],
+            "avoid": "避免裸卖短期 Put",
+        },
+    }
+
+    doc_no_chart = render_unified_morning_html(_make_base_payload(benchmarks_no_chart, semi_rows), ai_overlay=None)
+    doc_full = render_unified_morning_html(_make_base_payload(benchmarks_with_chart, semi_rows), ai_overlay=structured_ai)
+
+    assert len(re.findall(r'class="d2-svg"', doc_full)) == 4
+    assert len(re.findall(r'class="d4-svg"', doc_full)) == 2
+    assert "未生成理论曲线" in doc_full
+    assert "STALE" in doc_full
+    assert "BS 理论参考" in doc_full
+    assert "含正股建仓参考" in doc_full
+    assert "D2_CHARTS" in doc_full
+    assert "D4_PAYOFFS" in doc_full
+
+    low_full = doc_full.lower()
+    assert "http://" not in low_full
+    assert "https://" not in low_full
+    assert "xmlns" not in low_full
+    assert '="nan"' not in low_full
+    assert '="None"' not in doc_full
+    assert "NaN" not in doc_full
+    assert "None" not in doc_full
+    assert "portfolio_nav" not in doc_full
+
+    delta_bytes = len(doc_full.encode("utf-8")) - len(doc_no_chart.encode("utf-8"))
+    assert delta_bytes < 120_000, f"HTML size delta too large: {delta_bytes} bytes"
+
+    # Verify embedded JS syntax and D4 true-price linear interpolation via node if installed
+    import json
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        script_m = re.search(r"<script>([\s\S]*?)</script>", doc_full)
+        assert script_m is not None
+        fn_m = re.search(r"function interpPayoff\([\s\S]*?\n  \}", script_m.group(1))
+        assert fn_m is not None
+        # Also verify full <script> parses cleanly (syntax check via new Function)
+        js_check = (
+            f"new Function({json.dumps(script_m.group(1))});\n"
+            f"{fn_m.group(0)}\n"
+            "const out = {\n"
+            "  mid: interpPayoff([100, 110, 120], [-200, 0, 800], 115),\n"
+            "  left: interpPayoff([100, 110], [-200, 0], 90),\n"
+            "  right: interpPayoff([100, 110], [-200, 0], 130)\n"
+            "};\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run([node_bin, "-e", js_check], capture_output=True, text=True, check=True)
+        res = json.loads(proc.stdout)
+        assert res["mid"] == 400.0
+        assert res["left"] == -200.0
+        assert res["right"] == 0.0
+
+
+

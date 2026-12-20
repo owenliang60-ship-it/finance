@@ -16,9 +16,8 @@ Upgraded jointly with Opus 5.5 (OWE-53 Phase 3):
 
 from __future__ import annotations
 
-import html
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from terminal.unified_morning.bubble_layout import (
     L1_COLORS,
@@ -28,12 +27,21 @@ from terminal.unified_morning.bubble_layout import (
     layout_quadrant_labels,
     short_label_for,
 )
+from terminal.unified_morning.charts import (
+    _esc,
+    compute_strategy_payoff,
+    extract_symbol_tech_levels,
+    render_d2_trend_svg,
+    render_d4_payoff_svg,
+)
 
 
-def _esc(val: Any) -> str:
+def _esc_multiline(val: Any) -> str:
+    """Escape text while preserving explicit newline breaks as <br>."""
     if val is None:
-        return "—"
-    return html.escape(str(val), quote=True)
+        return ""
+    lines = [ln for ln in str(val).splitlines() if ln.strip() != ""]
+    return "<br>".join(_esc(ln) for ln in lines)
 
 
 def _safe_json_for_script(obj: Any) -> str:
@@ -598,7 +606,11 @@ def _render_module_2(mod2: Mapping[str, Any]) -> str:
 """
 
 
-def _render_macro_card(item: Mapping[str, Any]) -> str:
+def _render_macro_card(
+    item: Mapping[str, Any],
+    *,
+    d2_chart_store: dict[str, Any] | None = None,
+) -> str:
     sym = _esc(item.get("symbol"))
     if item.get("status") != "ok":
         return f"""
@@ -636,6 +648,32 @@ def _render_macro_card(item: Mapping[str, Any]) -> str:
     if s.get("exit_up_ext"):
         ev_html += "<span class='badge b-climax'>退潮</span>"
 
+    chart_html = ""
+    if item.get("chart_series"):
+        cid = f"d2-{str(item.get('symbol') or '').strip().lower()}"
+        svg_str, js_series = render_d2_trend_svg(item, chart_id=cid)
+        if svg_str:
+            if d2_chart_store is not None and js_series is not None:
+                d2_chart_store[cid] = js_series
+            chart_html = (
+                '<div class="d2-chart-wrap">'
+                f"{svg_str}"
+                '<div class="d2-legend">'
+                '<span><i style="background:#15803D"></i>ST多/<i style="background:#DC2626"></i>空</span>'
+                '<span><i style="background:#60A5FA"></i>奶牛通道</span>'
+                '<span><i style="background:#D97706"></i>EMA20</span>'
+                '<span><i style="background:#7C3AED"></i>50W</span>'
+                '<span><i style="background:#BE123C"></i>红菱形</span>'
+                '<span><i style="background:#0D9488"></i>放量</span>'
+                "</div></div>"
+            )
+
+    ema_w50_row = ""
+    if s.get("ema20") is not None or s.get("w_sma50") is not None:
+        ema_w50_row = (
+            f"<dt>EMA20 / 50W</dt><dd>{_fmt_num(s.get('ema20'))} / {_fmt_num(s.get('w_sma50'))}</dd>"
+        )
+
     return f"""
 <div class="macro-card">
   <div class="mc-top">
@@ -647,6 +685,7 @@ def _render_macro_card(item: Mapping[str, Any]) -> str:
     <span class="ret-pill {_ret_cls(item.get('ret_1d_pct'))}">{_fmt_pct(item.get('ret_1d_pct'))}</span>
   </div>
   {f'<div class="mc-events">{ev_html}</div>' if ev_html else ''}
+  {chart_html}
   <div class="sig-row">
     <div class="sig-tile {st_cls}"><small>ST</small><strong>{'▲ 多' if st_bull else '▼ 空'}</strong></div>
     <div class="sig-tile {cow_cls}"><small>奶牛</small><strong>{'▲ 多' if cow_bull else ('▼ 空' if s.get('cow_dir') == '做空' else '—')}</strong></div>
@@ -662,6 +701,7 @@ def _render_macro_card(item: Mapping[str, Any]) -> str:
     <dl class="kv-grid">
       <dt>ST 逆转价</dt><dd>{_fmt_num(s.get('st_val'))}（下/上 {_fmt_num(s.get('st_lower'))} / {_fmt_num(s.get('st_upper'))}）</dd>
       <dt>奶牛通道</dt><dd>上/下沿 {_fmt_num(s.get('cow_upper'))} / {_fmt_num(s.get('cow_lower'))}</dd>
+      {ema_w50_row}
       <dt>盘面定性</dt><dd>{_esc(s.get('ext_state_label'))}</dd>
       <dt>5日速度 S</dt><dd>{_fmt_num(s.get('s_ext_pct'), signed=True, digits=0, suffix='%极值')}（分位 {_fmt_num(s.get('s_rank'), digits=1, suffix='%')}）</dd>
       <dt>30日红菱形</dt><dd>{rd_txt}</dd>
@@ -673,7 +713,284 @@ def _render_macro_card(item: Mapping[str, Any]) -> str:
 """
 
 
-def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | None) -> str:
+def _fmt_usd_kpi(val: float | None, *, signed: bool = False) -> str:
+    if val is None:
+        return "—"
+    sign = "+" if (signed and val > 0) else ("-" if val < 0 else "")
+    return f"{sign}${abs(val):,.0f}" if abs(val) >= 100 else f"{sign}${abs(val):,.2f}"
+
+
+def _render_d2_commentary(d2_ai: Mapping[str, Any] | None) -> str:
+    if not d2_ai:
+        return (
+            "<div class='ai-box placeholder'><strong>D2 · IQ150 × 4-3-3 耦合拍板 & 奶牛 / 余人读数</strong>"
+            "<p class='muted'>正式 AGY 自动化运行时，由大模型读取上方确定性读数与 Playbook 生成当日定调。</p></div>"
+        )
+
+    is_structured = any(d2_ai.get(k) for k in ("headline", "benchmarks", "gauges", "risk_checks"))
+    if not is_structured:
+        # Legacy 3-string format: render cleanly as 3 full-width titled sections (no regex guessing)
+        blocks = []
+        if d2_ai.get("verdict"):
+            blocks.append(
+                f'<div class="d2-legacy-sec"><div class="d2-sec-lbl">今日定调</div>'
+                f'<p class="d2-sec-body">{_esc_multiline(d2_ai.get("verdict"))}</p></div>'
+            )
+        if d2_ai.get("trader_readings"):
+            blocks.append(
+                f'<div class="d2-legacy-sec"><div class="d2-sec-lbl">奶牛 / 余人仪表</div>'
+                f'<p class="d2-sec-body">{_esc_multiline(d2_ai.get("trader_readings"))}</p></div>'
+            )
+        if d2_ai.get("risk_note"):
+            blocks.append(
+                f'<div class="d2-legacy-sec d2-legacy-risk"><div class="d2-sec-lbl">风控提示</div>'
+                f'<p class="d2-sec-body muted">{_esc_multiline(d2_ai.get("risk_note"))}</p></div>'
+            )
+        return f"""
+<div class="ai-box">
+  <div class="ai-head"><strong>D2 · IQ150 × 4-3-3 耦合拍板 & 奶牛 / 余人读数</strong><span class="badge b-neutral">AGY 推理</span></div>
+  {"".join(blocks)}
+</div>
+"""
+
+    headline = d2_ai.get("headline") or d2_ai.get("verdict") or ""
+    headline_html = (
+        f'<div class="d2-headline">{_esc_multiline(headline)}</div>' if headline else ""
+    )
+
+    bench_cards = []
+    for b in d2_ai.get("benchmarks") or []:
+        if not isinstance(b, Mapping):
+            continue
+        stance = str(b.get("stance") or "")
+        st_badge_cls = (
+            "b-bull"
+            if any(w in stance for w in ("多", "强", "稳", "买"))
+            else ("b-bear" if any(w in stance for w in ("空", "弱", "跌", "减")) else "b-neutral")
+        )
+        bench_cards.append(
+            f'<div class="d2-mini">'
+            f'<div class="d2-mini-top"><strong>{_esc(b.get("symbol"))}</strong>'
+            f'<span class="badge {st_badge_cls}">{_esc(stance or "观察")}</span></div>'
+            f'<div class="d2-mini-trig"><span class="muted">关键触发：</span>{_esc(b.get("key_trigger") or "—")}</div>'
+            f'<div class="d2-mini-act">{_esc(b.get("action_note") or "")}</div>'
+            f"</div>"
+        )
+    bench_grid_html = f'<div class="d2-bench-grid">{"".join(bench_cards)}</div>' if bench_cards else ""
+
+    gauge_cards = []
+    gauges_raw = d2_ai.get("gauges")
+    if isinstance(gauges_raw, Mapping):
+        default_titles = {
+            "cow": "奶牛隐波慢层",
+            "cow_vol": "奶牛隐波慢层",
+            "yuren": "余人筹码清算",
+            "yuren_chips": "余人筹码清算",
+        }
+        for gk, gv in gauges_raw.items():
+            if isinstance(gv, Mapping):
+                g_title = gv.get("title") or default_titles.get(str(gk), str(gk))
+                g_read = gv.get("reading") or gv.get("status") or gv.get("state") or ""
+                g_det = gv.get("detail") or gv.get("summary") or gv.get("note") or ""
+            else:
+                g_title = default_titles.get(str(gk), str(gk))
+                g_read = ""
+                g_det = str(gv or "")
+            gauge_cards.append(
+                f'<div class="d2-gauge">'
+                f'<div class="d2-gauge-top"><strong>{_esc(g_title)}</strong>'
+                f'{f"<span class=badge>{_esc(g_read)}</span>" if g_read else ""}</div>'
+                f'<div class="d2-gauge-det">{_esc_multiline(g_det)}</div>'
+                f"</div>"
+            )
+    elif isinstance(gauges_raw, (list, tuple)):
+        for gv in gauges_raw:
+            if not isinstance(gv, Mapping):
+                continue
+            g_title = gv.get("title") or gv.get("name") or "交易员仪表"
+            g_read = gv.get("reading") or gv.get("status") or ""
+            g_det = gv.get("detail") or gv.get("summary") or ""
+            gauge_cards.append(
+                f'<div class="d2-gauge">'
+                f'<div class="d2-gauge-top"><strong>{_esc(g_title)}</strong>'
+                f'{f"<span class=badge>{_esc(g_read)}</span>" if g_read else ""}</div>'
+                f'<div class="d2-gauge-det">{_esc_multiline(g_det)}</div>'
+                f"</div>"
+            )
+    gauge_grid_html = f'<div class="d2-gauge-grid">{"".join(gauge_cards)}</div>' if gauge_cards else ""
+
+    risk_items = []
+    for rc in d2_ai.get("risk_checks") or []:
+        if isinstance(rc, Mapping):
+            txt = rc.get("text") or rc.get("rule") or rc.get("note") or ""
+        else:
+            txt = str(rc or "")
+        if txt.strip():
+            risk_items.append(f"<li>{_esc(txt)}</li>")
+    if d2_ai.get("risk_note"):
+        risk_items.append(f"<li>{_esc(d2_ai.get('risk_note'))}</li>")
+    risk_html = (
+        f'<div class="d2-risk-wrap"><div class="d2-sec-lbl">风控核查清单</div>'
+        f'<ul class="compact-list">{"".join(risk_items)}</ul></div>'
+        if risk_items
+        else ""
+    )
+
+    return f"""
+<div class="ai-box">
+  <div class="ai-head"><strong>D2 · IQ150 × 4-3-3 耦合拍板 & 奶牛 / 余人读数</strong><span class="badge b-neutral">AGY 推理</span></div>
+  {headline_html}
+  {bench_grid_html}
+  {gauge_grid_html}
+  {risk_html}
+</div>
+"""
+
+
+def _render_d4_options(
+    d4_ai: Mapping[str, Any] | None,
+    *,
+    semi_vol: Mapping[str, Any],
+    benchmarks: Sequence[Mapping[str, Any]],
+    d4_payoff_store: dict[str, Any] | None = None,
+) -> str:
+    if not d4_ai:
+        return (
+            "<div class='ai-box placeholder'><strong>D4 · 半导体期权组合思路</strong>"
+            "<p class='muted'>正式 AGY 自动化运行时，结合上方半导体波动率表与 /options 框架生成 🟢/🟡/🔴 结论与 2–4 个组合思路。</p></div>"
+        )
+
+    semi_by_sym: dict[str, Mapping[str, Any]] = {
+        str(r.get("symbol") or "").strip().upper(): r
+        for r in (semi_vol.get("rows") or [])
+        if isinstance(r, Mapping) and r.get("symbol")
+    }
+    bench_by_sym: dict[str, Mapping[str, Any]] = {
+        str(b.get("symbol") or "").strip().upper(): b
+        for b in (benchmarks or [])
+        if isinstance(b, Mapping) and b.get("status") == "ok" and b.get("symbol")
+    }
+
+    idea_cards: list[str] = []
+    for idx, it in enumerate(d4_ai.get("ideas") or []):
+        if not isinstance(it, Mapping):
+            continue
+        sym = str(it.get("symbol") or "").strip().upper()
+        semi_row = semi_by_sym.get(sym) if sym else None
+        bench_row = bench_by_sym.get(sym) if sym else None
+        spot = (semi_row or {}).get("close")
+        if spot is None and bench_row is not None:
+            spot = bench_row.get("close")
+        iv_30d_pct = semi_row.get("iv_30d_pct") if semi_row is not None else None
+        iv_status = semi_row.get("iv_status") if semi_row is not None else None
+        legs = it.get("legs")
+
+        payoff = compute_strategy_payoff(
+            legs,
+            spot=spot,
+            iv_30d_pct=iv_30d_pct,
+            iv_status=iv_status,
+        )
+
+        sym_badge = f'<span class="badge b-neutral">{_esc(sym)}</span>' if sym else ""
+        if payoff is not None:
+            opt_deb = float(payoff["option_net_debit"])
+            deb_lbl = "期权净支出" if opt_deb >= 0 else "期权净收"
+            deb_val = _fmt_usd_kpi(abs(opt_deb), signed=False)
+            if payoff["has_stock_leg"]:
+                deb_sub = f'<small class="kpi-sub">含正股建仓参考 {_fmt_usd_kpi(payoff["net_debit"])}</small>'
+            else:
+                deb_sub = ""
+
+            is_theo = payoff["extrema_scope"] == "theoretical"
+            mp_lbl = "最大盈利" if is_theo else "图示最大盈利"
+            ml_lbl = "最大亏损" if is_theo else "图示最大亏损"
+            mp_val = "无限" if payoff["max_profit_unbounded"] else _fmt_usd_kpi(payoff["max_profit"], signed=True)
+            ml_val = "无限" if payoff["max_loss_unbounded"] else _fmt_usd_kpi(payoff["max_loss"], signed=True)
+            bes = payoff.get("breakevens") or []
+            be_val = " / ".join(f"{b:g}" for b in bes[:3]) if bes else "—"
+
+            cid = f"d4-{idx}"
+            tech_lvls = extract_symbol_tech_levels(sym, benchmarks) if sym else []
+            svg_str, js_p = render_d4_payoff_svg(payoff, chart_id=cid, tech_levels=tech_lvls)
+            if d4_payoff_store is not None:
+                d4_payoff_store[cid] = js_p
+
+            tech_legend_items = js_p.get("tech_legend") or []
+            tech_legend_html = (
+                '<div class="d4-tech-legend">关键位参考：'
+                + " · ".join(f"{_esc(t['label'])} {t['price']:g}" for t in tech_legend_items)
+                + "</div>"
+                if tech_legend_items
+                else ""
+            )
+            disclaimer_html = (
+                f'<div class="d4-disclaimer">BS 理论参考（IV30={payoff["iv_30d_pct"]:.1f}% · r=4.5% · 按1手=100股）'
+                "· 下单前跑 /options 核实实盘报价</div>"
+            )
+            viz_html = f"""
+  <div class="d4-kpi-row">
+    <div class="d4-kpi"><small>{deb_lbl}</small><strong>{deb_val}</strong>{deb_sub}</div>
+    <div class="d4-kpi kpi-pos"><small>{mp_lbl}</small><strong>{mp_val}</strong></div>
+    <div class="d4-kpi kpi-neg"><small>{ml_lbl}</small><strong>{ml_val}</strong></div>
+    <div class="d4-kpi"><small>盈亏平衡</small><strong>{_esc(be_val)}</strong></div>
+  </div>
+  <div class="d4-chart-wrap">{svg_str}{tech_legend_html}</div>
+  {disclaimer_html}
+"""
+        else:
+            if not isinstance(legs, (list, tuple)) or not legs:
+                deg_reason = "未生成理论曲线：缺少结构化腿部"
+            elif not sym or semi_row is None:
+                deg_reason = "未生成理论曲线：缺少对应标的 IV30 数据"
+            elif iv_status != "FRESH":
+                deg_reason = f"未生成理论曲线：IV 状态为 {iv_status or 'MISSING'}（非 FRESH）"
+            elif iv_30d_pct is None or spot is None:
+                deg_reason = "未生成理论曲线：IV 非 FRESH 或现价/IV 数据缺失"
+            else:
+                deg_reason = "未生成理论曲线：策略腿部参数无效或无法理论定价"
+            viz_html = f'<div class="d4-degraded muted">{_esc(deg_reason)}</div>'
+
+        meta_rows = []
+        if it.get("thesis"):
+            meta_rows.append(f'<div><strong>核心逻辑：</strong>{_esc(it.get("thesis"))}</div>')
+        if it.get("structure"):
+            meta_rows.append(f'<div><strong>组合结构：</strong>{_esc(it.get("structure"))}</div>')
+        if it.get("risk_budget_note"):
+            meta_rows.append(f'<div><strong>风险预算：</strong>{_esc(it.get("risk_budget_note"))}</div>')
+        if it.get("invalidation"):
+            meta_rows.append(f'<div class="muted"><strong>失效条件：</strong>{_esc(it.get("invalidation"))}</div>')
+
+        idea_cards.append(f"""
+<div class="idea-card">
+  <div class="idea-head"><strong>{_esc(it.get('title'))}</strong>{sym_badge}</div>
+  {viz_html}
+  <div class="idea-meta">{"".join(meta_rows)}</div>
+</div>
+""")
+
+    avoid_html = (
+        f'<div class="d4-avoid"><strong>今日明确不做：</strong>{_esc(d4_ai.get("avoid"))}</div>'
+        if d4_ai.get("avoid")
+        else ""
+    )
+    return f"""
+<div class="ai-box">
+  <div class="ai-head"><strong>D4 · 半导体期权组合思路</strong><span class="badge b-bull">{_esc(d4_ai.get('stance') or '已评估')}</span></div>
+  <p style="margin:4px 0 8px">{_esc(d4_ai.get('summary'))}</p>
+  <div class="idea-grid">{"".join(idea_cards)}</div>
+  {avoid_html}
+</div>
+"""
+
+
+def _render_module_3(
+    mod3: Mapping[str, Any],
+    ai_overlay: Mapping[str, Any] | None = None,
+    *,
+    d2_chart_store: dict[str, Any] | None = None,
+    d4_payoff_store: dict[str, Any] | None = None,
+) -> str:
     aps = mod3.get("active_positions") or []
     ah_meta = ((mod3.get("vol_env") or {}).get("active_holdings_meta")) or {}
     if aps:
@@ -745,7 +1062,7 @@ def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | No
             sync_counts.setdefault(st, []).append(str(b.get("symbol")))
     summary_bits = [f"{len(v)} {k}（{'/'.join(v)}）" for k, v in sync_counts.items()]
     bench_summary = " · ".join(summary_bits) if summary_bits else "暂无可用大盘读数"
-    bench_cards = "".join(_render_macro_card(b) for b in benchmarks)
+    bench_cards = "".join(_render_macro_card(b, d2_chart_store=d2_chart_store) for b in benchmarks)
 
     # 3c. Market temperature cards with 0-100 progress bars
     m2 = mod3.get("volume_concentration") or {}
@@ -835,39 +1152,13 @@ def _render_module_3(mod3: Mapping[str, Any], ai_overlay: Mapping[str, Any] | No
     d2_ai = ai.get("d2_commentary") or {}
     d4_ai = ai.get("d4_options") or {}
 
-    if d2_ai:
-        d2_block = f"""
-<div class="ai-box">
-  <div class="ai-head"><strong>D2 · IQ150 × 4-3-3 耦合拍板 & 奶牛 / 余人读数</strong><span class="badge b-neutral">AGY 推理</span></div>
-  <p><strong>今日定调：</strong>{_esc(d2_ai.get('verdict'))}</p>
-  <p><strong>奶牛 / 余人仪表：</strong>{_esc(d2_ai.get('trader_readings'))}</p>
-  {f"<p class='muted'>{_esc(d2_ai.get('risk_note'))}</p>" if d2_ai.get('risk_note') else ""}
-</div>
-"""
-    else:
-        d2_block = (
-            "<div class='ai-box placeholder'><strong>D2 · IQ150 × 4-3-3 耦合拍板 & 奶牛 / 余人读数</strong>"
-            "<p class='muted'>正式 AGY 自动化运行时，由大模型读取上方确定性读数与 Playbook 生成当日定调。</p></div>"
-        )
-
-    if d4_ai:
-        ideas_html = "".join(
-            f"<li><strong>{_esc(it.get('title'))}</strong>：{_esc(it.get('thesis'))} — {_esc(it.get('structure'))}</li>"
-            for it in (d4_ai.get("ideas") or [])
-        )
-        d4_block = f"""
-<div class="ai-box">
-  <div class="ai-head"><strong>D4 · 半导体期权组合思路</strong><span class="badge b-bull">{_esc(d4_ai.get('stance') or '已评估')}</span></div>
-  <p>{_esc(d4_ai.get('summary'))}</p>
-  <ul class="compact-list">{ideas_html}</ul>
-  {f"<p class='muted'><strong>今日明确不做：</strong>{_esc(d4_ai.get('avoid'))}</p>" if d4_ai.get('avoid') else ""}
-</div>
-"""
-    else:
-        d4_block = (
-            "<div class='ai-box placeholder'><strong>D4 · 半导体期权组合思路</strong>"
-            "<p class='muted'>正式 AGY 自动化运行时，结合上方半导体波动率表与 /options 框架生成 🟢/🟡/🔴 结论与 2–4 个组合思路。</p></div>"
-        )
+    d2_block = _render_d2_commentary(d2_ai)
+    d4_block = _render_d4_options(
+        d4_ai,
+        semi_vol=semi,
+        benchmarks=benchmarks,
+        d4_payoff_store=d4_payoff_store,
+    )
 
     return f"""
 <section id="mod3" class="card">
@@ -1052,7 +1343,17 @@ def render_unified_morning_html(
             break
 
     mod1_html, js_data = _render_module_1(mod1, spy_ret_1d)
+    d2_chart_store: dict[str, Any] = {}
+    d4_payoff_store: dict[str, Any] = {}
+    mod3_html = _render_module_3(
+        mod3,
+        ai_overlay,
+        d2_chart_store=d2_chart_store,
+        d4_payoff_store=d4_payoff_store,
+    )
     bubble_data_js = _safe_json_for_script(js_data)
+    d2_charts_js = _safe_json_for_script(d2_chart_store)
+    d4_payoffs_js = _safe_json_for_script(d4_payoff_store)
     color_tiers_js = _safe_json_for_script([
         [t[0] if t[0] != float("inf") else 1e9, t[1], t[2]] for t in RET_COLOR_TIERS
     ])
@@ -1180,8 +1481,8 @@ def render_unified_morning_html(
   #hover-tip {{
     position: fixed; z-index: 60; pointer-events: none; display: none;
     background: rgba(15, 23, 42, 0.95); color: #F8FAFC; border-radius: 8px;
-    padding: 8px 11px; font-size: 12px; line-height: 1.45; max-width: 260px;
-    box-shadow: 0 8px 20px rgba(15,23,42,0.22);
+    padding: 8px 11px; font-size: 12px; line-height: 1.45; max-width: 280px;
+    white-space: pre-line; box-shadow: 0 8px 20px rgba(15,23,42,0.22);
   }}
 
   /* Module 2: Distribution + Two-column Prosperity vs Momentum + Intersection */
@@ -1231,12 +1532,17 @@ def render_unified_morning_html(
   .b-slow {{ background: #F3E8FF; color: #6D28D9; border: 1px solid #D8B4FE; }}
   .b-climax {{ background: #FFEDD5; color: #C2410C; border: 1px solid #FDBA74; }}
 
-  /* Module 3: 4-col macro cards + signal tiles + percentile bars */
+  /* Module 3: 2x2 macro cards + D2 trend SVG + D4 payoff cards */
   .sub-block {{ margin-top: 16px; }}
-  .macro-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
-  @media (max-width: 1080px) {{ .macro-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
-  @media (max-width: 560px) {{ .macro-grid {{ grid-template-columns: 1fr; }} }}
+  .macro-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }}
+  @media (max-width: 760px) {{ .macro-grid {{ grid-template-columns: 1fr; }} }}
   .macro-card {{ border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: #FCFCFA; }}
+  .d2-chart-wrap {{ margin: 4px 0 10px; border: 1px solid #E7E5E0; border-radius: 9px; background: #FFFFFF; padding: 6px 6px 4px; }}
+  .d2-svg, .d4-svg {{ width: 100%; height: auto; display: block; }}
+  .chart-hit {{ cursor: crosshair; }}
+  .d2-legend {{ display: flex; flex-wrap: wrap; gap: 8px; font-size: 10.5px; color: var(--muted); padding: 4px 4px 1px; }}
+  .d2-legend span {{ display: inline-flex; align-items: center; gap: 3px; }}
+  .d2-legend i {{ display: inline-block; width: 7px; height: 7px; border-radius: 2px; }}
   .macro-card.degraded {{ background: #FFFBEB; border-color: #FDE68A; }}
   .mc-top {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; }}
   .mc-sym {{ font-size: 15px; font-weight: 800; }}
@@ -1270,10 +1576,45 @@ def render_unified_morning_html(
   @media (max-width: 900px) {{ .temp-grid {{ grid-template-columns: 1fr; }} }}
   .temp-card {{ border: 1px solid var(--line); border-radius: 12px; padding: 13px 15px; background: #FCFCFA; }}
   .tc-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }}
-  .ai-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-top: 12px; }}
-  .ai-box {{ border: 1px solid #CBD5E1; border-left: 4px solid #0F172A; border-radius: 10px; padding: 13px 15px; background: #F8FAFC; }}
+  .ai-grid {{ display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }}
+  .ai-box {{ border: 1px solid #CBD5E1; border-left: 4px solid #0F172A; border-radius: 10px; padding: 14px 16px; background: #F8FAFC; }}
   .ai-box.placeholder {{ border-style: dashed; border-left-style: solid; border-left-color: #94A3B8; background: #FAF9F6; }}
-  .ai-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }}
+  .ai-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }}
+  .d2-headline {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 10px 12px; font-weight: 600; color: #0F172A; margin-bottom: 10px; }}
+  .d2-bench-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }}
+  @media (max-width: 640px) {{ .d2-bench-grid {{ grid-template-columns: 1fr; }} }}
+  .d2-mini {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 9px 11px; }}
+  .d2-mini-top {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }}
+  .d2-mini-trig {{ font-size: 12.2px; margin-bottom: 3px; }}
+  .d2-mini-act {{ font-size: 12.2px; color: #334155; }}
+  .d2-gauge-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }}
+  @media (max-width: 640px) {{ .d2-gauge-grid {{ grid-template-columns: 1fr; }} }}
+  .d2-gauge {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 9px 11px; }}
+  .d2-gauge-top {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 12.8px; }}
+  .d2-gauge-det {{ font-size: 12.2px; color: #334155; }}
+  .d2-risk-wrap {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 9px 12px; }}
+  .d2-sec-lbl {{ font-size: 11.8px; font-weight: 700; color: #475569; margin-bottom: 4px; }}
+  .d2-legacy-sec {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 9px 12px; margin-top: 8px; }}
+  .d2-legacy-risk {{ background: #FFFBEB; border-color: #FDE68A; }}
+  .d2-sec-body {{ margin: 0; font-size: 13px; line-height: 1.55; }}
+  .idea-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; margin-top: 10px; }}
+  @media (max-width: 560px) {{ .idea-grid {{ grid-template-columns: 1fr; }} }}
+  .idea-card {{ background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; padding: 12px 13px; display: flex; flex-direction: column; gap: 8px; }}
+  .idea-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13.8px; }}
+  .d4-kpi-row {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }}
+  @media (max-width: 520px) {{ .d4-kpi-row {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  .d4-kpi {{ background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 7px; padding: 6px 7px; text-align: center; }}
+  .d4-kpi small {{ display: block; font-size: 10px; color: var(--muted); }}
+  .d4-kpi strong {{ display: block; font-size: 12.2px; font-variant-numeric: tabular-nums; margin-top: 1px; }}
+  .d4-kpi .kpi-sub {{ font-size: 9.5px; color: #64748B; margin-top: 2px; }}
+  .d4-kpi.kpi-pos {{ background: #ECFDF5; border-color: #A7F3D0; color: #047857; }}
+  .d4-kpi.kpi-neg {{ background: #FEF2F2; border-color: #FECACA; color: #B91C1C; }}
+  .d4-chart-wrap {{ border: 1px solid #E7E5E0; border-radius: 8px; background: #FFFFFF; padding: 4px; }}
+  .d4-tech-legend {{ font-size: 10.5px; color: var(--muted); padding: 3px 6px 1px; border-top: 1px dashed #E2E8F0; margin-top: 2px; }}
+  .d4-disclaimer {{ font-size: 10.8px; color: #64748B; background: #F8FAFC; border-radius: 6px; padding: 5px 8px; }}
+  .d4-degraded {{ font-size: 12px; background: #FFFBEB; border: 1px dashed #FCD34D; border-radius: 7px; padding: 7px 9px; color: #92400E; }}
+  .idea-meta {{ font-size: 12.4px; line-height: 1.5; display: flex; flex-direction: column; gap: 3px; }}
+  .d4-avoid {{ margin-top: 10px; font-size: 12.4px; padding: 8px 11px; background: #FEF2F2; border: 1px solid #FECACA; border-radius: 8px; color: #991B1B; }}
 
   /* Module 4 directional row stripes & mobile optional columns */
   tr.stripe-bull td:first-child {{ border-left: 3px solid #16A34A; }}
@@ -1306,12 +1647,14 @@ def render_unified_morning_html(
   {_render_top_alerts(payload)}
   {mod1_html}
   {_render_module_2(mod2)}
-  {_render_module_3(mod3, ai_overlay)}
+  {mod3_html}
   {_render_module_4(mod4)}
   <footer>生成时间 {_esc(payload.get('generated_at_utc'))} · 仅供量化信号与盘口结构参考，不构成投资建议 · 无私密净值金额</footer>
 </main>
 <script>
 const BUBBLE_DATA = {bubble_data_js};
+const D2_CHARTS = {d2_charts_js};
+const D4_PAYOFFS = {d4_payoffs_js};
 const COLOR_TIERS = {color_tiers_js};
 const BUCKET_MAP = {{}};
 for (const b of (BUBBLE_DATA.l2 || [])) BUCKET_MAP[b.basket_id] = b;
@@ -1490,6 +1833,107 @@ function togglePoolRows() {{
 if (BUBBLE_DATA.l2 && BUBBLE_DATA.l2.length) {{
   selectBucket(BUBBLE_DATA.l2[0].basket_id);
 }}
+
+(function initModule3Crosshairs() {{
+  const EV_ZH = {{
+    st_flip_long: 'ST翻多', st_flip_short: 'ST翻空',
+    cow_flip_long: '奶牛翻多', cow_flip_short: '奶牛翻空',
+    red_diamond: '红菱形', spike_up: '放量阳', spike_down: '放量阴'
+  }};
+  let activeHit = null;
+  function clearChart(rect) {{
+    const svg = rect && rect.ownerSVGElement;
+    if (!svg) return;
+    const vl = svg.querySelector('.ch-v'), dt = svg.querySelector('.ch-dot');
+    if (vl) vl.style.display = 'none';
+    if (dt) dt.style.display = 'none';
+  }}
+  function interpPayoff(prices, pnls, targetS) {{
+    const n = prices.length;
+    if (!n) return 0;
+    if (targetS <= prices[0]) return pnls[0];
+    if (targetS >= prices[n - 1]) return pnls[n - 1];
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) {{
+      const mid = (lo + hi) >> 1;
+      if (prices[mid] <= targetS) lo = mid; else hi = mid;
+    }}
+    const span = prices[hi] - prices[lo];
+    const t = span > 0 ? (targetS - prices[lo]) / span : 0;
+    return pnls[lo] + t * (pnls[hi] - pnls[lo]);
+  }}
+  function updateHit(rect, evt) {{
+    const svg = rect.ownerSVGElement;
+    if (!svg) return;
+    const box = svg.getBoundingClientRect();
+    if (!box.width) return;
+    const vbW = svg.viewBox.baseVal.width || 460;
+    const svgX = ((evt.clientX - box.left) / box.width) * vbW;
+    const kind = rect.getAttribute('data-kind'), cid = rect.getAttribute('data-cid');
+    const vl = svg.querySelector('.ch-v'), dt = svg.querySelector('.ch-dot');
+    if (kind === 'd2') {{
+      const s = D2_CHARTS[cid];
+      if (!s || !s.d || !s.d.length) return;
+      const n = s.d.length;
+      const frac = s.x1 > s.x0 ? (svgX - s.x0) / (s.x1 - s.x0) : 0;
+      const idx = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
+      const bx = n > 1 ? s.x0 + (idx / (n - 1)) * (s.x1 - s.x0) : s.x0;
+      const cv = s.c[idx];
+      if (vl) {{ vl.setAttribute('x1', bx.toFixed(1)); vl.setAttribute('x2', bx.toFixed(1)); vl.style.display = ''; }}
+      if (dt && cv != null && s.y_max > s.y_min) {{
+        const by = s.y1 - ((cv - s.y_min) / (s.y_max - s.y_min)) * (s.y1 - s.y0);
+        dt.setAttribute('cx', bx.toFixed(1)); dt.setAttribute('cy', by.toFixed(1)); dt.style.display = '';
+      }}
+      const evs = (s.ev || []).filter(e => e.i === idx).map(e => (e.k === 'red_diamond' && e.f ? '首颗红菱形' : (EV_ZH[e.k] || e.k)));
+      const lines = [
+        s.d[idx] + '  C ' + (cv != null ? cv : '—'),
+        'O ' + (s.o[idx] != null ? s.o[idx] : '—') + ' · H ' + (s.h[idx] != null ? s.h[idx] : '—') + ' · L ' + (s.l[idx] != null ? s.l[idx] : '—'),
+        'ST ' + (s.st[idx] != null ? s.st[idx] : '—') + ' · EMA20 ' + (s.e20[idx] != null ? s.e20[idx] : '—'),
+        '奶牛 ' + (s.cu[idx] != null ? s.cu[idx] : '—') + ' / ' + (s.cl[idx] != null ? s.cl[idx] : '—') + ' · RVOL ' + (s.rv[idx] != null ? s.rv[idx] + 'x' : '—')
+      ];
+      if (evs.length) lines.push('信号：' + evs.join(' · '));
+      tipEl.textContent = lines.join('\\n');
+    }} else if (kind === 'd4') {{
+      const s = D4_PAYOFFS[cid];
+      if (!s || !s.prices || !s.prices.length) return;
+      const cx = Math.max(s.x0, Math.min(s.x1, svgX));
+      const frac = s.x1 > s.x0 ? (cx - s.x0) / (s.x1 - s.x0) : 0;
+      const targetS = s.s_lo + frac * (s.s_hi - s.s_lo);
+      const pnl = interpPayoff(s.prices, s.pnls, targetS);
+      if (vl) {{ vl.setAttribute('x1', cx.toFixed(1)); vl.setAttribute('x2', cx.toFixed(1)); vl.style.display = ''; }}
+      if (dt && s.y_max > s.y_min) {{
+        const py = s.y1 - ((pnl - s.y_min) / (s.y_max - s.y_min)) * (s.y1 - s.y0);
+        dt.setAttribute('cx', cx.toFixed(1)); dt.setAttribute('cy', Math.max(s.y0, Math.min(s.y1, py)).toFixed(1)); dt.style.display = '';
+      }}
+      const pct = s.spot > 0 ? ((targetS / s.spot - 1) * 100) : 0;
+      const pSign = pnl >= 0 ? '+$' : '-$';
+      tipEl.textContent = '假设价 ' + targetS.toFixed(2) + ' (' + (pct >= 0 ? '+' : '') + pct.toFixed(1) + '%)\\n理论盈亏 ' + pSign + Math.abs(pnl).toFixed(0);
+    }} else {{
+      return;
+    }}
+    tipEl.style.display = 'block';
+    moveTip(evt);
+  }}
+  document.querySelectorAll('.chart-hit').forEach(rect => {{
+    rect.addEventListener('pointermove', evt => {{
+      if (evt.pointerType !== 'mouse') return;
+      activeHit = rect;
+      updateHit(rect, evt);
+    }});
+    rect.addEventListener('click', evt => {{
+      if (activeHit === rect && tipEl.style.display === 'block' && evt.pointerType !== 'mouse') {{
+        clearChart(rect); hideTip(); activeHit = null; return;
+      }}
+      if (activeHit && activeHit !== rect) clearChart(activeHit);
+      activeHit = rect;
+      updateHit(rect, evt);
+    }});
+    rect.addEventListener('pointerleave', () => {{
+      clearChart(rect); hideTip();
+      if (activeHit === rect) activeHit = null;
+    }});
+  }});
+}})();
 </script>
 </body>
 </html>
