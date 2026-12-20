@@ -1100,7 +1100,7 @@ function getBucketPct(b) {
   if (currentColorMode === "dv") return b.dv_ret_1w_pct;
   if (currentColorMode === "spy") {
     const spy = M1_DATA.spy_ret_1w_pct;
-    return (b.avg_ret_1w_pct != null && spy != null) ? (b.avg_ret_1w_pct - spy) : b.avg_ret_1w_pct;
+    return (b.dv_ret_1w_pct != null && spy != null) ? (b.dv_ret_1w_pct - spy) : b.dv_ret_1w_pct;
   }
   return b.avg_ret_1w_pct;
 }

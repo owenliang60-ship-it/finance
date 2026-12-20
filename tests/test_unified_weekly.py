@@ -1397,3 +1397,82 @@ def test_unified_weekly_cli_standalone_render_enforces_strict_week_gate(tmp_path
     )
     assert rc_cr_allow == 0
     assert out_cr.is_file()
+
+
+def test_us_weekly_spy_mode_uses_dv_weighted_excess():
+    import re
+    import shutil
+    from terminal.unified_weekly.us_renderer import render_us_weekly_html
+
+    payload = {
+        "kind": "us",
+        "as_of": "2026-12-11",
+        "gate_passed": True,
+        "week": {"prev_week_end": "2026-12-04", "week_end": "2026-12-11", "prosperity_saturday": "2026-12-12"},
+        "macro_strip": {
+            "items": [{"symbol": "SPY", "label": "标普500", "available": True, "close": 502.5, "prev_close": 500.0, "ret_1w_pct": 0.5}]
+        },
+        "module1_bubbles": {
+            "prev_week_end": "2026-12-04",
+            "week_end": "2026-12-11",
+            "crowding_as_of": "2026-12-11",
+            "l2_count": 1,
+            "cross_count": 0,
+            "l2_crowding_covered": 0,
+            "l2": [{
+                "basket_id": "l2_gpu",
+                "label_zh": "算力芯片",
+                "short_zh": "算力",
+                "tier": "l2",
+                "parent_l1_id": "l1_semi",
+                "parent_l1": "半导体",
+                "l1_color": "#2563EB",
+                "member_count": 2,
+                "up_cnt": 2,
+                "dn_cnt": 0,
+                "split_cnt": 0,
+                "avg_ret_1w_pct": 1.0,
+                "dv_ret_1w_pct": 3.5,
+                "weekly_dv_usd": 500000.0,
+                "crowd_covered": False,
+                "members": [],
+            }],
+            "cross": [],
+        },
+        "module2_prosperity": {"available": False, "reason": "skip"},
+        "module3_crowding": {"available": False, "reason": "skip"},
+    }
+    doc = render_us_weekly_html(payload)
+    fn_match = re.search(r"function getBucketPct\(b\)\s*\{[\s\S]*?\n\}", doc)
+    assert fn_match is not None
+    fn_src = fn_match.group(0)
+    assert "b.dv_ret_1w_pct - spy" in fn_src
+    assert "b.avg_ret_1w_pct - spy" not in fn_src
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        bundle_match = re.search(r'<script id="weekly-us-data" type="application/json">(.*?)</script>', doc, re.S)
+        decode_match = re.search(r"function _decodeBucket\(raw\)\s*\{[\s\S]*?\n\}", doc)
+        assert bundle_match is not None and decode_match is not None
+        js = (
+            f"const WEEKLY_BUNDLE = {bundle_match.group(1)};\n"
+            "const M1_DATA = WEEKLY_BUNDLE.m1 || {};\n"
+            f"{decode_match.group(0)}\n"
+            "let currentColorMode = 'eq';\n"
+            f"{fn_src}\n"
+            "const b = _decodeBucket(M1_DATA.l2[0]);\n"
+            "const res = {};\n"
+            "currentColorMode = 'eq'; res.eq = getBucketPct(b);\n"
+            "currentColorMode = 'dv'; res.dv = getBucketPct(b);\n"
+            "currentColorMode = 'spy'; res.spy = getBucketPct(b);\n"
+            "M1_DATA.spy_ret_1w_pct = null; res.spy_null = getBucketPct(b);\n"
+            "res.dv_null = getBucketPct({ avg_ret_1w_pct: 1.0, dv_ret_1w_pct: null });\n"
+            "console.log(JSON.stringify(res));\n"
+        )
+        proc = subprocess.run([node_bin, "-e", js], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        assert out["eq"] == pytest.approx(1.0)
+        assert out["dv"] == pytest.approx(3.5)
+        assert out["spy"] == pytest.approx(3.0)
+        assert out["spy_null"] == pytest.approx(3.5)
+        assert out["dv_null"] is None

@@ -1340,7 +1340,7 @@ function getBucketPct(b) {{
   if (currentColorMode === 'dv') return b.dv_weighted_ret_1d_pct;
   if (currentColorMode === 'spy') {{
     const spy = BUBBLE_DATA.spy_ret_1d_pct;
-    return (b.avg_ret_1d_pct != null && spy != null) ? (b.avg_ret_1d_pct - spy) : b.avg_ret_1d_pct;
+    return (b.dv_weighted_ret_1d_pct != null && spy != null) ? (b.dv_weighted_ret_1d_pct - spy) : b.dv_weighted_ret_1d_pct;
   }}
   return b.avg_ret_1d_pct;
 }}

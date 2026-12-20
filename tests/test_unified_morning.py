@@ -713,3 +713,93 @@ def test_renderer_top_alerts_only_fire_on_new_stop_trigger():
     assert "b-neutral" in m3_html
     assert "数据不可用" in m3_html
     assert "b-bull" not in m3_html
+
+
+def test_renderer_spy_mode_uses_dv_weighted_excess():
+    import json
+    import pytest
+    import re
+    import shutil
+    import subprocess
+    from terminal.unified_morning.renderer import render_unified_morning_html
+
+    payload = {
+        "as_of": "2026-12-15",
+        "prev_date": "2026-12-14",
+        "generated_at_utc": "2026-12-16T00:00:00Z",
+        "module_1_themes": {
+            "as_of": "2026-12-15",
+            "prev_date": "2026-12-14",
+            "crowding_as_of": "2026-12-11",
+            "l2_count": 1,
+            "cross_count": 0,
+            "l2_crowding_covered": 0,
+            "l2": [{
+                "basket_id": "memory_storage",
+                "label_zh": "存储",
+                "short_zh": "存储",
+                "tier": "l2",
+                "parent_l1_id": "l1_semiconductor",
+                "parent_l1": "半导体",
+                "l1_color": "#7C3AED",
+                "member_count": 2,
+                "up_count": 2,
+                "down_count": 0,
+                "avg_ret_1d_pct": 1.0,
+                "dv_weighted_ret_1d_pct": 3.5,
+                "total_dv_usd": 5e9,
+                "crowd_covered": False,
+                "members": [],
+            }],
+            "cross": [],
+        },
+        "module_2_prosperity": {"available": False, "reason": "test"},
+        "module_3_macro": {
+            "active_positions": [],
+            "benchmarks": [{"symbol": "SPY", "status": "ok", "ret_1d_pct": 0.5}],
+            "volume_concentration": {"available": False, "reason": "test"},
+            "crypto_breadth": {"available": False, "reason": "test"},
+            "vol_env": {"available": False, "reason": "test"},
+            "semi_vol": {"available": False, "reason": "test"},
+        },
+        "module_4_top100": {
+            "as_of": "2026-12-15",
+            "universe_size": 100,
+            "clean_scanned": 95,
+            "trend_triggered": [],
+            "extremity_active": [],
+            "split_flagged": [],
+            "unready_short": [],
+        },
+    }
+    doc = render_unified_morning_html(payload)
+    fn_match = re.search(r"function getBucketPct\(b\)\s*\{[\s\S]*?\n\}", doc)
+    assert fn_match is not None
+    fn_src = fn_match.group(0)
+    assert "b.dv_weighted_ret_1d_pct - spy" in fn_src
+    assert "b.avg_ret_1d_pct - spy" not in fn_src
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        data_match = re.search(r"const BUBBLE_DATA = (\{.*?\});", doc)
+        assert data_match is not None
+        js = (
+            f"const BUBBLE_DATA = {data_match.group(1)};\n"
+            "let currentColorMode = 'eq';\n"
+            f"{fn_src}\n"
+            "const b = BUBBLE_DATA.l2[0];\n"
+            "const res = {};\n"
+            "currentColorMode = 'eq'; res.eq = getBucketPct(b);\n"
+            "currentColorMode = 'dv'; res.dv = getBucketPct(b);\n"
+            "currentColorMode = 'spy'; res.spy = getBucketPct(b);\n"
+            "BUBBLE_DATA.spy_ret_1d_pct = null; res.spy_null = getBucketPct(b);\n"
+            "res.dv_null = getBucketPct({ avg_ret_1d_pct: 1.0, dv_weighted_ret_1d_pct: null });\n"
+            "console.log(JSON.stringify(res));\n"
+        )
+        proc = subprocess.run([node_bin, "-e", js], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        assert out["eq"] == pytest.approx(1.0)
+        assert out["dv"] == pytest.approx(3.5)
+        assert out["spy"] == pytest.approx(3.0)
+        assert out["spy_null"] == pytest.approx(3.5)
+        assert out["dv_null"] is None
