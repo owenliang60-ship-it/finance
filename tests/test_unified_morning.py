@@ -1517,4 +1517,132 @@ def test_render_d2_d4_backward_compat_xss_zero_privacy_and_size_budget():
         assert res["right"] == 0.0
 
 
+def test_unified_morning_dynamic_crowding_covered_count_and_generic_uncovered_copy():
+    payload = {
+        "as_of": "2026-12-15",
+        "generated_at_utc": "2026-12-16T00:00:00Z",
+        "module_1_themes": {
+            "as_of": "2026-12-15",
+            "prev_date": "2026-12-14",
+            "crowding_as_of": "2026-12-11",
+            "l2_count": 1,
+            "cross_count": 0,
+            "l2_crowding_covered": 30,
+            "l2": [{
+                "basket_id": "hyperscale_ai_cloud",
+                "label_zh": "超大规模云厂",
+                "short_zh": "云厂",
+                "tier": "l2",
+                "parent_l1_id": "l1_cloud",
+                "parent_l1": "云计算",
+                "l1_color": "#2563EB",
+                "member_count": 1,
+                "up_count": 1,
+                "down_count": 0,
+                "avg_ret_1d_pct": 1.5,
+                "dv_weighted_ret_1d_pct": 1.5,
+                "total_dv_usd": 5e9,
+                "crowd_covered": True,
+                "crowding": 7.5,
+                "s_como": 6.4,
+                "crowd_state": "ELEVATED",
+                "crowd_state_label": "升温观察",
+                "members": [{"symbol": "MSFT", "close": 412.0, "ret_1d_pct": 1.5, "dv_usd": 5e9, "split_suspect": False}],
+            }],
+            "cross": [],
+        },
+        "module_2_prosperity": {"available": False, "reason": "test"},
+        "module_3_macro": {
+            "active_positions": [],
+            "benchmarks": [],
+            "volume_concentration": {"available": False, "reason": "test"},
+            "crypto_breadth": {"available": False, "reason": "test"},
+            "vol_env": {"available": False, "reason": "test"},
+            "semi_vol": {"available": False, "reason": "test"},
+        },
+        "module_4_top100": {
+            "as_of": "2026-12-15",
+            "universe_size": 100,
+            "clean_scanned": 95,
+            "trend_triggered": [],
+            "extremity_active": [],
+            "split_flagged": [],
+            "unready_short": [],
+        },
+    }
+    doc = render_unified_morning_html(payload)
+    assert "有拥挤度(30)" in doc
+    assert "30 个核心覆盖桶" in doc
+    assert "有拥挤度(22)" not in doc
+    assert "22 个核心覆盖桶" not in doc
+    assert "未纳入周度27组" not in doc
+    assert "未纳入周度拥挤度覆盖" in doc
+
+    # When l2_crowding_covered is None, falls back to counting crowd_covered items in l2
+    payload["module_1_themes"]["l2_crowding_covered"] = None
+    doc_fallback = render_unified_morning_html(payload)
+    assert "有拥挤度(1)" in doc_fallback
+    assert "1 个核心覆盖桶" in doc_fallback
+
+
+def test_unified_morning_hyperscale_ai_cloud_exact_match_precedes_alias(tmp_path: Path):
+    db = tmp_path / "market.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE theme_baskets (
+            basket_id TEXT PRIMARY KEY, label_zh TEXT, tier TEXT, parent_l1_id TEXT,
+            sort_order INT, is_active INT
+        );
+        CREATE TABLE stock_themes (
+            symbol TEXT PRIMARY KEY, l2_id TEXT, asset_kind TEXT, in_us_basket_calc INT
+        );
+        CREATE TABLE stock_cross_themes (symbol TEXT, theme_id TEXT, role TEXT);
+        CREATE TABLE daily_price (
+            symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL
+        );
+        INSERT INTO theme_baskets VALUES
+            ('l1_cloud', '云计算', 'l1', NULL, 1, 1),
+            ('hyperscale_ai_cloud', '超大规模云厂', 'l2', 'l1_cloud', 1, 1);
+        INSERT INTO stock_themes VALUES ('MSFT', 'hyperscale_ai_cloud', 'us_equity', 1);
+        INSERT INTO daily_price VALUES
+            ('SPY', '2026-12-14', 500, 505, 498, 500, 1000000),
+            ('SPY', '2026-12-15', 501, 506, 499, 505, 1000000),
+            ('MSFT', '2026-12-14', 400, 405, 398, 400, 500000),
+            ('MSFT', '2026-12-15', 404, 410, 402, 408, 600000);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    both = collect_theme_bubbles(
+        db,
+        crowding_summary={
+            "as_of": "2026-12-11",
+            "baskets": {
+                "hyperscale_ai_cloud": {"crowding": 8.8, "s_como": 7.7, "state_code": "CROWDED", "crowd_4d_hi": 8.3},
+                "HYPERSCALERS": {"crowding": 3.3, "s_como": 2.2, "state_code": "NORMAL", "crowd_4d_hi": 3.0},
+            },
+        },
+    )
+    row_both = next(b for b in both["l2"] if b["basket_id"] == "hyperscale_ai_cloud")
+    assert row_both["crowd_covered"] is True
+    assert row_both["crowding"] == 8.8
+    assert row_both["s_como"] == 7.7
+
+    alias_only = collect_theme_bubbles(
+        db,
+        crowding_summary={
+            "as_of": "2026-12-11",
+            "baskets": {
+                "HYPERSCALERS": {"crowding": 3.3, "s_como": 2.2, "state_code": "NORMAL", "crowd_4d_hi": 3.0},
+            },
+        },
+    )
+    row_alias = next(b for b in alias_only["l2"] if b["basket_id"] == "hyperscale_ai_cloud")
+    assert row_alias["crowd_covered"] is True
+    assert row_alias["crowding"] == 3.3
+    assert row_alias["s_como"] == 2.2
+
+
 

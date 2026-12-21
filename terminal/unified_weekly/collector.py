@@ -29,7 +29,7 @@ from backtest.research.momentum_board import (
     exit_label,
 )
 from backtest.theme_crowding.engine import classify_dual_track_action
-from backtest.theme_crowding.weekly import MAIN_20_IDS, _SIGNAL_LABELS
+from backtest.theme_crowding.weekly import LIVE_CORE_IDS, _SIGNAL_LABELS
 from scripts.crypto_weekly_report import (
     format_amount as crypto_format_amount,
     resolve_cutoff as crypto_resolve_cutoff,
@@ -52,7 +52,8 @@ from terminal.unified_morning.collector import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WEEKLY_CACHE_DIR = REPO_ROOT / "data" / "unified_weekly_cache"
 
-MAIN_20_SET = frozenset(MAIN_20_IDS)
+LIVE_CORE_SET = frozenset(LIVE_CORE_IDS)
+MAIN_20_SET = LIVE_CORE_SET
 
 US_CACHE_KEYS: tuple[str, ...] = (
     "prosperity_pool",
@@ -1105,11 +1106,19 @@ def collect_crowding_como_weekly(
     if crowding_series and isinstance(crowding_series.get("partitions"), list) and crowding_series["partitions"]:
         partitions = list(crowding_series["partitions"])
     else:
-        main_codes = [c for c in MAIN_20_IDS if c in summary_baskets]
-        bench_codes = [c for c in summary_baskets if c not in MAIN_20_SET]
+        main_codes = [c for c in LIVE_CORE_IDS if c in summary_baskets]
+        bench_codes = [c for c in summary_baskets if c not in LIVE_CORE_SET]
         partitions = [
-            {"id": "MAIN_20", "label": "核心 20 桶（12% 封顶·季度准入）", "codes": main_codes},
-            {"id": "BENCHMARK_7", "label": "原 7 基准（V2.2 原口径·不设准入）", "codes": bench_codes},
+            {
+                "id": "MAIN_20",
+                "label": f"核心 {len(main_codes)} 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权）",
+                "codes": main_codes,
+            },
+            {
+                "id": "BENCHMARK_7",
+                "label": f"原 {len(bench_codes)} 基准（V2.2 原口径·不设准入）",
+                "codes": bench_codes,
+            },
         ]
 
     code_to_partition: dict[str, str] = {}
@@ -1124,7 +1133,7 @@ def collect_crowding_como_weekly(
     for code in summary_baskets:
         c_str = str(code)
         if c_str not in code_to_partition:
-            code_to_partition[c_str] = "MAIN_20" if c_str in MAIN_20_SET else "BENCHMARK_7"
+            code_to_partition[c_str] = "MAIN_20" if c_str in LIVE_CORE_SET else "BENCHMARK_7"
             ordered_codes.append(c_str)
 
     baskets_out: list[dict[str, Any]] = []

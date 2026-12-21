@@ -4,7 +4,7 @@ Design invariants:
 - White / paper-light theme (#FAF9F6 / #FFFFFF + #1C1F24 ink), zero external CDN, zero host CSS vars.
 - Module 1 100% replicates unified_morning Bubble Map / L1 Matrix / Crowding×CoMo Quadrant / Detail Panel.
 - Lossless presentation-layer JSON compression (shared_dates, single-char state map, compact member tuples,
-  multiline formatting) keeps real 27-basket + 62/12-bucket HTML strictly < 480 KB.
+  multiline formatting) keeps real multi-basket crowding + 62/12-bucket HTML compact and self-contained.
 - All embedded JSON escaped via `_safe_json` (prevents `</script>`, `<!--`, U+2028/U+2029 injection).
 - Zero personal net worth or dollar position amounts.
 - Module 3 `d_vol` strictly labeled "交易量得分" and `crowd_4d_hi` labeled "高位四维综合分".
@@ -619,7 +619,7 @@ def _render_module2(mod2: Mapping[str, Any]) -> str:
 """
 
 
-# ── Module 3: 27-Basket Crowding + CoMo_20 & Lossless Compact Encoding ──────
+# ── Module 3: Dynamic-Basket Crowding + CoMo_20 & Lossless Compact Encoding ──
 
 
 def _compact_m3_payload(mod3: Mapping[str, Any]) -> dict[str, Any]:
@@ -712,6 +712,11 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
 </section>
 """
 
+    baskets = mod3.get("baskets") or []
+    total_cnt = len(baskets)
+    main_cnt = sum(1 for b in baskets if b.get("partition") == "MAIN_20")
+    bench_cnt = sum(1 for b in baskets if b.get("partition") == "BENCHMARK_7")
+
     tc = mod3.get("tier_counts") or {}
     sigs = mod3.get("triggered_signals") or []
     mchanges = mod3.get("member_changes") or {}
@@ -739,7 +744,7 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
         )
         notes.append(f'<div class="info-strip warn-strip"><strong>本周触发信号（{len(sigs)}）：</strong>{sig_items}</div>')
     else:
-        notes.append('<div class="info-strip ok-strip"><strong>本周触发信号：</strong>27 组无重点告警信号。</div>')
+        notes.append(f'<div class="info-strip ok-strip"><strong>本周触发信号：</strong>{total_cnt} 组无重点告警信号。</div>')
     if mchanges:
         mc_items = " · ".join(
             f'{_esc(k)}（+{len(v.get("added") or [])}/-{len(v.get("removed") or [])}）'
@@ -775,7 +780,7 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
   </div>
 """
         if charts_ok
-        else '<div id="m3-chart-panel" class="info-strip">当前未同步 <code>series_2y.json</code>，已降级仅展示 27 组双轨看板表。</div>'
+        else f'<div id="m3-chart-panel" class="info-strip">当前未同步 <code>series_2y.json</code>，已降级仅展示 {total_cnt} 组双轨看板表。</div>'
     )
 
     return f"""
@@ -784,14 +789,14 @@ def _render_module3(mod3: Mapping[str, Any]) -> str:
     <div class="sec-title-wrap">
       <span class="sec-num">3</span>
       <div>
-        <h2>27 组双轨行动分级与 2 年互动走势（截至 {_esc(mod3.get("as_of"))}）</h2>
+        <h2>{total_cnt} 组双轨行动分级与 2 年互动走势（截至 {_esc(mod3.get("as_of"))}）</h2>
         <p class="sub">点击任一篮子行即时切换下方走势图；<code>d_vol</code> 列严格为「交易量得分」</p>
       </div>
     </div>
     <div class="seg">
-      <button type="button" id="btn-m3-main" class="seg-btn active">核心 20 桶</button>
-      <button type="button" id="btn-m3-bench" class="seg-btn">原 7 基准</button>
-      <button type="button" id="btn-m3-all" class="seg-btn">全部 27 组</button>
+      <button type="button" id="btn-m3-main" class="seg-btn active">核心 {main_cnt} 桶</button>
+      <button type="button" id="btn-m3-bench" class="seg-btn">原 {bench_cnt} 基准</button>
+      <button type="button" id="btn-m3-all" class="seg-btn">全部 {total_cnt} 组</button>
     </div>
   </div>
   {banner}
@@ -1202,7 +1207,7 @@ function renderDetail(b) {
     ? "周度拥挤度 <strong>" + (b.crowding != null ? b.crowding.toFixed(2) : "—") + "</strong> · CoMo_20 <strong>" +
       (b.s_como != null ? b.s_como.toFixed(2) : "—") + '</strong> · <span class="badge b-neutral">' +
       escHtml(b.crowd_state_label || "已覆盖") + "</span>"
-    : '<span class="muted">未纳入周度27组拥挤度覆盖</span>';
+    : '<span class="muted">未纳入周度拥挤度覆盖</span>';
   const rows = (b.members || []).map(function(m) {
     const cls = m.ret_1w_pct > 0 ? "pos" : (m.ret_1w_pct < 0 ? "neg" : "muted");
     const warn = m.split_suspect ? ' <span class="badge b-warn">⚠️拆股隔离</span>' : "";
@@ -1270,7 +1275,7 @@ if (M1_DATA.l2 && M1_DATA.l2.length) {
   selectBucket(M1_DATA.l2[0].id);
 }
 
-// ── Module 3: 27-Basket Table + Native SVG Interactive Dual-Track Chart ──
+// ── Module 3: Dynamic-Basket Table + Native SVG Interactive Dual-Track Chart ──
 (function() {
   const m3 = WEEKLY_BUNDLE.m3 || {};
   const sharedDates = m3.shared_dates || [];

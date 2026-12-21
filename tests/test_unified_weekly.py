@@ -1476,3 +1476,214 @@ def test_us_weekly_spy_mode_uses_dv_weighted_excess():
         assert out["spy"] == pytest.approx(3.0)
         assert out["spy_null"] == pytest.approx(3.5)
         assert out["dv_null"] is None
+
+
+def _build_crowding_summary_n(as_of: str, core_codes: Sequence[str], bench_codes: Sequence[str]) -> dict:
+    baskets = {}
+    signals = {}
+    admission = {}
+    members = {}
+    for code in core_codes:
+        baskets[code] = {
+            "name": f"核心-{code}",
+            "state_code": "NORMAL",
+            "crowding": 5.1,
+            "s_como": 4.8,
+            "crowd_4d_hi": 5.0,
+            "dd60_pct": -3.0,
+            "d_vol": 4.5,
+        }
+        signals[code] = {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": False, "tags": []}
+        admission[code] = {"quarter": "2026Q4", "status": "ADMITTED", "reason": "pass", "n_elig": 7, "vol_252": 0.30, "vol_threshold": 0.20}
+        members[code] = {"n": 7, "sha256": "abc", "symbols": ["NVDA"]}
+    for code in bench_codes:
+        baskets[code] = {
+            "name": f"基准-{code}",
+            "state_code": "NORMAL",
+            "crowding": 4.5,
+            "s_como": 4.2,
+            "crowd_4d_hi": 4.4,
+            "dd60_pct": -2.0,
+            "d_vol": 4.0,
+        }
+        signals[code] = {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": False, "tags": []}
+        admission[code] = {"quarter": "2026Q4", "status": "NA", "reason": None, "n_elig": None, "vol_252": None, "vol_threshold": None}
+    return {
+        "version": "weekly_v1",
+        "as_of": as_of,
+        "week_days": [as_of],
+        "counts": {"unknown_asof": 0, "hot_low_como_or_na": 0, "e7_a_or_na": 0, "unadmitted_triggered": 0},
+        "signals": signals,
+        "admission": admission,
+        "members": members,
+        "member_changes": {},
+        "stale_members": [],
+        "baskets": baskets,
+    }
+
+
+def _minimal_us_weekly_payload(mod3: dict) -> dict:
+    return {
+        "report_type": "us_weekly",
+        "as_of": "2026-12-11",
+        "generated_at_utc": "2026-12-12T12:00:00Z",
+        "gate_passed": True,
+        "gate_errors": [],
+        "macro_strip": {"as_of": "2026-12-11", "prev_week_end": "2026-12-04", "items": []},
+        "module1_themes": {
+            "as_of": "2026-12-11",
+            "prev_week_end": "2026-12-04",
+            "crowding_as_of": "2026-12-11",
+            "spy_ret_1w_pct": 0.5,
+            "l2_count": 0,
+            "cross_count": 0,
+            "l2_crowding_covered": 0,
+            "l2": [],
+            "cross": [],
+        },
+        "module2_prosperity": {"available": False, "reason": "skip"},
+        "module3_crowding": mod3,
+    }
+
+
+def test_us_weekly_dynamic_counts_for_36_new_and_27_legacy_caches():
+    from backtest.theme_crowding.weekly import LIVE_CORE_IDS
+    from terminal.unified_weekly.collector import collect_crowding_como_weekly
+    from terminal.unified_weekly.us_renderer import render_us_weekly_html
+
+    bench_7 = ("SOX", "MEMORY", "SEMI_EQUIP", "HYPERSCALERS", "XBI", "IGV", "XLF")
+    summary_36 = _build_crowding_summary_n("2026-12-11", LIVE_CORE_IDS, bench_7)
+    series_36 = {
+        "version": "series_2y_v1",
+        "as_of": "2026-12-11",
+        "partitions": [
+            {"id": "MAIN_20", "label": "核心 29 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权·按本周成员回算）", "codes": list(LIVE_CORE_IDS)},
+            {"id": "BENCHMARK_7", "label": "原 7 基准（V2.2 原口径·不设准入）", "codes": list(bench_7)},
+        ],
+        "baskets": {
+            c: {
+                "id": c, "name": summary_36["baskets"][c]["name"], "kind": "main20" if c in LIVE_CORE_IDS else "official_etf",
+                "n_members": 7, "latest": {"date": "2026-12-11", "crowding": 5.1, "s_como": 4.8},
+                "constituents_top": [], "constituents_total_count": 7,
+                "series": {"d": ["2026-12-11"], "c": [5.1], "s_como": [4.8], "nav_full": [100.0], "st": ["NORMAL"]},
+            }
+            for c in (*LIVE_CORE_IDS, *bench_7)
+        },
+    }
+    mod3_36 = collect_crowding_como_weekly(
+        crowding_summary=summary_36,
+        crowding_series=series_36,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert len(mod3_36["baskets"]) == 36
+    html_36 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_36))
+    assert "核心 29 桶" in html_36
+    assert "原 7 基准" in html_36
+    assert "全部 36 组" in html_36
+    assert "36 组双轨行动分级" in html_36
+    assert "36 组无重点告警信号" in html_36
+    assert "未纳入周度27组" not in html_36
+    assert "未纳入周度拥挤度覆盖" in html_36
+
+    # 36-basket fallback without series_2y.json builds dynamic partition labels
+    mod3_36_noser = collect_crowding_como_weekly(
+        crowding_summary=summary_36,
+        crowding_series=None,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert mod3_36_noser["partitions"][0]["label"] == "核心 29 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权）"
+    assert mod3_36_noser["partitions"][1]["label"] == "原 7 基准（V2.2 原口径·不设准入）"
+
+    # Legacy 27-basket cache without series_2y.json degrades with dynamic 20/7/27 counts
+    summary_27 = _build_crowding_summary_n("2026-12-11", LIVE_CORE_IDS[:20], bench_7)
+    mod3_27_noser = collect_crowding_como_weekly(
+        crowding_summary=summary_27,
+        crowding_series=None,
+        expected_week_end="2026-12-11",
+        strict_week_gate=True,
+    )
+    assert mod3_27_noser["charts_available"] is False
+    assert mod3_27_noser["partitions"][0]["label"] == "核心 20 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权）"
+    assert mod3_27_noser["partitions"][1]["label"] == "原 7 基准（V2.2 原口径·不设准入）"
+    html_27 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_27_noser))
+    assert "核心 20 桶" in html_27
+    assert "原 7 基准" in html_27
+    assert "全部 27 组" in html_27
+    assert "27 组双轨行动分级" in html_27
+    assert "已降级仅展示 27 组双轨看板表" in html_27
+    assert "27 组无重点告警信号" in html_27
+
+
+def test_us_weekly_hyperscale_ai_cloud_prefers_exact_over_alias(tmp_path):
+    from terminal.unified_weekly.collector import collect_theme_bubbles_weekly
+
+    db = tmp_path / "market.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE theme_baskets (
+            basket_id TEXT PRIMARY KEY, label_zh TEXT, tier TEXT, parent_l1_id TEXT,
+            sort_order INT, is_active INT
+        );
+        CREATE TABLE stock_themes (
+            symbol TEXT PRIMARY KEY, l2_id TEXT, asset_kind TEXT, in_us_basket_calc INT
+        );
+        CREATE TABLE stock_cross_themes (symbol TEXT, theme_id TEXT, role TEXT);
+        CREATE TABLE daily_price (
+            symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL
+        );
+        CREATE TABLE fmp_stock_splits (
+            symbol TEXT, date TEXT, numerator REAL, denominator REAL, split_type TEXT, source TEXT, fetched_at TEXT
+        );
+        INSERT INTO theme_baskets VALUES
+            ('l1_cloud', '云计算', 'l1', NULL, 1, 1),
+            ('hyperscale_ai_cloud', '超大规模云厂', 'l2', 'l1_cloud', 1, 1);
+        INSERT INTO stock_themes VALUES ('MSFT', 'hyperscale_ai_cloud', 'us_equity', 1);
+        INSERT INTO daily_price VALUES
+            ('SPY', '2026-12-04', 500, 502, 499, 500, 1000000),
+            ('SPY', '2026-12-11', 505, 507, 504, 505, 1000000),
+            ('MSFT', '2026-12-04', 400, 405, 398, 400, 500000),
+            ('MSFT', '2026-12-11', 410, 415, 408, 412, 600000);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Both exact and alias present -> exact hyperscale_ai_cloud wins
+    both = collect_theme_bubbles_weekly(
+        db,
+        crowding_summary={
+            "as_of": "2026-12-11",
+            "baskets": {
+                "hyperscale_ai_cloud": {"crowding": 7.7, "s_como": 6.6, "state_code": "ELEVATED", "crowd_4d_hi": 7.1},
+                "HYPERSCALERS": {"crowding": 2.2, "s_como": 1.1, "state_code": "NORMAL", "crowd_4d_hi": 2.0},
+            },
+        },
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=["2026-12-11"],
+    )
+    row_both = next(b for b in both["l2"] if b["basket_id"] == "hyperscale_ai_cloud")
+    assert row_both["crowd_covered"] is True
+    assert row_both["crowding"] == 7.7
+    assert row_both["s_como"] == 6.6
+
+    # Only alias present -> falls back to HYPERSCALERS
+    alias_only = collect_theme_bubbles_weekly(
+        db,
+        crowding_summary={
+            "as_of": "2026-12-11",
+            "baskets": {
+                "HYPERSCALERS": {"crowding": 2.2, "s_como": 1.1, "state_code": "NORMAL", "crowd_4d_hi": 2.0},
+            },
+        },
+        prev_week_end="2026-12-04",
+        week_end="2026-12-11",
+        week_dates=["2026-12-11"],
+    )
+    row_alias = next(b for b in alias_only["l2"] if b["basket_id"] == "hyperscale_ai_cloud")
+    assert row_alias["crowd_covered"] is True
+    assert row_alias["crowding"] == 2.2
+    assert row_alias["s_como"] == 1.1

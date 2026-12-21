@@ -346,6 +346,11 @@ def _render_module_1(mod1: Mapping[str, Any], spy_ret_1d: float | None) -> tuple
 
     spy_btn_lbl = f"相对 SPY ({_fmt_pct(spy_ret_1d)})" if spy_ret_1d is not None else "相对 SPY"
     quad_svg = _render_quadrant_svg(l2)
+    covered_cnt = (
+        int(mod1["l2_crowding_covered"])
+        if mod1.get("l2_crowding_covered") is not None
+        else sum(1 for b in l2 if b.get("crowd_covered"))
+    )
 
     legend_swatches = "".join(
         f'<span class="lg-item"><i class="sw" style="background:{fill}"></i>{lbl}</span>'
@@ -393,7 +398,7 @@ def _render_module_1(mod1: Mapping[str, Any], spy_ret_1d: float | None) -> tuple
     {svg_l2_d}{svg_l2_m}{svg_cr_d}{svg_cr_m}
     <div class="legend-bar">
       {legend_swatches}
-      <span class="lg-item"><i class="dot ring-gray"></i>有拥挤度(22)</span>
+      <span class="lg-item"><i class="dot ring-gray"></i>有拥挤度({covered_cnt})</span>
       <span class="lg-item"><i class="dot ring-amber"></i>拥挤红灯/放量回调</span>
       <span class="lg-item muted">悬停看摘要 · 点击任意泡泡或下方象限点查看成分股</span>
     </div>
@@ -407,7 +412,7 @@ def _render_module_1(mod1: Mapping[str, Any], spy_ret_1d: float | None) -> tuple
     <div class="quad-pane">
       <div class="pane-head">
         <h3>拥挤度 × CoMo_20 四象限图（周度 {_esc(mod1.get('crowding_as_of'))}）</h3>
-        <span class="muted">22 个核心覆盖桶 · 虚线 5.0 仅作视觉中线 · 点击与泡泡图双向联动</span>
+        <span class="muted">{covered_cnt} 个核心覆盖桶 · 虚线 5.0 仅作视觉中线 · 点击与泡泡图双向联动</span>
       </div>
       {quad_svg}
     </div>
@@ -1786,7 +1791,7 @@ function renderDetail(b) {{
   const modeLbl = currentColorMode === 'dv' ? '成交额加权' : (currentColorMode === 'spy' ? '相对SPY' : '等权');
   const crowdStr = b.crowd_covered
     ? `周度拥挤度 <strong>${{b.crowding != null ? b.crowding.toFixed(2) : '—'}}</strong> · CoMo_20 <strong>${{b.s_como != null ? b.s_como.toFixed(2) : '—'}}</strong> · <span class="badge b-neutral">${{escHtml(b.crowd_state_label || '已覆盖')}}</span>`
-    : '<span class="muted">未纳入周度27组拥挤度覆盖</span>';
+    : '<span class="muted">未纳入周度拥挤度覆盖</span>';
   const rows = (b.members || []).map(m => {{
     const cls = m.ret_1d_pct > 0 ? 'pos' : (m.ret_1d_pct < 0 ? 'neg' : 'muted');
     const warn = m.split_suspect ? ' <span class="badge b-fake">⚠️拆股待核</span>' : '';
