@@ -1522,7 +1522,7 @@ def _build_crowding_summary_n(as_of: str, core_codes: Sequence[str], bench_codes
     }
 
 
-def _minimal_us_weekly_payload(mod3: dict) -> dict:
+def _minimal_us_weekly_payload(mod3: dict, *, l2_covered: int = 0) -> dict:
     return {
         "report_type": "us_weekly",
         "as_of": "2026-12-11",
@@ -1530,14 +1530,14 @@ def _minimal_us_weekly_payload(mod3: dict) -> dict:
         "gate_passed": True,
         "gate_errors": [],
         "macro_strip": {"as_of": "2026-12-11", "prev_week_end": "2026-12-04", "items": []},
-        "module1_themes": {
+        "module1_bubbles": {
             "as_of": "2026-12-11",
             "prev_week_end": "2026-12-04",
             "crowding_as_of": "2026-12-11",
             "spy_ret_1w_pct": 0.5,
             "l2_count": 0,
             "cross_count": 0,
-            "l2_crowding_covered": 0,
+            "l2_crowding_covered": l2_covered,
             "l2": [],
             "cross": [],
         },
@@ -1577,7 +1577,8 @@ def test_us_weekly_dynamic_counts_for_36_new_and_27_legacy_caches():
         strict_week_gate=True,
     )
     assert len(mod3_36["baskets"]) == 36
-    html_36 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_36))
+    html_36 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_36, l2_covered=30))
+    assert "30 个核心覆盖桶" in html_36
     assert "核心 29 桶" in html_36
     assert "原 7 基准" in html_36
     assert "全部 36 组" in html_36
@@ -1607,7 +1608,8 @@ def test_us_weekly_dynamic_counts_for_36_new_and_27_legacy_caches():
     assert mod3_27_noser["charts_available"] is False
     assert mod3_27_noser["partitions"][0]["label"] == "核心 20 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权）"
     assert mod3_27_noser["partitions"][1]["label"] == "原 7 基准（V2.2 原口径·不设准入）"
-    html_27 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_27_noser))
+    html_27 = render_us_weekly_html(_minimal_us_weekly_payload(mod3_27_noser, l2_covered=22))
+    assert "22 个核心覆盖桶" in html_27
     assert "核心 20 桶" in html_27
     assert "原 7 基准" in html_27
     assert "全部 27 组" in html_27
