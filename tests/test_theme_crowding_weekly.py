@@ -26,11 +26,91 @@ def benchmark_full(live_db):
     return engine.compute_crowding_full(live_db, strict_pit_disclosures=False)[1]
 
 
+EXPECTED_ADDED_9_IDS: tuple[str, ...] = (
+    "ai_server_enterprise_hardware",
+    "cybersecurity",
+    "refining_oilfield_services",
+    "apparel_luxury_brands",
+    "autos_ev_manufacturers",
+    "heavy_equipment_rental",
+    "hyperscale_ai_cloud",
+    "airlines_airport_services",
+    "digital_infra_reits",
+)
+
+
 def test_fixed_ids_and_dynamic_admission_quarters():
     manifest = json.loads(sb_engine.DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert weekly.MAIN_20_IDS == tuple(manifest["groups"]["MAIN_20"])
+    assert len(weekly.LIVE_CORE_IDS) == 29
+    assert len(set(weekly.LIVE_CORE_IDS)) == 29
+    assert weekly.LIVE_CORE_IDS[:20] == tuple(manifest["groups"]["MAIN_20"])
+    assert weekly.LIVE_CORE_IDS[20:] == EXPECTED_ADDED_9_IDS
+    assert weekly.MAIN_20_IDS == weekly.LIVE_CORE_IDS
+    assert weekly.LIVE_ADMISSION_MIN_ELIG == 6
+    assert sb_engine.ADMISSION_MIN_ELIG == 8
     assert weekly.admission_quarters(["2021-01-04", "2026-12-07"]) == sb_engine.ADMISSION_QUARTERS
     assert weekly.admission_quarters(["2026-12-07", "2027-01-04"]) == (*sb_engine.ADMISSION_QUARTERS, "2027Q1")
+
+
+def test_live_pool_has_29_zero_overlap_buckets(live_db):
+    pool = weekly.build_live_main20_pool(live_db)
+    assert tuple(pool["baskets"]) == weekly.LIVE_CORE_IDS
+    assert len(pool["baskets"]) == 29
+    seen: set[str] = set()
+    for bid, meta in pool["baskets"].items():
+        members = meta["members"]
+        assert members, f"{bid} has no active members"
+        assert not (seen & set(members)), f"{bid} overlaps earlier live buckets"
+        seen.update(members)
+
+
+def test_quarterly_admission_min_elig_6_live_vs_8_default(monkeypatch, tmp_path):
+    calendar = pd.bdate_range("2024-01-02", periods=280).strftime("%Y-%m-%d").tolist()
+    q_target = "2025Q1"
+    q_start = next(d for d in calendar if sb_engine.quarter_label(d) == q_target)
+    rng = np.random.default_rng(7)
+    qqq_ret = rng.normal(0.0, 0.01, len(calendar))
+    high_vol_ret = rng.normal(0.0, 0.03, len(calendar))
+
+    # Default sb_engine.compute_quarterly_admission keeps min_elig=8 and reason="n_elig_lt_8"
+    adm_default_7 = sb_engine.compute_quarterly_admission(
+        calendar, high_vol_ret, qqq_ret, {q_start: 7}, quarters=(q_target,),
+    )[q_target]
+    assert adm_default_7["status"] == "REJECTED"
+    assert adm_default_7["reason"] == "n_elig_lt_8"
+
+    # Weekly live pipeline uses LIVE_ADMISSION_MIN_ELIG=6: n_elig=6 passes, n_elig=5 rejects with n_elig_lt_6
+    pool = {
+        "baskets": {
+            "b_pass6": {"label_zh": "达标6", "members": list("ABCDEF")},
+            "b_fail5": {"label_zh": "不足5", "members": list("GHIJK")},
+        },
+        "dual_map": {},
+    }
+    closes = {s: np.cumprod(1.0 + high_vol_ret) for s in "ABCDEFGHIJK"}
+    monkeypatch.setattr(weekly, "build_live_main20_pool", lambda _: pool)
+    monkeypatch.setattr(sb_engine, "load_sb_shared_market", lambda *_, **__: {
+        "calendar": calendar, "causal_adj_close_matrix": closes,
+        "spy_ret": qqq_ret, "qqq_ret": qqq_ret, "last_price_date": {},
+    })
+
+    def fake_capped(shared, *, basket_id, members, dual_map, require_full):
+        n_elig = 6 if basket_id == "b_pass6" else 5
+        return {
+            "rebal_n_elig": {q_start: n_elig},
+            "rebal_members": {q_start: list(members)},
+            "b_ret": high_vol_ret,
+            "dd_gate": np.ones(len(calendar)),
+            "crowd": np.full(len(calendar), 5.0),
+            "joint_valid": np.ones(len(calendar), dtype=bool),
+        }
+
+    monkeypatch.setattr(sb_engine, "build_basket_capped_series", fake_capped)
+    res = weekly.build_main20_weekly(tmp_path)
+    assert res["admission"]["b_pass6"][q_target]["status"] == "ADMITTED"
+    assert res["admission"]["b_pass6"][q_target]["reason"] == "pass"
+    assert res["admission"]["b_fail5"][q_target]["status"] == "REJECTED"
+    assert res["admission"]["b_fail5"][q_target]["reason"] == "n_elig_lt_6"
 
 
 @pytest.mark.parametrize("issue", [None, "empty", "overlap"])
@@ -51,9 +131,10 @@ def test_live_members_use_registry_and_gate_empty_or_overlapping_buckets(monkeyp
             weekly.build_live_main20_pool(live_db)
     else:
         pool = weekly.build_live_main20_pool(live_db)
-        assert tuple(pool["baskets"]) == weekly.MAIN_20_IDS
-        assert pool["baskets"][weekly.MAIN_20_IDS[1]] == {"label_zh": "实时主题 1", "members": ["S1"]}
-        assert {"SPY", "QQQ", "SOXX", "S19"} <= pool["wanted_syms"]
+        assert tuple(pool["baskets"]) == weekly.LIVE_CORE_IDS
+        assert len(pool["baskets"]) == 29
+        assert pool["baskets"][weekly.LIVE_CORE_IDS[1]] == {"label_zh": "实时主题 1", "members": ["S1"]}
+        assert {"SPY", "QQQ", "SOXX", "S28"} <= pool["wanted_syms"]
 
 
 def test_como_scores_match_all_seven_benchmark_arrays(benchmark_full):
@@ -219,7 +300,10 @@ def test_live_payload_matches_benchmarks_and_compares_prior_members(live_db):
     legacy = engine.compute_crowding_payload(live_db)
     assert previous_calls == [payload["as_of"]] == [legacy["as_of"]]
     assert [p["id"] for p in payload["partitions"]] == ["MAIN_20", "BENCHMARK_7"]
-    assert len(payload["baskets"]) == len(summary["signals"]) == 27
+    assert "核心 29 桶" in payload["partitions"][0]["label"]
+    assert "9 只起单股封顶 12%，不足 9 只等权" in payload["partitions"][0]["label"]
+    assert payload["partitions"][0]["codes"] == list(weekly.LIVE_CORE_IDS)
+    assert len(payload["baskets"]) == len(summary["signals"]) == 36
     assert {c: payload["baskets"][c] for c in legacy["baskets"]} == legacy["baskets"]
     assert payload["weekly"]["signals"] == summary["signals"]
     assert summary["members"][bid]["sha256"] == sb_engine._members_sha256(summary["members"][bid]["symbols"])
@@ -343,7 +427,7 @@ def test_weekly_dashboard_renders_all_partitions_and_clicks_through_sparse_bucke
 
     payload.update(
         partitions=[
-            {"id": "MAIN_20", "label": "核心 20 桶（按本周成员回算）", "codes": list(weekly.MAIN_20_IDS)},
+            {"id": "MAIN_20", "label": "核心 29 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权·按本周成员回算）", "codes": list(weekly.LIVE_CORE_IDS)},
             {"id": "BENCHMARK_7", "label": "原 7 基准", "codes": benchmark_codes},
         ],
         admission=admit,
@@ -397,10 +481,10 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 const [demo, single, empty] = process.argv.slice(3);
 assert.match(elements.termTitle.textContent, /SOX/);
 const html = elements.overviewBody.innerHTML;
-assert.match(html, /核心 20 桶/);
+assert.match(html, /核心 29 桶/);
 assert.match(html, /原 7 基准/);
 assert.match(html, /未准入/);
-assert.equal((html.match(/onclick="selectBasket/g) || []).length, 27);
+assert.equal((html.match(/onclick="selectBasket/g) || []).length, 36);
 const banner = elements.actionBanner.innerHTML;
 assert.match(banner, /S 级错杀/);
 assert.match(banner, /UNKNOWN 1 组/);
@@ -583,14 +667,14 @@ def test_weekly_dashboard_handles_empty_sox_and_lagging_benchmark(tmp_path):
 
     payload.update(
         partitions=[
-            {"id": "MAIN_20", "label": "核心 20 桶", "codes": list(weekly.MAIN_20_IDS)},
+            {"id": "MAIN_20", "label": "核心 29 桶", "codes": list(weekly.LIVE_CORE_IDS)},
             {"id": "BENCHMARK_7", "label": "原 7 基准", "codes": benchmark_codes},
         ],
         admission=admit,
         weekly={
-            "signals": {c: {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": None} for c in (*benchmark_codes, *weekly.MAIN_20_IDS)},
-            "counts": {"unknown_asof": 22, "unadmitted_triggered": 0},
-            "members": {c: {"n": 0} for c in weekly.MAIN_20_IDS},
+            "signals": {c: {"cls": None, "n_hit_days": 0, "last_hit_day": None, "active_at_as_of": None} for c in (*benchmark_codes, *weekly.LIVE_CORE_IDS)},
+            "counts": {"unknown_asof": 31, "unadmitted_triggered": 0},
+            "members": {c: {"n": 0} for c in weekly.LIVE_CORE_IDS},
         },
     )
     html = render_dashboard_html(payload)
@@ -643,9 +727,9 @@ assert.equal(vm.runInContext("scoreColor(null, 'NEUTRAL')", ctx), '#6B7280');
 assert.doesNotMatch(elements.hdrSpan.textContent, /null|undefined/);
 assert.doesNotMatch(elements.btnRangeFull.textContent, /null|undefined/);
 
-// Click through all 27 baskets without any JS error
+// Click through all 36 baskets without any JS error
 const allCodes = Object.keys(elements).filter(k => k.startsWith('click:')).map(k => k.slice(6));
-assert.equal(allCodes.length, 27);
+assert.equal(allCodes.length, 36);
 for (const code of allCodes) {
   elements['click:' + code]();
 }

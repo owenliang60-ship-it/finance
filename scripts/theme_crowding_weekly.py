@@ -133,7 +133,7 @@ def _deliver(delivery_dir, ledger, html, summary, *, send_document, send_message
     if force and items:
         items.clear()
         write_ledger(delivery_dir, ledger)
-    caption = f'主题拥挤度周报 {summary["as_of"]}（27 组）'
+    caption = f'主题拥挤度周报 {summary["as_of"]}（{len(summary.get("baskets") or {})} 组）'
     for key, sender, args, keywords in (
         ("document", send_document, (str(html),), {"caption": caption, "timeout": UPLOAD_TIMEOUT_SECONDS}),
         ("message", send_message, (text,), {}),

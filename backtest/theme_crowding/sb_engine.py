@@ -1194,7 +1194,7 @@ def compute_quarterly_admission(
             reason = "pass"
         elif n_elig < int(min_elig):
             status = "REJECTED"
-            reason = "n_elig_lt_8"
+            reason = f"n_elig_lt_{int(min_elig)}"
         else:
             status = "REJECTED"
             reason = "vol_below_threshold"

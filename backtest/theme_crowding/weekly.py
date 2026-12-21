@@ -14,7 +14,9 @@ from src.data.prosperity_delivery import md_escape
 from terminal.theme_baskets import get_basket_members
 
 
-MAIN_20_IDS: Tuple[str, ...] = (
+LIVE_ADMISSION_MIN_ELIG: int = 6
+
+LIVE_CORE_IDS: Tuple[str, ...] = (
     "l1_semiconductor",
     "ipp_nuclear_clean_power",
     "gold_precious_metals",
@@ -35,7 +37,18 @@ MAIN_20_IDS: Tuple[str, ...] = (
     "innovative_biotech",
     "it_consulting_info_services",
     "aerospace_defense_primes",
+    "ai_server_enterprise_hardware",
+    "cybersecurity",
+    "refining_oilfield_services",
+    "apparel_luxury_brands",
+    "autos_ev_manufacturers",
+    "heavy_equipment_rental",
+    "hyperscale_ai_cloud",
+    "airlines_airport_services",
+    "digital_infra_reits",
 )
+
+MAIN_20_IDS: Tuple[str, ...] = LIVE_CORE_IDS
 
 
 class WeeklyGateError(RuntimeError):
@@ -55,7 +68,7 @@ def admission_quarters(calendar: Sequence[str]) -> Tuple[str, ...]:
 def build_live_main20_pool(db_path: Path) -> dict:
     baskets = {}
     symbols: set[str] = set()
-    for bid in MAIN_20_IDS:
+    for bid in LIVE_CORE_IDS:
         try:
             live = get_basket_members(bid, scope="active", db_path=db_path)
         except KeyError as exc:
@@ -124,7 +137,8 @@ def build_main20_weekly(db_path: Path) -> dict:
         )
         baskets[bid] = series
         admission[bid] = sb_engine.compute_quarterly_admission(
-            calendar, series["b_ret"], shared["qqq_ret"], series["rebal_n_elig"], quarters=quarters,
+            calendar, series["b_ret"], shared["qqq_ret"], series["rebal_n_elig"],
+            quarters=quarters, min_elig=LIVE_ADMISSION_MIN_ELIG,
         )
 
     last_price_date = shared.get("last_price_date") or {}
@@ -327,8 +341,16 @@ def build_weekly_payload(db_path: Path, prev_summary_loader=None) -> Tuple[dict,
     payload.update(
         version="weekly_v1",
         partitions=[
-            {"id": "MAIN_20", "label": "核心 20 桶（12% 封顶·季度准入·按本周成员回算）", "codes": list(MAIN_20_IDS)},
-            {"id": "BENCHMARK_7", "label": "原 7 基准（V2.2 原口径·不设准入）", "codes": benchmark_codes},
+            {
+                "id": "MAIN_20",
+                "label": f"核心 {len(LIVE_CORE_IDS)} 桶（季度准入·9 只起单股封顶 12%，不足 9 只等权·按本周成员回算）",
+                "codes": list(LIVE_CORE_IDS),
+            },
+            {
+                "id": "BENCHMARK_7",
+                "label": f"原 {len(benchmark_codes)} 基准（V2.2 原口径·不设准入）",
+                "codes": benchmark_codes,
+            },
         ],
         admission=admission, weekly=weekly,
     )

@@ -31,9 +31,12 @@ def test_expected_report_week_end(day, expected):
     assert cli.expected_week_end(day) == expected
 
 
-def _summary(as_of):
+def _summary(as_of, n_baskets: int = 36):
     return {
-        "as_of": as_of, "signals": {}, "baskets": {}, "members": {},
+        "as_of": as_of,
+        "signals": {},
+        "baskets": {f"B{i:02d}": {"name": f"B{i:02d}"} for i in range(n_baskets)},
+        "members": {},
         "counts": {"unknown_asof": 0, "unadmitted_triggered": 0},
     }
 
@@ -108,7 +111,7 @@ def test_first_publish_archives_before_sending_and_writes_each_ledger_item(weekl
 
     def send_document(path, *, caption, channel, timeout):
         assert path == str(html) and channel == "group" and timeout == 300
-        assert caption == f"主题拥挤度周报 {AS_OF}（27 组）"
+        assert caption == f"主题拥挤度周报 {AS_OF}（36 组）"
         assert html.read_text() == "<html>weekly report</html>"
         assert json.loads(html.with_name("summary.json").read_text()) == _summary(AS_OF)
         assert read_ledger(delivery, AS_OF)["items"] == {}
@@ -392,3 +395,26 @@ def test_archive_only_writes_three_files_respects_gate_and_reuses_legacy_archive
     assert run("--archive-only", now=SATURDAY) == 0
     assert senders.mock_calls == []
     assert not (delivery / "ledger").exists()
+
+
+@pytest.mark.parametrize("n_baskets", [36, 27])
+def test_deliver_caption_uses_dynamic_basket_count(tmp_path, n_baskets):
+    delivery = tmp_path / f"delivery_{n_baskets}"
+    html = tmp_path / f"weekly_{n_baskets}.html"
+    html.write_text("<html>ok</html>", encoding="utf-8")
+    ledger = {"as_of": AS_OF, "items": {}}
+    captured = {}
+
+    def send_doc(path, *, caption, channel, timeout):
+        captured["caption"] = caption
+        return True
+
+    def send_msg(text, *, channel):
+        return True
+
+    rc = cli._deliver(
+        delivery, ledger, html, _summary(AS_OF, n_baskets=n_baskets),
+        send_document=send_doc, send_message=send_msg, force=False,
+    )
+    assert rc == 0
+    assert captured["caption"] == f"主题拥挤度周报 {AS_OF}（{n_baskets} 组）"
