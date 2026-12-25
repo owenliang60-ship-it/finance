@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-27",
+  "updated_at": "2026-12-25",
   "description": "公开大盘多元化/跨界龙头手工锁定表与补充代码映射（严禁写入任何个人私密中小盘持仓，私密票锁定走云端 market.db source='db_locked'）。",
   "locked_stocks": [
     {
@@ -582,6 +582,13 @@
         }
       ],
       "rationale": "晶圆级大算力AI训练与超高速推理加速芯片厂商"
+    },
+    {
+      "symbol": "VEEV",
+      "l2_id": "life_sci_tools_diagnostics",
+      "pi_bucket": "pi_pharma_bio",
+      "cross_themes": [],
+      "rationale": "全球生命科学行业临床研发与合规商业化云平台龙头，按医药研发产业链定价锚归生命科学工具、分子诊断与CRO"
     }
   ],
   "supplemental_aliases": [

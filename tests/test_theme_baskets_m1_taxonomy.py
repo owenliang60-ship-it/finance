@@ -166,6 +166,7 @@ def test_overrides_json_integrity_and_alias_non_conflict(
     baskets_by_id = {b["basket_id"]: b for b in baskets_doc["baskets"]}
     l2_ids = {bid for bid, b in baskets_by_id.items() if b["tier"] == "l2"}
     cross_ids = {bid for bid, b in baskets_by_id.items() if b["tier"] == "cross"}
+    pi_ids = {bid for bid, b in baskets_by_id.items() if b["tier"] == "pi_bucket" and b["is_active"] == 1}
 
     locked = overrides_doc["locked_stocks"]
     assert len(locked) >= 30
@@ -178,6 +179,8 @@ def test_overrides_json_integrity_and_alias_non_conflict(
         assert ":" not in sym, f"Non-US/prefixed symbol {sym} must not be in public overrides"
         assert sym != "DXYZ", "CEF/private wrappers must not be in US equity L2 overrides"
         assert item["l2_id"] in l2_ids, f"Unknown l2_id {item['l2_id']} for {sym}"
+        if "pi_bucket" in item and item["pi_bucket"] is not None:
+            assert item["pi_bucket"] in pi_ids, f"Unknown pi_bucket {item['pi_bucket']} for {sym}"
         assert item["rationale"].strip(), f"Empty rationale for {sym}"
 
         # Must not appear in negative_examples of its assigned L2
@@ -310,7 +313,7 @@ def test_in_memory_sqlite_ddl_rehearsal(baskets_doc: dict, overrides_doc: dict) 
                 lk["symbol"],
                 l2_meta["parent_l1_id"],
                 lk["l2_id"],
-                l2_meta["default_pi_bucket"],
+                lk.get("pi_bucket") or l2_meta["default_pi_bucket"],
                 overrides_doc["updated_at"],
             ),
         )

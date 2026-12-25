@@ -550,7 +550,7 @@ def detect_delta(*, market_db_path, company_db_path, exchange_dir, baskets_path,
         elif sym in locked:
             l2_id = locked[sym]["l2_id"]
             auto_rows.append(_auto_row(
-                meta, pi_bucket=l2_default_pi.get(l2_id) or default_pi["us_equity"],
+                meta, pi_bucket=locked[sym].get("pi_bucket") or l2_default_pi.get(l2_id) or default_pi["us_equity"],
                 l2_id=l2_id, cross_themes=locked[sym].get("cross_themes") or []))
         elif meta["asset_kind"] in AUTO_KINDS:
             auto_rows.append(_auto_row(meta, pi_bucket=default_pi[meta["asset_kind"]]))

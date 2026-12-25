@@ -476,14 +476,25 @@ def _l2_info(conn: sqlite3.Connection, l2_id: Any):
 
 
 def _upsert_lock(conn: sqlite3.Connection, symbol: Any, l2_id: Any, pairs: Sequence[Tuple[str, str]],
-                 note: Optional[str], source: str, ts: str) -> None:
+                 note: Optional[str], source: str, ts: str,
+                 pi_bucket: Optional[str] = None) -> None:
     """Create or force-lock one symbol (source 'override' or 'db_locked').
 
-    New rows get pi_bucket = the L2's default bucket and identity from security_master
-    when that table exists; existing rows keep pi_bucket and a non-empty business_note.
+    New rows get pi_bucket = explicit pi_bucket or the L2's default bucket and identity
+    from security_master when that table exists. Existing rows keep pi_bucket and a
+    non-empty business_note unless pi_bucket is explicitly supplied (in which case
+    pi_bucket and any non-empty note are updated).
     """
     if type(symbol) is not str:
         raise TypeError(f"symbol must be str: {symbol!r}")
+    if pi_bucket is not None:
+        if type(pi_bucket) is not str:
+            raise TypeError(f"pi_bucket must be str: {pi_bucket!r}")
+        pi_row = conn.execute(
+            "SELECT is_active FROM theme_baskets WHERE basket_id = ? AND tier = 'pi_bucket'",
+            (pi_bucket,)).fetchone()
+        if pi_row is None or pi_row[0] != 1:
+            raise ValueError(f"{symbol}: pi_bucket {pi_bucket!r} is not an active pi_bucket")
     existing = conn.execute(
         "SELECT asset_kind, is_superseded FROM stock_themes WHERE symbol = ?", (symbol,)).fetchone()
     if existing is not None and (existing[0] != "us_equity" or existing[1] != 0):
@@ -492,6 +503,8 @@ def _upsert_lock(conn: sqlite3.Connection, symbol: Any, l2_id: Any, pairs: Seque
     if info is None or info[2] != 1:
         raise ValueError(f"{symbol}: l2_id {l2_id!r} is not an active L2 basket")
     parent_l1, default_pi, _ = info
+    target_pi = pi_bucket if pi_bucket is not None else default_pi
+    force_pi = 1 if pi_bucket is not None else 0
     cik = name = None
     has_sm = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'security_master'").fetchone()
@@ -509,20 +522,27 @@ def _upsert_lock(conn: sqlite3.Connection, symbol: Any, l2_id: Any, pairs: Seque
                in_us_basket_calc = 1,
                l1_id = excluded.l1_id,
                l2_id = excluded.l2_id,
+               pi_bucket = CASE WHEN ? = 1 THEN excluded.pi_bucket ELSE stock_themes.pi_bucket END,
                source = excluded.source,
                agreement_status = 'locked',
-               business_note = CASE WHEN coalesce(stock_themes.business_note, '') = ''
-                                    THEN excluded.business_note
-                                    ELSE stock_themes.business_note END,
+               business_note = CASE
+                   WHEN ? = 1 AND coalesce(excluded.business_note, '') <> '' THEN excluded.business_note
+                   WHEN coalesce(stock_themes.business_note, '') = '' THEN excluded.business_note
+                   ELSE stock_themes.business_note
+               END,
                updated_at = excluded.updated_at
            WHERE stock_themes.in_us_basket_calc IS NOT 1
               OR stock_themes.l1_id IS NOT excluded.l1_id
               OR stock_themes.l2_id IS NOT excluded.l2_id
+              OR (? = 1 AND stock_themes.pi_bucket IS NOT excluded.pi_bucket)
               OR stock_themes.source IS NOT excluded.source
               OR stock_themes.agreement_status IS NOT 'locked'
+              OR (? = 1 AND coalesce(excluded.business_note, '') <> ''
+                  AND stock_themes.business_note IS NOT excluded.business_note)
               OR (coalesce(stock_themes.business_note, '') = ''
                   AND coalesce(excluded.business_note, '') <> '')""",
-        (symbol, cik, parent_l1, l2_id, default_pi, note, name, source, ts, ts),
+        (symbol, cik, parent_l1, l2_id, target_pi, note, name, source, ts, ts,
+         force_pi, force_pi, force_pi, force_pi),
     )
     _sync_cross(conn, symbol, pairs, source, ts)
 
@@ -684,7 +704,7 @@ def _sync_overrides(conn: sqlite3.Connection, overrides_doc: Mapping[str, Any], 
         raise ValueError("duplicate symbol in overrides_doc.locked_stocks")
     for item in locked:
         _upsert_lock(conn, item["symbol"], item["l2_id"], _cross_pairs(item.get("cross_themes")),
-                     item.get("rationale"), "override", ts)
+                     item.get("rationale"), "override", ts, pi_bucket=item.get("pi_bucket"))
     keep = set(symbols)
     stale = [s for (s,) in conn.execute(
         "SELECT symbol FROM stock_themes WHERE source = 'override' ORDER BY symbol") if s not in keep]

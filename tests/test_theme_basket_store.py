@@ -561,10 +561,13 @@ def _mini_docs(locked=()):
     return baskets, overrides
 
 
-def _lock(symbol, l2_id="l2_a", cross=(), rationale=None):
-    return {"symbol": symbol, "l2_id": l2_id,
+def _lock(symbol, l2_id="l2_a", cross=(), rationale=None, pi_bucket=None):
+    item = {"symbol": symbol, "l2_id": l2_id,
             "cross_themes": [{"theme_id": t, "role": r} for t, r in cross],
             "rationale": rationale if rationale is not None else f"why {symbol}"}
+    if pi_bucket is not None:
+        item["pi_bucket"] = pi_bucket
+    return item
 
 
 def _row(symbol, **kw):
@@ -629,16 +632,18 @@ class TestHashes:
 class TestApplyRealConfig:
     def test_real_m1_config_loads_and_is_idempotent(self):
         baskets, overrides = _real_docs()
+        n_locks = len(overrides["locked_stocks"])
+        assert n_locks == 50
         with closing(store.open_writer(":memory:")) as c:
             r1 = _apply(c, baskets, overrides, now=NOW1)
             assert _count(c, "theme_baskets") == 99
-            assert _count(c, "stock_themes") == 49
-            assert _count(c, "stock_themes", "source = 'override' AND agreement_status = 'locked'") == 49
-            assert _count(c, "stock_theme_history") == 49
-            assert _count(c, "stock_theme_history", "change_reason = 'override_lock'") == 49
+            assert _count(c, "stock_themes") == n_locks
+            assert _count(c, "stock_themes", "source = 'override' AND agreement_status = 'locked'") == n_locks
+            assert _count(c, "stock_theme_history") == n_locks
+            assert _count(c, "stock_theme_history", "change_reason = 'override_lock'") == n_locks
             assert _count(c, "theme_sync_commits") == 1
             assert (r1.replayed, r1.inserted, r1.updated, r1.quarantined, r1.history_appended) == \
-                (False, 49, 0, [], 49)
+                (False, n_locks, 0, [], n_locks)
             assert r1.taxonomy_sha256 == store.compute_taxonomy_sha256(baskets, overrides)
             cross_total = sum(len(s["cross_themes"]) for s in overrides["locked_stocks"])
             assert _count(c, "stock_cross_themes", "source = 'override'") == cross_total
@@ -648,6 +653,9 @@ class TestApplyRealConfig:
                 ("l1_ai_cloud_hw", "hyperscale_ai_cloud", "pi_ai_cloud")
             assert msft["business_note"] == "Azure云与AI资本开支为核心定价锚"
             assert msft["cik"] is None  # no security_master in this db
+            veev = _stock_row(c, "VEEV")
+            assert (veev["l1_id"], veev["l2_id"], veev["pi_bucket"], veev["source"]) == \
+                ("l1_healthcare", "life_sci_tools_diagnostics", "pi_pharma_bio", "override")
             assert _hist(c, "MSFT")[0][4] == (
                 '[{"role":"platform_giant","theme_id":"cross_ai_compute_infra"},'
                 '{"role":"platform_giant","theme_id":"cross_ai_software_agents"}]')
@@ -657,7 +665,7 @@ class TestApplyRealConfig:
 
             r2 = _apply(c, baskets, overrides, now=NOW2)
             assert (r2.replayed, r2.inserted, r2.updated, r2.history_appended) == (True, 0, 0, 0)
-            assert _count(c, "stock_theme_history") == 49
+            assert _count(c, "stock_theme_history") == n_locks
             assert _count(c, "theme_sync_commits") == 1
             assert c.execute("SELECT applied_at FROM theme_sync_commits").fetchone()[0] == \
                 "2026-12-06T02:00:00Z"
@@ -820,6 +828,22 @@ class TestApplyEnvelope:
         r = _apply(conn, baskets, overrides, now=NOW3)
         assert (r.updated, r.history_appended) == (0, 0)
 
+    def test_override_with_explicit_pi_bucket_updates_pi_bucket_and_note(self, conn):
+        baskets, overrides = _mini_docs()
+        _apply(conn, baskets, overrides, [_row("AAA", business_note="old saas note")])
+        _, overrides = _mini_docs([_lock("AAA", l2_id="l2_b", pi_bucket="pi_b", rationale="new bio note")])
+        r = _apply(conn, baskets, overrides, now=NOW2)
+        assert (r.inserted, r.updated, r.history_appended) == (0, 1, 1)
+        aaa = _stock_row(conn, "AAA")
+        assert (aaa["l1_id"], aaa["l2_id"], aaa["pi_bucket"], aaa["business_note"], aaa["source"]) == \
+            ("l1_b", "l2_b", "pi_b", "new bio note", "override")
+        assert [h[1] for h in _hist(conn, "AAA")] == ["new_classification", "override_lock"]
+        # Rerun: idempotent, updated_at and history stay put.
+        updated_at_before = aaa["updated_at"]
+        r = _apply(conn, baskets, overrides, now=NOW3)
+        assert (r.updated, r.history_appended) == (0, 0)
+        assert _stock_row(conn, "AAA")["updated_at"] == updated_at_before
+
     def test_override_backfills_identity_from_security_master(self, conn):
         conn.execute("CREATE TABLE security_master (symbol TEXT PRIMARY KEY, cik TEXT, company_name TEXT, "
                      "eligible INTEGER NOT NULL)")
@@ -889,8 +913,9 @@ class TestApplyEnvelope:
         assert _count(conn, "theme_baskets", "is_active = 0") == 0
 
     @pytest.mark.parametrize("mutate", [
-        "override_unknown_l2", "override_unknown_cross", "override_duplicate", "tier_change",
-        "deactivate_referenced", "duplicate_basket", "missing_rule", "bad_is_active", "bad_tier",
+        "override_unknown_l2", "override_unknown_pi", "override_unknown_cross", "override_duplicate",
+        "tier_change", "deactivate_referenced", "duplicate_basket", "missing_rule", "bad_is_active",
+        "bad_tier",
     ])
     def test_illegal_dictionary_or_override_rolls_back_everything(self, conn, mutate):
         baskets, overrides = _mini_docs([_lock("AAA")])
@@ -902,6 +927,8 @@ class TestApplyEnvelope:
         baskets["baskets"].append(_b("l1_new", "l1"))            # likewise
         if mutate == "override_unknown_l2":
             overrides["locked_stocks"].append(_lock("CCC", l2_id="nope"))
+        elif mutate == "override_unknown_pi":
+            overrides["locked_stocks"].append(_lock("CCC", l2_id="l2_a", pi_bucket="nope"))
         elif mutate == "override_unknown_cross":
             overrides["locked_stocks"].append(_lock("CCC", cross=[("nope", "core")]))
         elif mutate == "override_duplicate":

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-27",
+  "updated_at": "2026-12-25",
   "description": "股票主题篮子分类字典（M1 定稿候选）：15 个 PI 兼容粗桶 + 10 个 L1 大板块分母 + 62 个 L2 互斥主战赛道篮子 + 12 个纯产业跨界大主题篮子。",
   "asset_kind_default_pi_bucket": {
     "us_equity": "pi_other",
@@ -711,8 +711,8 @@
       "sort_order": 130,
       "min_active_members": 5,
       "narrative_start_date": null,
-      "inclusion_rule": "提供ERP、CRM、ITSM、HCM人力薪资、财税设计、工程工业CAD及医疗/建筑/保险等垂直行业SaaS软件的公司",
-      "exclusion_rule": "不含底层云数据库/可观测底座（归云数据底座）与IT人力外包集成咨询商（归IT咨询与数据信息）",
+      "inclusion_rule": "提供ERP、CRM、ITSM、HCM人力薪资、财税设计、工程工业CAD及建筑/保险等垂直行业SaaS软件的公司",
+      "exclusion_rule": "不含底层云数据库/可观测底座（归云数据底座）、IT人力外包集成咨询商（归IT咨询与数据信息）与服务药企临床研发的生命科学软件平台（如VEEV归生命科学工具、分子诊断与CRO）",
       "positive_examples": [
         "SAP",
         "CRM",
@@ -721,13 +721,13 @@
         "ADBE",
         "INTU",
         "ADSK",
-        "WDAY",
-        "VEEV"
+        "WDAY"
       ],
       "negative_examples": [
         "SNOW",
         "ACN",
-        "PANW"
+        "PANW",
+        "VEEV"
       ],
       "is_active": 1
     },
@@ -1076,7 +1076,7 @@
       "sort_order": 260,
       "min_active_members": 5,
       "narrative_start_date": null,
-      "inclusion_rule": "提供生物制药上游设备耗材、科学分析仪器、基因测序与肿瘤早筛液体活检、第三方医学检验及临床CRO研发外包服务的公司",
+      "inclusion_rule": "提供生物制药上游设备耗材、科学分析仪器、基因测序与肿瘤早筛液体活检、第三方医学检验、临床CRO研发外包服务及生命科学临床研发/合规云平台的公司",
       "exclusion_rule": "不含直接承担新药临床成败风险的原研生物科技药企",
       "positive_examples": [
         "TMO",
@@ -1087,7 +1087,8 @@
         "NTRA",
         "IQV",
         "ILMN",
-        "ICLR"
+        "ICLR",
+        "VEEV"
       ],
       "negative_examples": [
         "ABT",
@@ -1106,7 +1107,7 @@
       "min_active_members": 5,
       "narrative_start_date": null,
       "inclusion_rule": "经营商业健康保险与PBM药房福利管理、营利性连锁医院/专科透析康复机构及全美医药批发分销网络的医疗服务商",
-      "exclusion_rule": "不含医疗养老物业产权REIT（如WELL/VTR归住宅医疗仓储REIT）与生命科学SaaS软件（如VEEV）",
+      "exclusion_rule": "不含医疗养老物业产权REIT（如WELL/VTR归住宅医疗仓储REIT）与生命科学临床/合规云平台（如VEEV归生命科学工具、分子诊断与CRO）",
       "positive_examples": [
         "UNH",
         "MCK",

@@ -1205,8 +1205,9 @@ def test_replay_pending_empty_is_noop(tmp_path):
     assert rc == 0
 
 
-def test_sync_config_pushes_99_baskets_and_49_locks(cloud, tmp_path):
+def test_sync_config_pushes_99_baskets_and_all_locks(cloud, tmp_path):
     fake, pulls = FakeCloud(cloud), []
+    n_locks = len(_read(OVERRIDES)["locked_stocks"])
     rc = sync.sync_config(baskets_path=BASKETS, overrides_path=OVERRIDES,
                           market_db_path=tmp_path / "m.db", ssh_runner=fake,
                           pull_runner=lambda: pulls.append(1) or 0)
@@ -1215,7 +1216,11 @@ def test_sync_config_pushes_99_baskets_and_49_locks(cloud, tmp_path):
     assert env["rows"] == [] and env["payload_id"] == store.compute_payload_id([])
     with closing(sqlite3.connect(str(cloud["db_path"]))) as c:
         assert c.execute("SELECT COUNT(*) FROM theme_baskets").fetchone()[0] == 99
-        assert c.execute("SELECT COUNT(*) FROM stock_themes WHERE source = 'override'").fetchone()[0] == 49
+        assert c.execute("SELECT COUNT(*) FROM stock_themes WHERE source = 'override'").fetchone()[0] == n_locks
+        veev = c.execute(
+            "SELECT l1_id, l2_id, pi_bucket, source FROM stock_themes WHERE symbol = 'VEEV'"
+        ).fetchone()
+        assert veev == ("l1_healthcare", "life_sci_tools_diagnostics", "pi_pharma_bio", "override")
 
 
 def test_sync_config_lock_busy_returns_75(cloud, tmp_path):
