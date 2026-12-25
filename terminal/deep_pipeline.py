@@ -994,6 +994,13 @@ def extract_structured_data(symbol: str, research_dir: Path) -> Dict[str, Any]:
     return data
 
 
+def _artifact_status(path: Optional[Path]) -> str:
+    if not path:
+        return "failed"
+    file = Path(path)
+    return "ok" if file.is_file() and file.stat().st_size > 0 else "failed"
+
+
 def compile_deep_report(symbol: str, research_dir: Path) -> str:
     """Compile all research files into a single deep analysis report.
 
@@ -1006,11 +1013,26 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
         research_dir: Path containing all intermediate analysis files
 
     Returns:
-        Path to the compiled report file (string)
+        Markdown path after verifying the analysis row. See compile_status.json
+        for individual HTML, PDF, database and dashboard results.
+
+    Raises:
+        RuntimeError: The analysis could not be saved or verified. Keep the
+        files and check the receipt before retrying a possibly committed save.
     """
     symbol = symbol.upper()
     date = datetime.now().strftime("%Y-%m-%d")
 
+    receipt = research_dir / "compile_status.json"
+    status = {
+        "symbol": symbol, "database_scope": "company.db/analyses",
+        "database": "skipped", "html": "skipped", "pdf": "skipped", "dashboard": "skipped",
+    }
+
+    def record_status() -> None:
+        receipt.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    record_status()  # Invalidate any prior success before this attempt.
     # Read all sections (research files excluded from final report — they serve as lens input only)
     company_profile = _read_research_file(research_dir, "company_profile.md")
     gemini = _read_research_file(research_dir, "gemini_contrarian.md")
@@ -1136,29 +1158,33 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
     summary_path.write_text(summary_header + summary, encoding="utf-8")
     logger.info(f"Wrote report summary: {summary_path} ({len(summary)} chars)")
 
+    status["report_path"] = str(output_path)
     # Generate HTML version
     html_path = None
     pdf_path = None
     try:
         from terminal.html_report import compile_html_report
         html_path = compile_html_report(symbol, research_dir, date=date)
-        logger.info(f"Compiled HTML report: {html_path}")
+        status["html"] = _artifact_status(html_path)
+        if status["html"] == "ok":
+            status["html_path"] = str(html_path)
     except Exception as e:
+        status["html"] = "failed"
         logger.warning(f"HTML report generation failed: {e}")
 
-    if html_path:
+    if status["html"] == "ok":
         try:
             from terminal.pdf_report import html_to_pdf
 
             pdf_path = html_to_pdf(html_path)
-            if pdf_path:
-                logger.info(f"Compiled PDF report: {pdf_path}")
+            status["pdf"] = _artifact_status(pdf_path)
+            if status["pdf"] == "ok":
+                status["pdf_path"] = str(pdf_path)
         except Exception as e:
+            status["pdf"] = "failed"
             logger.warning(f"PDF report generation failed: {e}")
 
     # Auto-save to SQLite company database
-    analysis_id = None
-    structured: Dict[str, Any] = {}
     try:
         from terminal.company_store import get_store
         store = get_store()
@@ -1166,7 +1192,7 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
         # Extract structured data from research files
         structured = extract_structured_data(symbol, research_dir)
         structured["report_path"] = str(output_path)
-        if html_path:
+        if status["html"] == "ok":
             structured["html_report_path"] = str(html_path)
 
         # Ensure company exists in DB
@@ -1174,27 +1200,39 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
 
         # Save analysis summary
         analysis_id = store.save_analysis(symbol, structured)
-        logger.info(f"Auto-saved {symbol} to company.db (analysis_id={analysis_id})")
+        status["database"] = "unverified"
+        if type(analysis_id) is not int or analysis_id <= 0:
+            raise ValueError("Missing analysis ID")
+        status["analysis_id"] = analysis_id
+        if store.analysis_matches_report(analysis_id, symbol, str(output_path)) is not True:
+            raise ValueError("Analysis ID, ticker and report path did not match")
     except Exception as e:
-        logger.error(f"Auto-save to company.db FAILED for {symbol}: {e}")
+        if status["database"] == "skipped":
+            status["database"] = "failed"
+        record_status()
+        raise RuntimeError(
+            f"company.db {status['database']} for {symbol}. Report retained at {output_path}. "
+            f"Check {receipt} before retrying."
+        ) from e
+    status["database"] = "ok"
+    record_status()
 
     # Save OPRMS rating (degradable)
-    if analysis_id:
-        try:
-            if structured.get("oprms_dna") and structured.get("oprms_timing"):
-                store.save_oprms_rating(
-                    symbol=symbol,
-                    dna=structured["oprms_dna"],
-                    timing=structured["oprms_timing"],
-                    timing_coeff=structured.get("oprms_timing_coeff", 0.5),
-                    conviction_modifier=structured.get("conviction_modifier"),
-                    evidence=structured.get("evidence", []),
-                    investment_bucket=structured.get("investment_bucket", ""),
-                    verdict=structured.get("verdict", ""),
-                    position_pct=structured.get("oprms_position_pct"),
-                )
-        except Exception as e:
-            logger.warning(f"OPRMS rating save failed for {symbol} (non-fatal): {e}")
+    try:
+        if structured.get("oprms_dna") and structured.get("oprms_timing"):
+            store.save_oprms_rating(
+                symbol=symbol,
+                dna=structured["oprms_dna"],
+                timing=structured["oprms_timing"],
+                timing_coeff=structured.get("oprms_timing_coeff", 0.5),
+                conviction_modifier=structured.get("conviction_modifier"),
+                evidence=structured.get("evidence", []),
+                investment_bucket=structured.get("investment_bucket", ""),
+                verdict=structured.get("verdict", ""),
+                position_pct=structured.get("oprms_position_pct"),
+            )
+    except Exception as e:
+        logger.warning(f"OPRMS rating save failed for {symbol} (non-fatal): {e}")
 
     # Save kill conditions (degradable). Skip when none parsed: saving an
     # empty list would deactivate the ticker's existing conditions.
@@ -1228,9 +1266,12 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
     # Auto-regenerate dashboard (degradable)
     try:
         from terminal.dashboard import generate_dashboard
-        generate_dashboard()
-        logger.info("Dashboard regenerated")
+        dashboard_path = generate_dashboard()
+        status["dashboard"] = _artifact_status(dashboard_path)
+        if status["dashboard"] == "ok":
+            status["dashboard_path"] = str(dashboard_path)
     except Exception as e:
+        status["dashboard"] = "failed"
         logger.warning(f"Dashboard regeneration failed (non-fatal): {e}")
 
     # Store situation memory for future analyses
@@ -1243,4 +1284,5 @@ def compile_deep_report(symbol: str, research_dir: Path) -> str:
     except Exception as e:
         logger.warning(f"Memory storage failed (non-fatal): {e}")
 
+    record_status()
     return str(output_path)

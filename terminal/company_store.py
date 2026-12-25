@@ -405,6 +405,13 @@ class CompanyStore:
         logger.info("Saved analysis for %s (id=%d)", symbol, cursor.lastrowid)
         return cursor.lastrowid
 
+    def analysis_matches_report(self, analysis_id: int, symbol: str, report_path: str) -> bool:
+        """Verify this insert, even when another analysis of the same ticker ran later."""
+        return self._get_conn().execute(
+            "SELECT 1 FROM analyses WHERE id=? AND symbol=? AND report_path=?",
+            (analysis_id, symbol.upper(), report_path),
+        ).fetchone() is not None
+
     def get_latest_analysis(self, symbol: str) -> Optional[Dict[str, Any]]:
         """Get the most recent analysis for a symbol."""
         conn = self._get_conn()

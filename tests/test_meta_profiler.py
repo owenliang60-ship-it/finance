@@ -291,7 +291,10 @@ class TestCompileReportIncludesProfile:
         # Mock external dependencies (DB, HTML, dashboard, memory)
         with (
             patch("terminal.html_report.compile_html_report", return_value=None),
-            patch("terminal.company_store.get_store"),
+            patch("terminal.company_store.get_store", **{
+                "return_value.save_analysis.return_value": 1,
+                "return_value.analysis_matches_report.return_value": True,
+            }),
             patch("terminal.dashboard.generate_dashboard"),
             patch("terminal.memory.extract_situation_summary", return_value=None),
         ):
@@ -317,7 +320,10 @@ class TestCompileReportIncludesProfile:
 
         with (
             patch("terminal.html_report.compile_html_report", return_value=None),
-            patch("terminal.company_store.get_store"),
+            patch("terminal.company_store.get_store", **{
+                "return_value.save_analysis.return_value": 1,
+                "return_value.analysis_matches_report.return_value": True,
+            }),
             patch("terminal.dashboard.generate_dashboard"),
             patch("terminal.memory.extract_situation_summary", return_value=None),
         ):

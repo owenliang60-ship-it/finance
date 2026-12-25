@@ -230,7 +230,10 @@ class TestCompileDeepReport:
     def _mock_side_effects(self):
         with (
             patch("terminal.html_report.compile_html_report", return_value=None),
-            patch("terminal.company_store.get_store"),
+            patch("terminal.company_store.get_store", **{
+                "return_value.save_analysis.return_value": 1,
+                "return_value.analysis_matches_report.return_value": True,
+            }),
             patch("terminal.dashboard.generate_dashboard"),
             patch("terminal.memory.extract_situation_summary", return_value=None),
             patch("terminal.company_db.save_kill_conditions"),
@@ -262,6 +265,54 @@ class TestCompileDeepReport:
         for name, content in files.items():
             (research_dir / name).write_text(content)
         return files
+
+    @pytest.mark.parametrize("mode", ["error", "wrong_row"])
+    def test_failed_save_never_returns_success(self, tmp_path, mode):
+        from terminal.company_store import CompanyStore
+        from terminal.deep_pipeline import compile_deep_report
+
+        self._populate_research_dir(tmp_path)
+        store = CompanyStore(tmp_path / "scratch.db")
+        store.upsert_company("TEST", source="analysis")
+        old_id = store.save_analysis("TEST", {"report_path": "old.md"})
+        (tmp_path / "compile_status.json").write_text('{"database": "ok"}')
+        with (
+            patch("terminal.company_store.get_store", return_value=store),
+            patch.object(store, "save_analysis", return_value=old_id,
+                         side_effect=OSError("test") if mode == "error" else None),
+            patch("terminal.dashboard.generate_dashboard") as dashboard,
+            pytest.raises(RuntimeError, match="company.db"),
+        ):
+            compile_deep_report("TEST", tmp_path)
+        dashboard.assert_not_called()
+        status = json.loads((tmp_path / "compile_status.json").read_text())
+        assert status["database"] == ("failed" if mode == "error" else "unverified")
+        assert status["dashboard"] == "skipped"
+        assert Path(status["report_path"]).is_file()
+
+    def test_report_receipt_tracks_each_stage(self, tmp_path):
+        import sqlite3
+        from terminal.company_store import CompanyStore
+        from terminal.deep_pipeline import compile_deep_report
+
+        self._populate_research_dir(tmp_path)
+        store = CompanyStore(tmp_path / "scratch.db")
+        html = tmp_path / "test.html"
+        html.write_text("report")
+        with (
+            patch("terminal.company_store.get_store", return_value=store),
+            patch("terminal.html_report.compile_html_report", return_value=html),
+            patch("terminal.pdf_report.html_to_pdf", side_effect=OSError("test")),
+            patch("terminal.dashboard.generate_dashboard", side_effect=OSError("test")),
+        ):
+            result = compile_deep_report("TEST", tmp_path)
+        status = json.loads((tmp_path / "compile_status.json").read_text())
+        assert status["html"] == status["database"] == "ok"
+        assert status["pdf"] == status["dashboard"] == "failed"
+        with sqlite3.connect(store.db_path) as conn:
+            row = conn.execute("SELECT symbol, report_path FROM analyses WHERE id=?",
+                               (status["analysis_id"],)).fetchone()
+        assert row == ("TEST", result)
 
     def test_returns_path_string(self, tmp_path):
         """compile_deep_report now returns path string, not report content."""
@@ -337,6 +388,19 @@ class TestCompileDeepReport:
             assert "辩论总裁决" in summary
             assert "BUY" in summary
 
+    def test_empty_html_cannot_publish_a_pdf(self, tmp_path):
+        from terminal.deep_pipeline import compile_deep_report
+        html = tmp_path / "empty.html"
+        html.touch()
+        with (
+            patch("terminal.html_report.compile_html_report", return_value=html),
+            patch("terminal.pdf_report.html_to_pdf") as pdf,
+        ):
+            compile_deep_report("TEST", tmp_path)
+        pdf.assert_not_called()
+        receipt = json.loads((tmp_path / "compile_status.json").read_text())
+        assert receipt["html"] == "failed" and receipt["pdf"] == "skipped"
+
     def test_generates_pdf_when_html_exists(self, tmp_path):
         with patch("terminal.deep_pipeline._COMPANIES_DIR", tmp_path):
             from terminal.deep_pipeline import get_research_dir, compile_deep_report
@@ -345,6 +409,8 @@ class TestCompileDeepReport:
             self._populate_research_dir(research_dir)
             html_path = research_dir / "full_report_2026-04-08.html"
             pdf_path = research_dir / "full_report_2026-04-08.pdf"
+            html_path.write_text("<h1>TEST</h1>")
+            pdf_path.write_bytes(b"%PDF-test")
 
             with (
                 patch("terminal.html_report.compile_html_report", return_value=html_path),
@@ -353,6 +419,8 @@ class TestCompileDeepReport:
                 compile_deep_report("TEST", research_dir)
 
             mock_pdf.assert_called_once_with(html_path)
+            receipt = json.loads((research_dir / "compile_status.json").read_text())
+            assert receipt["html"] == receipt["pdf"] == "ok"
 
     def test_handles_missing_optional_files(self, tmp_path):
         with patch("terminal.deep_pipeline._COMPANIES_DIR", tmp_path):
@@ -1082,7 +1150,10 @@ class TestReportSummaryAlternativeFormats:
     def _mock_side_effects(self):
         with (
             patch("terminal.html_report.compile_html_report", return_value=None),
-            patch("terminal.company_store.get_store"),
+            patch("terminal.company_store.get_store", **{
+                "return_value.save_analysis.return_value": 1,
+                "return_value.analysis_matches_report.return_value": True,
+            }),
             patch("terminal.dashboard.generate_dashboard"),
             patch("terminal.memory.extract_situation_summary", return_value=None),
             patch("terminal.company_db.save_kill_conditions"),
@@ -1159,7 +1230,10 @@ class TestCompileDeepReportWithDebate:
     def _mock_side_effects(self):
         with (
             patch("terminal.html_report.compile_html_report", return_value=None),
-            patch("terminal.company_store.get_store"),
+            patch("terminal.company_store.get_store", **{
+                "return_value.save_analysis.return_value": 1,
+                "return_value.analysis_matches_report.return_value": True,
+            }),
             patch("terminal.dashboard.generate_dashboard"),
             patch("terminal.memory.extract_situation_summary", return_value=None),
             patch("terminal.company_db.save_kill_conditions"),
